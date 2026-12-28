@@ -318,7 +318,15 @@ those of the 37 found sound, so `correct_sd` must work on a spliced Store.
     Measured as decision 27 measures, at each one's own N above 10% frequency, a limit of
     5% would let 298 of those 800 (37%) be corrected and one of 10% 183 (23%); the 115
     between hold none of the 106 of the 112 published studies the probe covers, whose
-    nearest is 10.05% from 1 (GCST90435416). The same cells at the recorded `sample_size`
+    nearest is 10.05% from 1 (GCST90435416). The 183 are not the studies the command can
+    correct: 106 are those listed, 66 are refused by their interaction labels (decision
+    24), and 11 have no reviewed row (GCST007429, GCST007431, GCST007432, GCST007436,
+    GCST90239649, GCST90239661, GCST90239667, GCST90239670, GCST90267578, GCST90435417,
+    GCST90672019; GCST007431's verdict is that its recorded N is right). Six of the 66 say
+    "main effect" (GCST90624167 to GCST90624172, blood pressure by short or long sleep): their
+    source's notes give the main genetic effect of the 1 df GxE model, `Y ~ G + E + G x E`,
+    whose SE depends on how common the exposure is as well, so the label rule refuses them
+    rightly. The same cells at the recorded `sample_size`
     lie beyond 5% for 167 (21%) and beyond 10% for 78 (10%): above 10% frequency the
     recorded N no longer gives 1 by construction, the build having taken every frequency.
     The 5% stands: a 10% limit would refuse GCST90013422, whose typed N gives 0.947
@@ -346,7 +354,18 @@ those of the 37 found sound, so `correct_sd` must work on a spliced Store.
     Analysis's observed cells are measured as if each stored it, with decision 21's
     estimator and decision 22's limits; an Analysis whose N column was opted out may be
     given one too. The line records it as typed (`n`, a string), and its `implied_sd`'s
-    `n` is that N least, median and most, which a reader holds it to.
+    `n` is that N least, median and most, which a reader holds it to. The typed N must be
+    a number its row's `stored_n_evidence` states (with or without thousands separators,
+    never a decimal's digits), and fewer people than the release records for the study:
+    its `sample_size`, and its `n_cases` and `n_controls` together where it holds both.
+    GCST90013422 typed 39,410, twice the 19,705 its evidence states, planned 0.747 where
+    1.056 is right, past both limits; it is refused, as half of it is. A typed N equal to
+    the recorded total measures within 5% of 1 and is refused there. **What this cannot
+    catch:** a typed N its evidence states that is not the file's one N (another figure
+    the evidence quotes below the total, such as a cohort's or a case count); evidence
+    that misreads the file; or a file whose one N is not the N its model used (decision
+    23's effective N). The command never reads the source file: a typed N is as right as
+    the reviewer's reading of it, which is why the evidence is recorded beside it.
 27. **Only cells of a minor allele frequency of at least 10% are measured.** This departs
     from the build's estimator (decision 10, ADR 0029), which takes every frequency, on
     purpose. In some studies rarer variants have SEs far larger than their N explains
@@ -388,6 +407,19 @@ those of the 37 found sound, so `correct_sd` must work on a spliced Store.
   from 0.665 to 1.025, GCST90013422 (typed 19,705) from 1.119 to 1.059. Cold, on a host
   at load 130, planning took 18 min 28 s; the same table again took 2 min 42 s; the
   parent peaked at 0.44 GB.
+- **The side tables are read once.** A window's decode looked its cells up in the EAF
+  and SE exception tables and the Z overflow through the reader's lazy tables, which
+  bisected each table on disk in every worker and read the same chunks again for every
+  window: on six windows of the first round, 701 MB of exception chunks for 17 MB that
+  held them (N2 review, round 1). Now each round's chunks are found from the ends of
+  those already read, read whole by one worker each, the entries of the Analyses still
+  measured kept, and each window handed its own (`store.exception_runs`); a test counts
+  every chunk read once, by one worker, and none by a window's worker. For the 112 (16
+  workers, 28 December 2026), each plan read every one of the EAF table's 10,103 chunks
+  once (the sparse Surendran studies' late rounds sample the whole grid), at the same
+  factors to the last digit: 75.5 s with OGS-00011's 176 GiB evicted from the page cache
+  and 64.4 to 105.9 s warm (host load 34 to 93), against 116.9 s evicted and 128.4 to
+  153.8 s warm before (load 50 to 54); the parent's peak went from 0.48 to 1.06 GB.
 - Before the floor, at every frequency (the figures below), on scratch tables built from
   the verdict file (opengwasdb-stores#647), at 32 workers on a shared host:
   - **The 75 "file n right"**: 69 plan; their factors, 0.643 to 3.077, are within -0.96% to

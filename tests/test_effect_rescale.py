@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import shutil
 from pathlib import Path
 from typing import Any
@@ -1185,9 +1186,9 @@ def test_the_estimate_reads_each_window_once_for_every_analysis_it_measures(
     reads: list[tuple[tuple[int, int], tuple[int, ...]]] = []
     real = implied_sd._Window.band
 
-    def counted(self: Any, r0: int, r1: int) -> Any:
+    def counted(self: Any, r0: int, r1: int, *runs: Any) -> Any:
         reads.append(((r0, r1), self.columns))
-        return real(self, r0, r1)
+        return real(self, r0, r1, *runs)
 
     monkeypatch.setattr(implied_sd._Window, "band", counted)
     monkeypatch.setattr(implied_sd, "inner_chunk_of", lambda _array: (50,))
@@ -1250,6 +1251,8 @@ def _measured_cells(
 #: What a reviewer states for `correct_sd`: why the stored N, not the recorded total, is
 #: the study's. The numbers cannot always tell (BOLT-LMM's effective N, opengwasdb-stores#647).
 EVIDENCE = "file n is each variant's total N; the paper's Table 1 gives 4,000 to 6,000"
+#: Evidence for a typed n of 5,000, as a reviewer writes it: the recorded total beside it.
+TYPED_EVIDENCE = "n is 5,000 on every row, against a recorded total of 20,000"
 P_ROW = ("p", "correct_sd", "sd", "", "", "PMID 5", "SD estimated at 20,000", "", EVIDENCE)
 
 
@@ -1449,12 +1452,43 @@ def test_a_corrected_line_is_read_back_and_told_from_the_other_three(
      "n is typed for correct_sd only, not undo_sd"),
     ([("w", "correct_sd", "sd", "", "", "s", "r", "", EVIDENCE, "5000")],
      r"'w': correct_sd: its original_sd_method 'declared_standardised' is no SD estimated"),
+    # A typed n is the file's one N, as its evidence states it: GCST90013422 typed 39,410
+    # where its evidence says 19,705 planned 0.747 for 1.056, a correction reversed (N2
+    # review round 1). Half of it, or the evidence's other figures, are not it either.
+    *[([("r", "correct_sd", "sd", "", "", "s", "r", "", TYPED_EVIDENCE, typed)],
+       rf"'r': correct_sd: the table's n {int(typed):,} is not a number its stored_n_evidence "
+       r"states \(5,000, 20,000\)")
+      for typed in ("10000", "2500", "4000")],
+    ([("r", "correct_sd", "sd", "", "", "s", "r", "", "one n; it gives an SD of 1.06", "1")],
+     r"the table's n 1 is not a number its stored_n_evidence states \(none\)"),  # a decimal's
+    # ... and fewer people than the release records for the study: N_RECORDED is 20,000.
+    *[([("r", "correct_sd", "sd", "", "", "s", "r", "", f"one n of {n:,} throughout", str(n))],
+       rf"'r': correct_sd: the table's n {n:,} is not fewer than the 20,000 people the "
+       r"release records for the study \(sample_size\)")
+      for n in (20000, 40000)],
 ])  # fmt: skip
 def test_a_correct_sd_row_the_release_contradicts_is_refused_by_name(
     stored_n: Path, tmp_path: Path, rows: list[tuple[str, ...]], message: str
 ) -> None:
     with pytest.raises(EffectRescaleRefusal, match=message):
         rescale_effects(stored_n, write_table(tmp_path / "bad.tsv", rows), plan_only=True)
+
+
+def test_a_typed_n_is_fewer_than_the_cases_and_controls_a_release_records(
+    stored_n: Path, tmp_path: Path
+) -> None:
+    """Where the release holds both counts, a typed n is held below them too: `r` recorded
+    as 2,000 cases and 2,000 controls cannot hold one N of 5,000."""
+    release = copied(stored_n, tmp_path)
+    rows = read_analyses(release / "analyses.tsv").rows
+    assert rows[[r["analysis_id"] for r in rows].index("r")]["sample_size"] == "20000"
+    write_analysis_columns(release / "analyses.tsv", {
+        key: ["2000" if r["analysis_id"] == "r" else r.get(key, "") for r in rows]
+        for key in ("n_cases", "n_controls")})
+    table = write_table(tmp_path / "t.tsv", [TYPED_ROWS[0]])
+    with pytest.raises(EffectRescaleRefusal, match=r"'r': correct_sd: the table's n 5,000 is "
+                       r"not fewer than the 4,000 people .* \(n_cases and n_controls\)"):
+        rescale_effects(release, table, plan_only=True)
 
 
 TYPED_ROWS = [(aid, "correct_sd", "sd", "", "", "PMID 7", "SD estimated at 20,000", "",
@@ -1572,7 +1606,7 @@ def test_correct_sd_corrects_an_analysis_a_splice_added_in_both_components(
     monkeypatch.setattr(effect_rescale, "MIN_IMPLIED_CELLS", 2)
     table = write_table(tmp_path / "t.tsv", [
         ("added", "correct_sd", "sd", "", "", "s", "r", "", EVIDENCE),
-        ("const", "correct_sd", "sd", "", "", "s", "r", "", "one n throughout", "5000")])
+        ("const", "correct_sd", "sd", "", "", "s", "r", "", "one n of 5,000 throughout", "5000")])
     run = rescale_effects(spliced, table, into=tmp_path / "fixed", n_workers=2)
     lines = {a.analysis_id: a for a in run.analyses}
     implied = lines["added"].implied
@@ -1654,30 +1688,65 @@ def test_a_table_without_a_source_unit_may_state_stored_n_evidence(
     assert plan.factor == pytest.approx(2.0, rel=3e-3)
 
 
+#: The side tables of `stored_n`'s grid a decode looks cells up in: each stored again in
+#: chunks of 4 entries, so a chunk read twice cannot hide in one.
+SIDE_TABLES = ("eaf_exception", "se_exception", "z_overflow")
+
+
 def test_the_stored_n_estimate_reads_each_window_once_with_its_n(
     stored_n: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """One read of each window of the grid, `z`, `se`, `eaf` and the `n` columns together,
-    for every Analysis measured, whichever basis measures it."""
+    for every Analysis measured, whichever basis measures it; and each chunk of the side
+    tables a decode looks cells up in (EAF and SE exceptions, Z overflow) read once in all,
+    by one worker, each window handed its own entries: a window's lookups bisected each
+    table on disk, in every worker, and read the same chunks again for every window (701 MB
+    for 17 MB on OGS-00011, N2 review round 1)."""
+    from read_counts import counted_reads, rechunked
+
     from opengwasdb.store import implied_sd
 
     reads: list[tuple[int, int]] = []
     real = implied_sd._Window.band
 
-    def counted(self: Any, r0: int, r1: int) -> Any:
+    def counted(self: Any, r0: int, r1: int, *tables: Any) -> Any:
         reads.append((r0, r1))
-        return real(self, r0, r1)
+        return real(self, r0, r1, *tables)
 
     monkeypatch.setattr(implied_sd._Window, "band", counted)
-    monkeypatch.setattr(implied_sd, "inner_chunk_of", lambda _array: (500,))
     rows = read_analyses(stored_n / "analyses.tsv").rows
     release = copied(stored_n, tmp_path)
+    rechunked(release, (1000, 6), (500, 6), planes=("z", "se", "eaf", "n"),
+              group_path="data.zarr")
+    rechunked(release, (1000,), (500,), planes=("eaf_baseline",), group_path="data.zarr")
+    group = zarr.open_group(release / "data.zarr", mode="r")
+    stored = [f"{table}_{part}" for table in SIDE_TABLES for part in ("index", "value")
+              if group[f"{table}_index"].shape[0]]  # the fixture's Z overflow holds none
+    rechunked(release, (16,), (4,), planes=tuple(stored), group_path="data.zarr")
+    group = zarr.open_group(release / "data.zarr", mode="r")
+    assert all(group[f"{table}_{part}"].chunks == (4,) and group[f"{table}_index"].shape[0] > 8
+               for table in SIDE_TABLES[:2] for part in ("index", "value")), "fixture: chunks"
     write_analysis_columns(release / "analyses.tsv", {  # `w` at 5,000 implies about 0.5
         "sample_size": ["5000" if r["analysis_id"] == "w" else r["sample_size"] for r in rows]})
     table = write_table(tmp_path / "t.tsv", [
         P_ROW, ("w", "divide_sd", "sd", "", "", "s", "r", UNIT)])
-    run = rescale_effects(release, table, plan_only=True, n_workers=1)
+    unread = rescale_effects(release, table, plan_only=True, n_workers=1)
     assert sorted(reads) == [(lo, lo + 500) for lo in range(0, N_ROWS, 500)]
+    with counted_reads(monkeypatch, tmp_path / "reads", rendezvous=2) as counts:
+        run = rescale_effects(release, table, plan_only=True, n_workers=2)
+    # Each chunk of each table read once, by one worker; no window's worker reads one (the
+    # SE bound's own pass reduces the EAF values once more, in processes of its own).
+    windows = counts.processes(release, "data.zarr/z")
+    assert len(windows) == 2, "fixture: the windows read on two workers"
+    for table in SIDE_TABLES:
+        index, value = (f"data.zarr/{table}_{part}" for part in ("index", "value"))
+        readers = counts.processes(release, index)
+        chunks = -(-zarr.open_array(release / index, mode="r").shape[0] // 4)
+        for part in (index, value):
+            read = counts.chunk_reads(release, part, processes=readers)
+            assert sorted(read.values()) == [1] * chunks, (part, read)
+        assert not readers & windows and os.getpid() not in readers, (table, readers)
     implied = {a.analysis_id: a.implied for a in run.analyses}
     assert implied["p"] is not None and implied["p"].n is not None
     assert implied["w"] is not None and implied["w"].n is None
+    assert [a.implied for a in run.analyses] == [a.implied for a in unread.analyses]

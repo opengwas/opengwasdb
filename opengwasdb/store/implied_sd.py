@@ -17,6 +17,9 @@ cells, its dispersion the MAD of the same values, and N its `sample_size`.
   each window read once for every Analysis still short, across the builders' fork pool
   (`store.banded_pass`), until each holds the bound or the grid is exhausted. Each
   Analysis's first `DEFAULT_EVIDENCE_SAMPLE` usable cells, in that order, are its sample.
+  The side tables a window's decode looks cells up in (EAF and SE exceptions, the Z
+  overflow) are read by chunk, each chunk once for the whole measurement, and each window
+  handed its entries (`store.exception_runs`).
 - **A Hybrid is measured on its Dense Component**: its on-panel cells, which a Dense read
   serves, are a sample of the same Analysis. A Ragged release has no grid, and is refused.
 - **Or at each cell's own N** (`own_n`, `correct_sd`): an Analysis whose recorded
@@ -50,6 +53,7 @@ from opengwasdb.build.phenotype_sd import (
 )
 from opengwasdb.model.enums import OriginalSdMethod
 from opengwasdb.store.banded_pass import OpensOnce, banded_pass
+from opengwasdb.store.exception_runs import Run, SideTables, band_tables
 from opengwasdb.store.largest_sample_size import check_sample_sizes
 from opengwasdb.store.open import open_store
 from opengwasdb.store_reader.arrays import inner_chunk_of
@@ -149,15 +153,17 @@ def measure_implied_sds(
         return {}
     component = _grid_component(release)
     store = open_store(component)
-    z = store.arrays()["z"]
+    group = store.arrays()
+    z = group["z"]
     columns = _grid_columns(store, sorted(own_n))
     order = _spread_windows(int(z.shape[0]), inner_chunk_of(z)[0])
     samples = _samples(sample_sizes, set(columns) | set(typed), typed, maf_min)
+    tables = SideTables(component, group, int(z.shape[1]), n_workers)
     taken = 0
     while taken < len(order) and not _all_full(samples):
         windows = order[taken : taken + max(_FIRST_ROUND, taken)]
         taken += len(windows)
-        _read_round(component, windows, samples, columns, n_workers)
+        _read_round(component, windows, samples, columns, n_workers, tables)
     return {index: samples[index].estimate(sample_sizes[index]) for index in sample_sizes}
 
 
@@ -210,19 +216,22 @@ def _all_full(samples: Mapping[int, _Sample]) -> bool:
 
 def _read_round(
     component: Path, windows: Sequence[tuple[int, int]], samples: Mapping[int, _Sample],
-    grid_columns: Mapping[int, int], n_workers: int,
+    grid_columns: Mapping[int, int], n_workers: int, tables: SideTables,
 ) -> None:
     """One round: ``windows`` read once each across the workers, for every Analysis still
     short of the bound, each one's usable cells added to its sample in window order; the
     grid's `n` codes of those measured at their own N (``grid_columns``) read in the same
-    window."""
+    window. The side tables a decode looks cells up in are read first, each chunk once for
+    every window of the round (`SideTables`), and each window handed its runs of them."""
     short = tuple(sorted(index for index, sample in samples.items() if not sample.full))
     with_n = tuple((index, grid_columns[index]) for index in short if index in grid_columns)
+    runs = tables.runs(windows, short)
     for columns in banded_pass(
         _Window(str(component), short, with_n), windows, n_workers,
         what="the implied SD's sample of the grid",
         band_bytes=_window_bytes(windows, len(short)),
         result_bytes=24 * max(hi - lo for lo, hi in windows) * len(short),
+        attach=lambda r0, r1: runs.pop((r0, r1)),
     ):
         for index, (se, eaf, n) in columns.items():
             samples[index].add(se, eaf, n)
@@ -337,8 +346,13 @@ class _Window(OpensOnce):
         opened: tuple[DenseGridReader, Any] = self.opened(self._open)
         return opened
 
-    def band(self, r0: int, r1: int) -> dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    def band(
+        self, r0: int, r1: int, *runs: Run | None
+    ) -> dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        """The window's usable cells, by Analysis; decoded against ``runs``, the window's
+        entries of the grid's side tables, read once for its round (`SideTables`)."""
         reader, grid = self.reader()
+        band_tables(reader, runs)
         found = reader.read(Cells.cross(np.arange(r0, r1), self.columns), observed_only=True,
                             expect_spaces=reader.spaces)
         se = np.asarray(found.se, dtype=np.float64)

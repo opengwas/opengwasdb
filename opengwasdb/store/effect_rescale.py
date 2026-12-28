@@ -205,6 +205,9 @@ _TABLE_HEADERS = (
     (*UNIT_TABLE_COLUMNS, STORED_N_EVIDENCE, TYPED_N),
 )  # fmt: skip
 _WHOLE = re.compile(r"[1-9][0-9]*")
+#: A whole number as evidence states one: with or without thousands separators, never a
+#: decimal's digits ("19,705" and "19705", not the 1 or 06 of "1.06").
+_STATED_NUMBER = re.compile(r"(?<![\w.,])(\d{1,3}(?:,\d{3})+|\d+)(?![\w,]?\d|\.\d)")
 #: An `analysis_label` that names an interaction or joint test (OGS-00011's "HDL x anxiety
 #: interaction (2df test)"): its SE depends on how common the exposure is as well, so the
 #: SD its cells imply is no evidence of the trait's, and `correct_sd` refuses it. A joint
@@ -1264,21 +1267,21 @@ def _measure(
     return {held[index]["analysis_id"]: implied for index, implied in found.items()}, unmeasured
 
 
-def _correcting(rows: Sequence[Mapping[str, str]]) -> dict[str, str]:
-    """The Analyses a `correct_sd` row names, each with the N it types ("" for none): each
-    is measured at its own stored N, or at the N typed for it."""
-    return {row["analysis_id"]: row.get(TYPED_N, "") for row in rows
-            if row["basis"] == Basis.CORRECT_SD.value}
+def _correcting(rows: Sequence[Mapping[str, str]]) -> dict[str, Mapping[str, str]]:
+    """The Analyses a `correct_sd` row names, each with its row, which may type an N: each is
+    measured at its own stored N, or at the N typed for it."""
+    return {row["analysis_id"]: row for row in rows if row["basis"] == Basis.CORRECT_SD.value}
 
 
 def _by_n(
     sizes: Mapping[int, float], held: Sequence[Mapping[str, str]],
-    correcting: Mapping[str, str],
+    correcting: Mapping[str, Mapping[str, str]],
 ) -> tuple[list[int], dict[int, int]]:
     """Of the Analyses measured, by `analysis_index`, those measured at their own stored N,
     and those at the N typed for them, with it."""
-    typed = {index: int(correcting[held[index]["analysis_id"]]) for index in sizes
-             if correcting.get(held[index]["analysis_id"])}
+    given = {index: correcting.get(held[index]["analysis_id"], {}).get(TYPED_N, "")
+             for index in sizes}
+    typed = {index: int(n) for index, n in given.items() if n}
     return [index for index in sizes
             if held[index]["analysis_id"] in correcting and index not in typed], typed
 
@@ -1302,11 +1305,11 @@ def _opted_out(provenance: Mapping[str, Any]) -> dict[str, str]:
 
 def _measurable(
     ids: Sequence[str], held: Sequence[Mapping[str, str]],
-    correcting: Mapping[str, str] | None = None, stored: _StoredN | None = None,
+    correcting: Mapping[str, Mapping[str, str]] | None = None, stored: _StoredN | None = None,
 ) -> tuple[dict[int, float], dict[str, str]]:
     """The N of each of ``ids`` that can be measured, by `analysis_index`, and why each other
-    cannot; each of ``correcting`` (`correct_sd`) at its own stored N, which ``stored`` says
-    whether the release keeps, or at the N its row types where it keeps none."""
+    cannot; each of ``correcting`` (`correct_sd`, by its table row) at its own stored N, which
+    ``stored`` says whether the release keeps, or at the N its row types where it keeps none."""
     by_id = {row["analysis_id"]: (index, row) for index, row in enumerate(held)}
     correcting = correcting or {}
     sizes, unmeasured = {}, {}
@@ -1323,11 +1326,12 @@ def _measurable(
 
 
 def _no_stored_n(
-    index: int, row: Mapping[str, str], stored: _StoredN, typed: str = ""
+    index: int, row: Mapping[str, str], stored: _StoredN, given: Mapping[str, str]
 ) -> str | None:
-    """Why a `correct_sd` row cannot be measured at its own stored N, or at the N it types
-    (``typed``), or None: an SD no build estimated from its source's frequencies, an
-    interaction test, or an N that is not there to measure by (`_no_n_to_measure_by`)."""
+    """Why a `correct_sd` row (``given``, the table's) cannot be measured at its Analysis's
+    own stored N (``row``, the release's), or at the N it types, or None: an SD no build
+    estimated from its source's frequencies, an interaction test, or an N that is not there
+    to measure by (`_no_n_to_measure_by`)."""
     method = row.get("original_sd_method", "")
     if method == OriginalSdMethod.ESTIMATED_FROM_REFERENCE_MAF.value:
         return (
@@ -1345,17 +1349,19 @@ def _no_stored_n(
             "joint test: its SE depends on how common the exposure is too, so the SD its cells "
             "imply is no evidence of the trait's"
         )
-    return _no_n_to_measure_by(index, row, stored, typed)
+    return _no_n_to_measure_by(index, row, stored, given)
 
 
 def _no_n_to_measure_by(
-    index: int, row: Mapping[str, str], stored: _StoredN, typed: str
+    index: int, row: Mapping[str, str], stored: _StoredN, given: Mapping[str, str]
 ) -> str | None:
     """Why a `correct_sd` row has no N to measure by, or None. Without a typed N: an N column
-    opted out, or none kept per variant. With one: a typed N that is no whole number, or an
-    Analysis whose per-variant N the release keeps, by which it is measured instead."""
+    opted out, or none kept per variant. With one: a typed N that is no whole number, an
+    Analysis whose per-variant N the release keeps, by which it is measured instead, or an N
+    its evidence does not state or its release contradicts (`_no_typed_n`)."""
     keeps = row["analysis_id"] not in stored.opted_out and (
         stored.grid is None or index in stored.grid)
+    typed = given.get(TYPED_N, "")
     if typed:
         if not _WHOLE.fullmatch(typed):
             return f"the table's {TYPED_N} {typed!r} is no whole number of people"
@@ -1364,7 +1370,7 @@ def _no_n_to_measure_by(
                 f"the release holds per-variant N for it: the table's {TYPED_N} {typed} is "
                 "for an Analysis it keeps none for, and this one is measured at its own"
             )
-        return None
+        return _no_typed_n(int(typed), given.get(STORED_N_EVIDENCE, ""), row)
     if row["analysis_id"] in stored.opted_out:
         return (
             f"its N column was opted out ({stored.opted_out[row['analysis_id']]}): it holds no "
@@ -1377,6 +1383,43 @@ def _no_n_to_measure_by(
             f"unless the table types its {TYPED_N}"
         )
     return None
+
+
+def _no_typed_n(typed: int, evidence: str, row: Mapping[str, str]) -> str | None:
+    """Why an N typed for an Analysis is not the one N its file holds, as far as the table
+    and the release can tell, or None. The table's `stored_n_evidence` must state it as a
+    number, as the reviewer read it in the file (GCST90013422 typed 39,410 where its evidence
+    says 19,705 would plan 0.747 in place of 1.056: a correction reversed); and it must be
+    fewer people than the release records for the study, its `sample_size` and, where it
+    holds both, its `n_cases` and `n_controls` together: a file holding one N below the
+    total is what `correct_sd` corrects by, and one at or above it is a recorded total to
+    correct instead (ADR 0122 decision 26)."""
+    stated = {int(found.replace(",", "")) for found in _STATED_NUMBER.findall(evidence)}
+    if typed not in stated:
+        return (
+            f"the table's {TYPED_N} {typed:,} is not a number its {STORED_N_EVIDENCE} "
+            f"states ({', '.join(f'{n:,}' for n in sorted(stated)) or 'none'}): a typed N is "
+            "the file's one N, as its evidence reads it there"
+        )
+    for what, total in _recorded_totals(row):
+        if not typed < total:
+            return (
+                f"the table's {TYPED_N} {typed:,} is not fewer than the {total:,.0f} people "
+                f"the release records for the study ({what}): correct_sd corrects an SD "
+                "estimated at a total its file's one N falls short of, and a recorded total "
+                "that is itself wrong is corrected there"
+            )
+    return None
+
+
+def _recorded_totals(row: Mapping[str, str]) -> list[tuple[str, float]]:
+    """The totals a release records for a study: its `sample_size`, and its `n_cases` and
+    `n_controls` together where it holds both."""
+    totals = [("sample_size", _sample_size(row))]
+    counts = [_count(row.get(key, "").strip() or "nan") for key in ("n_cases", "n_controls")]
+    if all(math.isfinite(count) for count in counts):
+        totals.append(("n_cases and n_controls", counts[0] + counts[1]))
+    return totals
 
 
 def _unmeasurable(row: Mapping[str, str]) -> str | None:

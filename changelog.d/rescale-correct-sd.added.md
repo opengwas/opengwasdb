@@ -11,7 +11,11 @@
   study's, and one that says effective, Neff or BOLT is refused. A row is refused, beside
   every other fault, where the release keeps no per-variant N for it or its N column was
   opted out and the table types no `n` (a whole N, for such an Analysis only, measured by
-  as if every cell stored it and recorded as typed), its SD came from a panel's frequencies or any other method, its label names an
+  as if every cell stored it and recorded as typed; it must be a number its evidence states
+  and fewer people than the release records for the study), its SD came from a panel's frequencies or any other method, its label names an
   interaction or joint test, the SD at its own N is within 5% of 1, or the estimate is too
   sparse or unstable. `--plan` and the record line give the SD at the stored N and at the
-  recorded total; the line's `implied_sd` adds `n`, the stored N it used.
+  recorded total; the line's `implied_sd` adds `n`, the stored N it used. The measurement
+  reads each chunk of a grid's EAF and SE exception tables and Z overflow once, by one
+  worker, where each sampled window read them again (701 MB for 17 MB on six windows of
+  OGS-00011): planning the 112 took 75.5 s cold, against 116.9 s.
