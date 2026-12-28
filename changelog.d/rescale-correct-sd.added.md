@@ -7,8 +7,9 @@
   the new measurement's; `sample_size` stands. A table with a `correct_sd` row adds a
   `stored_n_evidence` column saying why the stored N, not the recorded total, is the
   study's, and one that says effective, Neff or BOLT is refused. A row is refused, beside
-  every other fault, where the release keeps no per-variant N for it, its N column was
-  opted out, its SD came from a panel's frequencies or any other method, its label names an
+  every other fault, where the release keeps no per-variant N for it or its N column was
+  opted out and the table types no `n` (a whole N, for such an Analysis only, measured by
+  as if every cell stored it and recorded as typed), its SD came from a panel's frequencies or any other method, its label names an
   interaction or joint test, the SD at its own N is within 5% of 1, or the estimate is too
   sparse or unstable. `--plan` and the record line give the SD at the stored N and at the
   recorded total; the line's `implied_sd` adds `n`, the stored N it used.

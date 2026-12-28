@@ -14,7 +14,9 @@ constant times the median of the Analysis's observed SEs (`completion.block`, AD
   or, for an Analysis declared standardised that no build divided, from the SD its own
   observed cells imply (`store.implied_sd`), which also guards the declared scale; or, for
   an SD a build estimated at a `sample_size` the Analysis's per-variant N contradict, from
-  the SD its cells imply at each one's own stored N (`correct_sd`).
+  the SD its cells imply at each one's own stored N (`correct_sd`), or, where the release
+  keeps none per variant, at the one N the table types (`TYPED_N`), which the factor is
+  still measured from.
 - **Every stored SE.** The release's arrays are walked, and each named `se` is rescaled by
   its layout: the Dense grid, the Overflow in both orders, each Top-Hit tier, and each
   Indexed Variant Subset. A residual plane's codes are not SEs: its Analysis's intercept
@@ -186,10 +188,16 @@ UNIT_TABLE_COLUMNS = (*TABLE_COLUMNS, SOURCE_UNIT)
 #: study's. The numbers cannot always tell: a BOLT-LMM file's `n` can be the effective N,
 #: and then the stored N is the wrong one (opengwasdb-stores#647). It is recorded.
 STORED_N_EVIDENCE = "stored_n_evidence"
+#: The column after it: the one N a `correct_sd` row measures by where the release keeps no
+#: per-variant N for its Analysis (one N on every row of its file, or a column opted out),
+#: as the reviewer typed it, a whole number. It is recorded so, on the line's `n`.
+TYPED_N = "n"
 _TABLE_HEADERS = (
     TABLE_COLUMNS, UNIT_TABLE_COLUMNS, (*TABLE_COLUMNS, STORED_N_EVIDENCE),
-    (*UNIT_TABLE_COLUMNS, STORED_N_EVIDENCE),
+    (*UNIT_TABLE_COLUMNS, STORED_N_EVIDENCE), (*TABLE_COLUMNS, STORED_N_EVIDENCE, TYPED_N),
+    (*UNIT_TABLE_COLUMNS, STORED_N_EVIDENCE, TYPED_N),
 )  # fmt: skip
+_WHOLE = re.compile(r"[1-9][0-9]*")
 #: An `analysis_label` that names an interaction or joint test (OGS-00011's "HDL x anxiety
 #: interaction (2df test)"): its SE depends on how common the exposure is as well, so the
 #: SD its cells imply is no evidence of the trait's, and `correct_sd` refuses it. A joint
@@ -245,6 +253,8 @@ class Rescale:
     source_unit: str = ""
     #: Why its stored N are the study's, for `correct_sd` only.
     stored_n_evidence: str = ""
+    #: The N typed for it, for a `correct_sd` row whose Analysis keeps no per-variant N.
+    typed_n: str = ""
 
     def record(self, at: str) -> dict[str, Any]:
         """Its line of `provenance.effect_rescale.analyses`."""
@@ -267,6 +277,8 @@ class Rescale:
             assert self.implied is not None and self.implied.at_sample_size is not None
             line[IMPLIED_AT_KEY] = self.implied.at_sample_size.as_dict()
             line[STORED_N_EVIDENCE] = self.stored_n_evidence
+            if self.typed_n:
+                line[TYPED_N] = self.typed_n
         return line
 
 
@@ -277,9 +289,10 @@ def read_table(path: Path) -> list[dict[str, str]]:
         if tuple(reader.fieldnames or ()) not in _TABLE_HEADERS:
             raise EffectRescaleRefusal(
                 f"{path}: its columns are not {', '.join(TABLE_COLUMNS)}, then optionally "
-                f"{SOURCE_UNIT}, then optionally {STORED_N_EVIDENCE}"
+                f"{SOURCE_UNIT}, then optionally {STORED_N_EVIDENCE} and after it {TYPED_N}"
             )
-        rows = [{SOURCE_UNIT: "", STORED_N_EVIDENCE: "", **_stripped(row)} for row in reader]
+        rows = [{SOURCE_UNIT: "", STORED_N_EVIDENCE: "", TYPED_N: "", **_stripped(row)}
+                for row in reader]
     _require_one_row_each(path, rows)
     return rows
 
@@ -370,7 +383,7 @@ def _judged(
     if after == before and factor == 1.0:
         raise ValueError("nothing to correct: neither its values nor its label would change")
     return Rescale(row["analysis_id"], index, basis, factor, before, after,
-                   row["source"], row["reason"], implied, unit, evidence)
+                   row["source"], row["reason"], implied, unit, evidence, row.get(TYPED_N, ""))
 
 
 def _source_unit(row: Mapping[str, str], basis: Basis) -> str:
@@ -410,12 +423,15 @@ def _after(
 
 def _stored_n_evidence(row: Mapping[str, str], basis: Basis) -> str:
     """Why a `correct_sd` row's stored N are the study's, as the table states it; refused
-    where it is missing or says the stored N is an effective one, and on any other basis."""
+    where it is missing or says the stored N is an effective one, and on any other basis,
+    as an N typed for it is (`TYPED_N`, judged with its release by `_no_n_to_measure_by`)."""
     evidence = row.get(STORED_N_EVIDENCE, "")
     if basis is not Basis.CORRECT_SD:
         if evidence:
             raise ValueError(
                 f"{STORED_N_EVIDENCE} is stated for correct_sd only, not {basis.value}")
+        if row.get(TYPED_N, ""):
+            raise ValueError(f"{TYPED_N} is typed for correct_sd only, not {basis.value}")
         return ""
     if not evidence:
         raise ValueError(
@@ -1093,7 +1109,7 @@ class RescaleRun:
              IMPLIED_AT_KEY: (None if a.implied is None or a.implied.at_sample_size is None
                               else a.implied.at_sample_size.as_dict()),
              SOURCE_UNIT: a.source_unit or None,
-             STORED_N_EVIDENCE: a.stored_n_evidence or None}
+             STORED_N_EVIDENCE: a.stored_n_evidence or None, TYPED_N: a.typed_n or None}
             for a in self.analyses
         ]
         return {**vars(self), "seconds": round(self.seconds, 3), "analyses": analyses}
@@ -1216,9 +1232,9 @@ def _measure(
                                     held, correcting, stored)
     if not sizes:
         return {}, unmeasured
-    own_n = _own_n(sizes, held, correcting)
+    own_n, typed = _by_n(sizes, held, correcting)
     try:
-        found = measure_implied_sds(source, sizes, n_workers, own_n=own_n)
+        found = measure_implied_sds(source, sizes, n_workers, own_n=own_n, typed_n=typed)
     except NoGrid as exc:  # each Analysis it would measure, named with the other faults
         return {}, {**unmeasured, **{held[index]["analysis_id"]: exc.reason for index in sizes}}
     except ImpliedSdRefusal as exc:
@@ -1226,16 +1242,23 @@ def _measure(
     return {held[index]["analysis_id"]: implied for index, implied in found.items()}, unmeasured
 
 
-def _correcting(rows: Sequence[Mapping[str, str]]) -> set[str]:
-    """The Analyses a `correct_sd` row names: each is measured at its own stored N."""
-    return {row["analysis_id"] for row in rows if row["basis"] == Basis.CORRECT_SD.value}
+def _correcting(rows: Sequence[Mapping[str, str]]) -> dict[str, str]:
+    """The Analyses a `correct_sd` row names, each with the N it types ("" for none): each
+    is measured at its own stored N, or at the N typed for it."""
+    return {row["analysis_id"]: row.get(TYPED_N, "") for row in rows
+            if row["basis"] == Basis.CORRECT_SD.value}
 
 
-def _own_n(
-    sizes: Mapping[int, float], held: Sequence[Mapping[str, str]], correcting: set[str]
-) -> list[int]:
-    """Of the Analyses measured, by `analysis_index`, those measured at their own stored N."""
-    return [index for index in sizes if held[index]["analysis_id"] in correcting]
+def _by_n(
+    sizes: Mapping[int, float], held: Sequence[Mapping[str, str]],
+    correcting: Mapping[str, str],
+) -> tuple[list[int], dict[int, int]]:
+    """Of the Analyses measured, by `analysis_index`, those measured at their own stored N,
+    and those at the N typed for them, with it."""
+    typed = {index: int(correcting[held[index]["analysis_id"]]) for index in sizes
+             if correcting.get(held[index]["analysis_id"])}
+    return [index for index in sizes
+            if held[index]["analysis_id"] in correcting and index not in typed], typed
 
 
 @dataclass(frozen=True)
@@ -1256,19 +1279,20 @@ def _opted_out(provenance: Mapping[str, Any]) -> dict[str, str]:
 
 
 def _measurable(
-    ids: Sequence[str], held: Sequence[Mapping[str, str]], correcting: set[str] | None = None,
-    stored: _StoredN | None = None,
+    ids: Sequence[str], held: Sequence[Mapping[str, str]],
+    correcting: Mapping[str, str] | None = None, stored: _StoredN | None = None,
 ) -> tuple[dict[int, float], dict[str, str]]:
     """The N of each of ``ids`` that can be measured, by `analysis_index`, and why each other
     cannot; each of ``correcting`` (`correct_sd`) at its own stored N, which ``stored`` says
-    whether the release keeps."""
+    whether the release keeps, or at the N its row types where it keeps none."""
     by_id = {row["analysis_id"]: (index, row) for index, row in enumerate(held)}
+    correcting = correcting or {}
     sizes, unmeasured = {}, {}
     for aid in ids:
         index, row = by_id[aid]
         why = _unmeasurable(row)
-        if why is None and aid in (correcting or ()):
-            why = _no_stored_n(index, row, stored or _StoredN(None, {}))
+        if why is None and aid in correcting:
+            why = _no_stored_n(index, row, stored or _StoredN(None, {}), correcting[aid])
         if why is None:
             sizes[index] = _sample_size(row)
         else:
@@ -1276,9 +1300,12 @@ def _measurable(
     return sizes, unmeasured
 
 
-def _no_stored_n(index: int, row: Mapping[str, str], stored: _StoredN) -> str | None:
-    """Why a `correct_sd` row cannot be measured at its own stored N, or None: an SD no build
-    estimated from its source's frequencies, an N column opted out, or no per-variant N."""
+def _no_stored_n(
+    index: int, row: Mapping[str, str], stored: _StoredN, typed: str = ""
+) -> str | None:
+    """Why a `correct_sd` row cannot be measured at its own stored N, or at the N it types
+    (``typed``), or None: an SD no build estimated from its source's frequencies, an
+    interaction test, or an N that is not there to measure by (`_no_n_to_measure_by`)."""
     method = row.get("original_sd_method", "")
     if method == OriginalSdMethod.ESTIMATED_FROM_REFERENCE_MAF.value:
         return (
@@ -1296,15 +1323,36 @@ def _no_stored_n(index: int, row: Mapping[str, str], stored: _StoredN) -> str | 
             "joint test: its SE depends on how common the exposure is too, so the SD its cells "
             "imply is no evidence of the trait's"
         )
+    return _no_n_to_measure_by(index, row, stored, typed)
+
+
+def _no_n_to_measure_by(
+    index: int, row: Mapping[str, str], stored: _StoredN, typed: str
+) -> str | None:
+    """Why a `correct_sd` row has no N to measure by, or None. Without a typed N: an N column
+    opted out, or none kept per variant. With one: a typed N that is no whole number, or an
+    Analysis whose per-variant N the release keeps, by which it is measured instead."""
+    keeps = row["analysis_id"] not in stored.opted_out and (
+        stored.grid is None or index in stored.grid)
+    if typed:
+        if not _WHOLE.fullmatch(typed):
+            return f"the table's {TYPED_N} {typed!r} is no whole number of people"
+        if keeps:
+            return (
+                f"the release holds per-variant N for it: the table's {TYPED_N} {typed} is "
+                "for an Analysis it keeps none for, and this one is measured at its own"
+            )
+        return None
     if row["analysis_id"] in stored.opted_out:
         return (
             f"its N column was opted out ({stored.opted_out[row['analysis_id']]}): it holds no "
-            "N to measure by"
+            f"N to measure by, unless the table types its {TYPED_N}"
         )
-    if stored.grid is not None and index not in stored.grid:
+    if not keeps:
         return (
             "the release holds no per-variant N for it (sample_size_scope "
-            f"{row.get('sample_size_scope', '')!r}): there is no N but the recorded one"
+            f"{row.get('sample_size_scope', '')!r}): there is no N but the recorded one, "
+            f"unless the table types its {TYPED_N}"
         )
     return None
 
@@ -1611,7 +1659,8 @@ _EXTRA_KEYS: Mapping[str, frozenset[frozenset[str]]] = {
     Basis.LINEAR_0_1.value: frozenset({frozenset(), frozenset({IMPLIED_KEY})}),
     Basis.DIVIDE_SD.value: frozenset({frozenset({IMPLIED_KEY, SOURCE_UNIT})}),
     Basis.CORRECT_SD.value: frozenset({
-        frozenset({IMPLIED_KEY, IMPLIED_AT_KEY, STORED_N_EVIDENCE})}),
+        frozenset({IMPLIED_KEY, IMPLIED_AT_KEY, STORED_N_EVIDENCE}),
+        frozenset({IMPLIED_KEY, IMPLIED_AT_KEY, STORED_N_EVIDENCE, TYPED_N})}),
 }
 
 
@@ -1619,16 +1668,34 @@ def _is_line(line: Any) -> bool:
     """One of the four shapes the command writes: a bare line; a `linear_0_1` line whose
     guard read the cells, with `implied_sd`; a `divide_sd` line, with `implied_sd` and the
     `source_unit` the table stated; a `correct_sd` line, whose `implied_sd` alone carries the
-    stored N it used, with `implied_sd_at_sample_size` and the `stored_n_evidence` stated."""
+    stored N it used, with `implied_sd_at_sample_size` and the `stored_n_evidence` stated,
+    and the `n` typed where it was measured by one."""
     if not isinstance(line, Mapping):
         return False
     extra = frozenset(line) - LINE_KEYS
     if not _is_bare_line({key: value for key, value in line.items() if key not in extra}):
         return False
-    holds = {**_EXTRA_HOLDS, IMPLIED_KEY: _is_implied_at_own_n} if (
-        line["basis"] == Basis.CORRECT_SD.value) else _EXTRA_HOLDS
-    return extra in _EXTRA_KEYS.get(line["basis"], frozenset({frozenset()})) and all(
+    holds = _holds(line["basis"])
+    shaped = extra in _EXTRA_KEYS.get(line["basis"], frozenset({frozenset()})) and all(
         holds[key](line[key]) for key in extra)
+    return shaped and _measured_by_its_typed_n(line)
+
+
+def _holds(basis: str) -> Mapping[str, Callable[[Any], bool]]:
+    """What each extra key of a line of ``basis`` must hold: a `correct_sd` line's
+    `implied_sd` carries the N it was measured by."""
+    if basis == Basis.CORRECT_SD.value:
+        return {**_EXTRA_HOLDS, IMPLIED_KEY: _is_implied_at_own_n}
+    return _EXTRA_HOLDS
+
+
+def _measured_by_its_typed_n(line: Mapping[str, Any]) -> bool:
+    """A line that types an N measured by it alone: its `implied_sd`'s N that one, least to
+    most. A line that types none holds anything `_is_implied_at_own_n` allows."""
+    if TYPED_N not in line:
+        return True
+    typed = int(line[TYPED_N])
+    return bool(line[IMPLIED_KEY]["n"] == {"min": typed, "median": float(typed), "max": typed})
 
 
 def _is_unit(value: Any) -> bool:
@@ -1675,6 +1742,7 @@ _EXTRA_HOLDS: Mapping[str, Callable[[Any], bool]] = {
     IMPLIED_AT_KEY: _is_implied,
     SOURCE_UNIT: _is_unit,
     STORED_N_EVIDENCE: _is_unit,
+    TYPED_N: lambda value: isinstance(value, str) and bool(_WHOLE.fullmatch(value)),
 }
 
 

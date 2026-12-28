@@ -116,9 +116,10 @@ def mistaken(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 def write_table(path: Path, rows: list[tuple[str, ...]]) -> Path:
     """The table, with a `source_unit` column where a row states one (a `divide_sd` row),
-    and a `stored_n_evidence` column after it where a row states that (a `correct_sd` row)."""
+    a `stored_n_evidence` column after it where a row states that (a `correct_sd` row), and
+    an `n` column after that where a row types one."""
     widest = max((len(row) for row in rows), default=len(TABLE_COLUMNS))
-    columns = (*UNIT_TABLE_COLUMNS, "stored_n_evidence")[:max(widest, len(TABLE_COLUMNS))]
+    columns = (*UNIT_TABLE_COLUMNS, "stored_n_evidence", "n")[:max(widest, len(TABLE_COLUMNS))]
     padded = [(*row, *[""] * (len(columns) - len(row))) for row in rows]
     path.write_text("\n".join("\t".join(line) for line in [columns, *padded]) + "\n")
     return path
@@ -1398,12 +1399,153 @@ def test_a_corrected_line_is_read_back_and_told_from_the_other_three(
     ([("q", "correct_sd", "sd", "", "", "s", "r", "", EVIDENCE),
       ("r", "correct_sd", "sd", "", "", "s", "r", "", EVIDENCE),
       ("w", "correct_sd", "sd", "", "", "s", "r", "", EVIDENCE)], r"'q': .*; 'r': .*; 'w': "),
+    # A typed n is for an Analysis whose per-variant N the release does not keep, whole.
+    ([("p", "correct_sd", "sd", "", "", "s", "r", "", EVIDENCE, "5000")],
+     r"'p': correct_sd: the release holds per-variant N for it: the table's n 5000 is for "),
+    *[([("r", "correct_sd", "sd", "", "", "s", "r", "", EVIDENCE, typed)],
+       rf"'r': correct_sd: the table's n {typed!r} is no whole number of people")
+      for typed in ("5,000", "0", "5000.5", "-5000", "n/a")],
+    ([("q", "undo_sd", "log_or", "1", "1", "s", "r", "", "", "5000")],
+     "n is typed for correct_sd only, not undo_sd"),
+    ([("w", "correct_sd", "sd", "", "", "s", "r", "", EVIDENCE, "5000")],
+     r"'w': correct_sd: its original_sd_method 'declared_standardised' is no SD estimated"),
 ])  # fmt: skip
 def test_a_correct_sd_row_the_release_contradicts_is_refused_by_name(
     stored_n: Path, tmp_path: Path, rows: list[tuple[str, ...]], message: str
 ) -> None:
     with pytest.raises(EffectRescaleRefusal, match=message):
         rescale_effects(stored_n, write_table(tmp_path / "bad.tsv", rows), plan_only=True)
+
+
+TYPED_ROWS = [(aid, "correct_sd", "sd", "", "", "PMID 7", "SD estimated at 20,000", "",
+               f"one n throughout; {aid}'s paper gives 5,000", "5000") for aid in "ro"]
+
+
+@pytest.fixture(scope="module")
+def n_typed(stored_n: Path, tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
+    """`r` and `o` corrected by the n their table types: the release keeps no per-variant N
+    for either, `r`'s being one N throughout and `o`'s column opted out."""
+    root = tmp_path_factory.mktemp("n-typed")
+    table = write_table(root / "table.tsv", [P_ROW, *TYPED_ROWS])
+    result = CliRunner().invoke(app, [
+        OPERATION, str(stored_n), str(table), "--into", str(root / "fixed"), "--n-workers", "2",
+    ])  # fmt: skip
+    assert result.exit_code == 0, result.output
+    return {"path": root / "fixed", "report": json.loads(result.stdout), "table": table}
+
+
+def test_correct_sd_measures_by_a_typed_n_where_the_release_keeps_none(
+    stored_n: Path, n_typed: dict[str, Any]
+) -> None:
+    """At the typed 5,000 `r`'s and `o`'s cells imply 0.5, as `p`'s do at their own N, and
+    the same limits hold; the line records the n as typed, and the N it measured by."""
+    lines = {a["analysis_id"]: a for a in n_typed["report"]["analyses"]}
+    rows, was = _rows(n_typed["path"]), _rows(stored_n)
+    for aid in "ro":
+        line = lines[aid]
+        assert line["implied_sd"]["sd"] == pytest.approx(0.5, rel=3e-3)
+        assert line["implied_sd"]["cells"] == N_ROWS, "every cell, at the one n"
+        assert line["implied_sd"]["n"] == {"min": 5000, "median": 5000.0, "max": 5000}
+        assert line["implied_sd_at_sample_size"]["sd"] == pytest.approx(1.0, rel=3e-3)
+        assert line["n"] == "5000"
+        assert line["factor"] == 2.4 / float(rows[aid]["original_sd"])
+        assert float(rows[aid]["original_sd"]) == pytest.approx(1.2, rel=3e-3)
+        assert rows[aid]["sample_size"] == was[aid]["sample_size"] == "20000"
+    assert lines["p"]["n"] is None, "a line measured at its stored N types none"
+    for aid in N_SD:
+        old = query_store(stored_n).analysis(aid)
+        new = query_store(n_typed["path"]).analysis(aid)
+        factor = lines[aid]["factor"] if aid in lines else 1.0
+        np.testing.assert_allclose(new["se"], old["se"] * factor,
+                                   rtol=2**-11 if aid in lines else 0)
+    assert validate_store(n_typed["path"]).ok
+
+
+def test_a_typed_line_is_read_back_and_held_to_its_n(n_typed: dict[str, Any]) -> None:
+    record = _manifest(n_typed["path"])["provenance"]["effect_rescale"]
+    assert effect_rescale.record_faults(record) == []
+    line = {a["analysis_id"]: a for a in record["analyses"]}["r"]
+    assert set(line) - effect_rescale.LINE_KEYS == {
+        "implied_sd", "implied_sd_at_sample_size", "stored_n_evidence", "n"}
+    for broken in (
+        {**line, "n": "5001"}, {**line, "n": 5000}, {**line, "n": ""}, {**line, "n": "5,000"},
+        {**line, "implied_sd": {**line["implied_sd"],
+                                "n": {"min": 4000, "median": 5000.0, "max": 6000}}},
+        {**line, "basis": "divide_sd"},
+    ):
+        assert effect_rescale.record_faults({**record, "analyses": [broken]}), broken
+
+
+def _spliced_with_an_add(genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """`hybrid_sample_size_study`'s completed Hybrid with an Increment spliced in: `added`
+    holds three observed cells in the Dense Component (N 4,000, 4,500 and 4,700), two
+    imputed ones, and one observed in the Overflow (N 4,800), its index after SOURCE's;
+    `const`, a kept SOURCE Analysis, holds one N throughout and keeps none. Each was
+    divided by an SD of 0.5 a build estimated at the recorded 10,000."""
+    from tests.hybrid_sample_size_study import _completed, build_study, write_study
+    from tests.test_cpra_completion import _project_on_the_first_eigenvector
+    from tests.test_hybrid_sample_size_splice import ADDED, _increment, _spliced
+
+    _project_on_the_first_eigenvector(monkeypatch)
+    built = tmp_path / "built"
+    built.mkdir()
+    store = build_study(built, genome, write_study(built))
+    source = _completed(store, tmp_path, genome)
+    increment, record = _increment(source, store, tmp_path, genome, monkeypatch,
+                                   {"added": ADDED})
+    result = _spliced(source, increment, record, genome, tmp_path)
+    assert result.exit_code == 0, (result.output, result.exception)
+    spliced = tmp_path / "spliced"
+    rows = read_analyses(spliced / "analyses.tsv").rows
+    estimated = {"original_sd": "0.5", "original_sd_dispersion": "0.01",
+                 "original_sd_method": "estimated_from_source_maf"}
+    write_analysis_columns(spliced / "analyses.tsv", {
+        column: [value if r["analysis_id"] in ("added", "const") else r[column] for r in rows]
+        for column, value in estimated.items()})
+    return spliced
+
+
+def test_correct_sd_corrects_an_analysis_a_splice_added_in_both_components(
+    genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An Analysis a splice added is measured by its own column of the spliced Dense grid,
+    under its new index, and every SE of it, the Overflow's and the imputed cells' too, takes
+    the factor; a kept Analysis keeping no per-variant N is measured by the n typed for it.
+    The study holds a handful of cells: the floor of 100 is not this test's."""
+    spliced = _spliced_with_an_add(genome, tmp_path, monkeypatch)
+    rows = _rows(spliced)
+    assert (rows["added"]["analysis_index"], rows["added"]["sample_size_scope"]) == (
+        "5", "variant_level"), "fixture: the add's index is after SOURCE's, and it keeps N"
+    assert 5 in _manifest(spliced / "dense")["encoding"]["n_grid"]["analysis_index"]
+    assert rows["const"]["sample_size_scope"] == "analysis_level"
+    before = {aid: query_store(spliced).analysis(aid) for aid in rows}
+    added = before["added"]
+    assert list(added["association_status"]) == ["observed"] * 3 + ["imputed"] * 2 + [
+        "observed"], "fixture: three observed Dense cells, two imputed, one Overflow"
+    assert list(added["n"][[0, 1, 2, 5]]) == [4000, 4500, 4700, 4800]
+    monkeypatch.setattr(effect_rescale, "MIN_IMPLIED_CELLS", 2)
+    table = write_table(tmp_path / "t.tsv", [
+        ("added", "correct_sd", "sd", "", "", "s", "r", "", EVIDENCE),
+        ("const", "correct_sd", "sd", "", "", "s", "r", "", "one n throughout", "5000")])
+    run = rescale_effects(spliced, table, into=tmp_path / "fixed", n_workers=2)
+    lines = {a.analysis_id: a for a in run.analyses}
+    implied = lines["added"].implied
+    assert implied is not None and implied.n is not None
+    assert (implied.cells, implied.n.as_dict()) == (
+        3, {"min": 4000, "median": 4500.0, "max": 4700}), "its Dense observed cells, own N"
+    se, eaf = added["se"][:3].astype(float), added["eaf"][:3].astype(float)
+    assert implied.sd == pytest.approx(
+        float(np.median(se * np.sqrt(2 * eaf * (1 - eaf) * added["n"][:3]))), rel=1e-6)
+    assert lines["const"].implied is not None and lines["const"].implied.n is not None
+    assert lines["const"].implied.n.as_dict() == {"min": 5000, "median": 5000.0, "max": 5000}
+    after = {aid: query_store(tmp_path / "fixed").analysis(aid) for aid in rows}
+    for aid in rows:
+        factor = lines[aid].factor if aid in lines else 1.0
+        np.testing.assert_array_equal(after[aid]["z"], before[aid]["z"])
+        np.testing.assert_allclose(after[aid]["se"], before[aid]["se"] * factor,
+                                   rtol=2**-10 if aid in lines else 0)
+    assert lines["added"].factor == pytest.approx(1 / implied.sd, rel=1e-3)
+    assert validate_store(tmp_path / "fixed").ok
 
 
 def test_correct_sd_rows_that_cannot_be_measured_are_refused_with_every_other(

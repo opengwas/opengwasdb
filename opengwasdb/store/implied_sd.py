@@ -24,7 +24,8 @@ cells, its dispersion the MAD of the same values, and N its `sample_size`.
   cell's stored N (`encoding.n_grid`, ADR 0117) in place of that one figure, over its
   observed cells that hold one, the grid's codes read in the same window as the planes.
   The same cells are measured at its `sample_size` as well (`ImpliedSd.at_sample_size`),
-  so a reviewer sees both.
+  so a reviewer sees both. An Analysis whose per-variant N the release does not keep is
+  measured so at one N a reviewer typed (`typed_n`), over all its observed cells.
 """
 
 from __future__ import annotations
@@ -120,12 +121,14 @@ class ImpliedSd:
 
 def measure_implied_sds(
     release: Path, sample_sizes: Mapping[int, float], n_workers: int = 1,
-    own_n: Collection[int] = (),
+    own_n: Collection[int] = (), typed_n: Mapping[int, int] | None = None,
 ) -> dict[int, ImpliedSd]:
     """The implied SD of each Analysis ``sample_sizes`` names (by `analysis_index`, with
     its N), from ``release``'s observed cells (module docstring); of those ``own_n`` names,
-    at each cell's own stored N, over the cells that hold one. An Analysis with no usable
-    cell has a NaN SD and 0 cells: the caller judges it."""
+    at each cell's own stored N, over the cells that hold one; of those ``typed_n`` names,
+    at the N it gives, as if each cell had stored it. An Analysis with no usable cell has a
+    NaN SD and 0 cells: the caller judges it."""
+    typed = dict(typed_n or {})
     if not _require_usable(sample_sizes):
         return {}
     component = _grid_component(release)
@@ -133,7 +136,8 @@ def measure_implied_sds(
     z = store.arrays()["z"]
     columns = _grid_columns(store, sorted(own_n))
     order = _spread_windows(int(z.shape[0]), inner_chunk_of(z)[0])
-    samples = {index: _Sample(own_n=index in columns) for index in sample_sizes}
+    samples = {index: _Sample(own_n=index in columns or index in typed, typed_n=typed.get(index))
+               for index in sample_sizes}
     taken = 0
     while taken < len(order) and not _all_full(samples):
         windows = order[taken : taken + max(_FIRST_ROUND, taken)]
@@ -229,9 +233,11 @@ def _window_bytes(windows: Sequence[tuple[int, int]], n_columns: int) -> int:
 @dataclass
 class _Sample:
     """One Analysis's evidence so far: its usable cells' SEs, EAFs and, where it is measured
-    at its own N (``own_n``), stored N, in window order."""
+    at its own N (``own_n``), stored N, in window order; the N typed for it, where it was
+    (``typed_n``), in place of each cell's."""
 
     own_n: bool = False
+    typed_n: int | None = None
     se: list[np.ndarray] = field(default_factory=list)
     eaf: list[np.ndarray] = field(default_factory=list)
     n: list[np.ndarray] = field(default_factory=list)
@@ -246,7 +252,8 @@ class _Sample:
         if room > 0 and len(se):
             self.se.append(se[:room])
             self.eaf.append(eaf[:room])
-            self.n.append(n[:room])
+            self.n.append(n[:room] if self.typed_n is None
+                          else np.full(min(room, len(se)), float(self.typed_n)))
             self.held += min(room, len(se))
 
     def estimate(self, sample_size: float) -> ImpliedSd:

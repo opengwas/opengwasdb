@@ -16,7 +16,7 @@ traits to be converted in place to log odds, and approved `divide_sd` for its 39
 count traits (opengwasdb-stores#643). Its 256 continuous traits are not to be changed. The release itself
 needs the owner's separate approval.
 
-Amended on 28 December 2026 (decisions 21 to 25, below): an SD a build estimated at a recorded
+Amended on 28 December 2026 (decisions 21 to 26, below): an SD a build estimated at a recorded
 `sample_size` that the Analysis's per-variant N contradict. The owner decided that day that 75
 of OGS-00011's published quantitative Analyses are corrected in place by the sample size the Store
 holds for each variant (opengwasdb-stores#647); the limits are this change's.
@@ -286,6 +286,13 @@ each variant, with `sample_size` left as recorded; that the 30 whose recorded to
 right are left; and that those still unclear are left and named in the erratum unless a
 paper settles them. The limits below were set in this change, not by the owner.
 
+Measured since, by the data session's count: 37 more published studies, among 533 judged
+free of other faults, are over 10% off at their own N, and so are 22 of the 202 testable
+Analyses of the splice that follows, their recorded total being the largest n while most
+variants have far fewer (GIANT's waist and BMI studies record 322,154 against a typical
+233,524). The plan is one in-place correction, after that splice, of the 69, the 22 and
+those of the 37 found sound, so `correct_sd` must work on a spliced Store.
+
 ### Decision
 
 21. **`correct_sd`**, a new basis, to `sd`: the factor is `original_sd / (original_sd s)`,
@@ -299,14 +306,19 @@ paper settles them. The limits below were set in this change, not by the owner.
     `original_sd_method`, `original_effect_scale` and `sample_size` stand. The table never
     carries `s`.
 22. **It is refused, by Analysis and with every other fault**, where the release keeps no
-    per-variant N for the Analysis (its stored N do not vary, so it is `analysis_level`),
-    where its N column was opted out (`provenance.sample_size.excluded`, named with its
-    reason), where its `original_sd_method` is not `estimated_from_source_maf` (an SD from
+    per-variant N for the Analysis (its stored N do not vary, so it is `analysis_level`)
+    and the table types none (decision 26), where its N column was opted out
+    (`provenance.sample_size.excluded`, named with its reason) and no N is typed, where its `original_sd_method` is not `estimated_from_source_maf` (an SD from
     a panel's frequencies included), where its `eaf_source` is `reference_panel`, where
     `s` is within 5% of 1, where the dispersion in the trait's units exceeds 0.5, or where
     fewer than 100 cells give it. The 5% is the estimate's own reproducibility: OGS-00011's
     800 `variant_level` Analyses estimated from source frequencies, measured again at their
     recorded `sample_size` (1 by construction), are within 5% of 1 for 94%, within 1% for 87%.
+    At each one's own N, a limit of 5% leaves 199 of those 800 (25%) correctable and one of
+    10% 178 (22%); the 21 between are none of the 69, whose nearest is 14% from 1. At the
+    recorded N, where any distance is the estimate's own scatter, 46 (5.8%) lie beyond 5%
+    and 17 (2.1%) beyond 10%. The 5% stands: a 10% limit would refuse GCST90013422, whose
+    typed N gives 0.949 (decision 26), and the factor its source gives agrees to 0.03%.
 23. **The table states its evidence** in `stored_n_evidence`, a column after `source_unit`
     (and refused on any other basis): why the stored N, not the recorded total, is the
     study's. Loh's BOLT-LMM studies put the effective N in their file's `n`, and there the
@@ -321,16 +333,29 @@ paper settles them. The limits below were set in this change, not by the owner.
     median and most stored N it used), and the line adds `implied_sd_at_sample_size` and
     `stored_n_evidence`. A reader tells this fourth shape from decision 12's three by its
     basis, and refuses an `implied_sd` with `n` on any other.
+26. **A typed N, for an Analysis whose release keeps none per variant.** Where every row of
+    its file holds one N, ADR 0117 stores no per-variant N, and six of the 75 are so. The
+    table may then give that N in `n`, a column after `stored_n_evidence`: a whole number
+    of people, refused where the release keeps per-variant N for the Analysis (it is then
+    measured at its own), where it is no whole number, and on any other basis. Its
+    Analysis's observed cells are measured as if each stored it, with decision 21's
+    estimator and decision 22's limits; an Analysis whose N column was opted out may be
+    given one too. The line records it as typed (`n`, a string), and its `implied_sd`'s
+    `n` is that N least, median and most, which a reader holds it to.
 
 ### Considered options
 
 - **Estimate from per-variant N at resolve.** The lasting fix: a build would then never
   write the wrong SD. It changes `resolve_manifest.py` and `resolve.py`, on which the
-  registry's receipts rest, and every Store built since; it is later work.
+  registry's receipts rest, and the SD of every Store built since: of the 533 published
+  studies the data session judged free of other faults, 37 are over 10% off at their own
+  N, and so are 22 of the splice's 202 testable Analyses. It is the next engine change
+  after the splice, which goes ahead on 0.47.0 unchanged.
 - **Take the factor from the verdict file** (`recorded_over_right_sd`). Rejected for decision
   2's reason; it is the yardstick the result is compared with.
-- **Measure an `analysis_level` Analysis at its one file N.** The Store does not hold that N
-  (ADR 0117 keeps none for an N that does not vary), so it would have to be typed.
+- **Leave an `analysis_level` Analysis uncorrected.** The Store does not hold its one file
+  N (ADR 0117 keeps none for an N that does not vary). Rejected for decision 26: the N is
+  typed, with its evidence, and measured by the same estimator and limits.
 
 ### Consequences
 
@@ -344,6 +369,10 @@ paper settles them. The limits below were set in this change, not by the owner.
     1.06 at its N and 1.12 at the recorded total). Planning took 83 s, of which 40 s is the
     measurement's 128 windows (cold chunk reads in the Association Reader); the parent
     peaked at 0.3 GB.
+  - **The same 6, each given its file's one N (decision 26)**, plan too: factors 1.054 to
+    2.101, within -0.22% to 0.00% of `recorded_over_right_sd`, the recorded `sample_size`
+    giving 1.000 to 1.002 on the same cells, dispersion at most 0.016. GCST90013422 measures
+    0.949 at 19,705, so its `original_sd` goes from 1.119 to 1.061. Planning them took 28 s.
   - **The 30 "recorded right"**: 29 are refused, 22 for holding no per-variant N and 7 as
     interaction tests; GCST007431 would plan, at a factor of 0.897. Its stored N is the
     wrong one by its verdict, so only a reviewer's `stored_n_evidence` stops it.
@@ -362,3 +391,6 @@ paper settles them. The limits below were set in this change, not by the owner.
   per-variant N has a median of 0.9937 to 1.0082, and its 1st to 99th percentiles lie within
   0.07% of that median; |beta| alike. The offset is the estimate's: 20,000 on-panel cells
   of the Dense Component against every row of the source.
+- An Analysis a splice added, its index after SOURCE's, is measured by its own column of the
+  spliced Dense grid, and every SE it has, Dense, imputed and Overflow alike, takes the
+  factor (`tests/test_effect_rescale.py`).

@@ -3240,7 +3240,8 @@ _RESCALE_TABLE = Annotated[
         "divide_sd or correct_sd), stored_effect_scale, n_cases, n_controls, source, reason, "
         "and, for a divide_sd row, source_unit: the unit its source measured the trait in; "
         "then, for a correct_sd row, stored_n_evidence: why the stored per-variant N, not "
-        "the recorded sample_size, is the study's."
+        "the recorded sample_size, is the study's; then n: the one N a correct_sd row "
+        "measures by where the release keeps no per-variant N for its Analysis."
     ),
 ]
 _RESCALE_INTO = Annotated[
@@ -3271,8 +3272,9 @@ def rescale_effects_command(
     `linear_0_1` row declared standardised, are measured first: the SD the Analysis's own
     observed cells imply. A `correct_sd` row is measured at each cell's own stored N, for an
     SD a build estimated at a sample_size those N contradict, and states its
-    `stored_n_evidence`. Prints, as JSON, each Analysis's factor and implied SD, and the
-    cells rescaled per array."""
+    `stored_n_evidence`; or, where the release keeps no per-variant N, at the `n` it
+    types. Prints, as JSON, each Analysis's factor and implied SD, and the cells rescaled
+    per array."""
     from opengwasdb.store.effect_rescale import EffectRescaleRefusal, rescale_effects
 
     try:
