@@ -621,7 +621,7 @@ def _panel_input(given: str) -> PanelInput:
 def panukb_panel_command(
     out: Annotated[Path, typer.Argument(help="the panel root; OUT/ANCESTRY must not exist")],
     *,
-    ancestry: Annotated[str, typer.Option(help="a Pan-UKB ancestry: AFR, AMR, CSA, EAS, MID")],
+    ancestry: Annotated[str, typer.Option(help="AFR, AMR, EAS, MID, or SAS (Pan-UKB's CSA)")],
     blocks: Annotated[
         list[Path],
         typer.Option(help="a regions file (`chr start end`, optionally `ancestry`); repeat"),

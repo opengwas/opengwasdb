@@ -87,7 +87,7 @@ class _Build:
         """Every part's name and size as the bucket lists them, read once for a work directory."""
         path = self._work / "parts.json"
         if not path.exists():
-            atomic_json(path, listing(parts_prefix(self._ancestry), self._fetch))
+            atomic_json(path, listing(parts_prefix(self._release.group), self._fetch))
         found: list[dict[str, Any]] = json.loads(path.read_text())
         return found
 
@@ -114,7 +114,7 @@ class _Build:
                                   processes=self._resources.lift_processes)
         Parts(
             folder / "parts", self._listing(), fetch=self._fetch,
-            prefix=parts_prefix(self._ancestry),
+            prefix=parts_prefix(self._release.group),
         ).ensure_all(stage_parts(record), self._resources.downloads)
         return folder
 

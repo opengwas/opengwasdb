@@ -4266,7 +4266,8 @@ covariance matrix (`opengwasdb ld panukb-panel`; source kind `panukb_matrix`), i
 over the root of its two variances, not rounded and with no pair filled, so it records no
 `quantisation`. The generator MUST refuse a block holding a pair the release did not measure, which
 it stores as 0 or not at all. A row past the release's 10 Mb band of the rest of its block MUST be
-dropped. A row's MAC is min(f, 1 − f)·2n of its published ALT frequency.
+dropped. A row's MAC is min(f, 1 − f)·2n of its published ALT frequency. A panel's
+ancestry is the one Stores name: SAS is read from Pan-UKB's CSA group, which the source's `id` names.
 
 ## 14. Reference completion method requirements
 
