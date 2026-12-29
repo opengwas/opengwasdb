@@ -73,7 +73,8 @@ opengwasdb splice-release  SOURCE DEST  --add DONE | --drop ID,…
 - `--increment-of` gives routing SOURCE's axis as its reference, by CPRA. It excludes
   `--variant-reference`.
 - **A row that is not on the axis is dropped, and never silently.** The Admission record counts it
-  as `not_on_source_axis`. The splice's lineage entry keeps, for each added Analysis, how many rows
+  as `off_axis`, the reason it already has for a row whose variant no axis holds. A new reason would
+  move the Admission rule set, and a splice takes only a SOURCE built under the writer's own. The splice's lineage entry keeps, for each added Analysis, how many rows
   it had and how many were dropped, so the published release says so for good. `--plan` prints the
   same.
 - An Analysis left with no association is refused, as in any build (#613).
