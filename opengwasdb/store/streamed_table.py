@@ -27,6 +27,8 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -38,7 +40,7 @@ from opengwasdb.store import arrays as store_arrays
 from opengwasdb.store_reader.encoding.codec import SparseExactTable
 from opengwasdb.store_reader.layout import ArrayRole
 
-__all__ = ["EncodedTable", "StreamedTable"]
+__all__ = ["EncodedTable", "StreamedTable", "streamed_tables"]
 
 #: The sharding codec's layout `StreamedTable` writes, and no other.
 _INNER = [{"name": "bytes", "configuration": {"endian": "little"}}]
@@ -105,6 +107,26 @@ class StreamedTable:
         target = self.path / name / "c" / "0"
         target.parent.mkdir(parents=True, exist_ok=True)
         os.replace(self.parts[name], target)
+
+
+@contextmanager
+def streamed_tables(
+    path: Path, kinds: Mapping[str, type[SparseExactTable]]
+) -> Iterator[dict[str, StreamedTable]]:
+    """A Dense grid's exact-value tables, by index name, open to take their runs into the
+    group at ``path``: finished on leaving, or, on a failure, their partial shards removed."""
+    tables = {name: StreamedTable(path, kind, store_arrays.role_for_array_path(name)
+                                  or ArrayRole.EXCEPTION_TABLE)
+              for name, kind in kinds.items()}
+    try:
+        yield tables
+        group = store_arrays.open_group_for_write(path, "a")
+        for table in tables.values():
+            table.finish(group)
+    except BaseException:
+        for table in tables.values():
+            table.discard()
+        raise
 
 
 def _ascending(table_type: type[SparseExactTable], keys: np.ndarray, last: int | None) -> int:

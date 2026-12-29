@@ -94,6 +94,9 @@ The guarantee a Store Release makes about which source associations it retains, 
 **Completion State**:
 Whether a Store Release contains only source-observed associations or has also been completed against a reference variant set. Observed-Only and Reference-Completed releases share query concepts but differ in whether imputed associations may be present.
 
+**Observed View**:
+The source-observed associations of a Reference-Completed Store Release, without its Imputed Associations or the variants only the panel brought. `opengwasdb extract-observed` writes it as an Observed-Only release that can be completed again, for a Dense or a Hybrid Store (spec §20.6, ADR 0125). The Observed-View Check proves a completed release and an observed one agree on it.
+
 **LD Reference Panel**:
 The declared ancestry-specific LD resource used for reference completion. It defines the **Reference Variant Set** and provides LD information used to infer imputed associations. It is not an **LD Store** (see the LD Stores section) and not a **Source Panel**: an LD Store is published LD that clumping and proxy lookup read, built from a Source Panel's genotypes; an LD Reference Panel is what completion reads to impute.
 
