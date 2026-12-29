@@ -497,7 +497,7 @@ class IncrementTarget:
         """SOURCE as ``root`` holds it, after every refusal `open` makes, judged on
         ``root``'s manifests. ``fingerprint`` is SOURCE's as a caller took it once it had
         read the manifests ``root`` holds, and holds SOURCE to them (a splice,
-        `splice.InputManifests`, #597): the same attestation is judged against it, and
+        `splice.release.InputManifests`, #597): the same attestation is judged against it, and
         SOURCE is not inventoried again. Without one it is taken here, once the checks
         pass."""
         manifest = root.manifest
@@ -597,7 +597,7 @@ class IncrementTarget:
         beside its `float16` plane: for a release whose `se` is `int8_residual`, whose
         splice codes each added SE from the value a union build codes from, never a
         `float16` rounding (ADR 0112 §3, #355). Whether one does is
-        `splice_add.carries_exact_se`."""
+        `splice.add.carries_exact_se`."""
         return bool(self.encoding.se.is_residual)
 
     def encoding_for(self, has_eaf: bool) -> StoreEncoding:

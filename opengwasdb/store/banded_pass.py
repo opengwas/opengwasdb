@@ -21,8 +21,8 @@ pickled; each process opens what it reads for itself on its first band
 (`OpensOnce.opened`), and keeps that for every band it is given. Its consumers are
 whatever its `band` computes from the one read; it returns what the parent folds, which
 should be small. The splice proof's cell comparison and its count of the dropped
-Analyses' imputation failures are the first passes on it (`layouts.hybrid.splice_cells`,
-`layouts.hybrid.splice._failed_dropped`).
+Analyses' imputation failures are the first passes on it (`splice.cells`,
+`splice.release._failed_dropped`).
 """
 
 from __future__ import annotations

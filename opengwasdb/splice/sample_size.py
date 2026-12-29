@@ -30,7 +30,7 @@ from opengwasdb.store_reader.encoding.plan import N_GRID_ARRAY, N_MISSING
 from opengwasdb.store_reader.release import release_arrays
 
 if TYPE_CHECKING:
-    from opengwasdb.layouts.hybrid.splice import SplicePlan
+    from opengwasdb.splice.release import SplicePlan
 
 #: The side of a splice a grid column comes from.
 SOURCE, INCREMENT = "source", "increment"
@@ -121,7 +121,7 @@ def splice_plane(
     and an add's after them. The whole plane, kept rows and added alike, is written in
     windows of whole output shards across ``n_workers`` forked workers, at most
     ``segment_read`` codes a window (`_SplicedN`), as every other sequence is
-    (`splice.carry_segments`). A window reads each side's codes as runs, the segments that
+    (`splice.release.carry_segments`). A window reads each side's codes as runs, the segments that
     share a chunk one read (`chunk_runs`), and a chunk two windows read is read once, by
     the parent, before the workers fork (`_shared_chunks`): each chunk of each side's plane
     is read once. A side's plane is opened only where an Analysis of it keeps N, so a

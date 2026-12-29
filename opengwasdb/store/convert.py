@@ -1183,7 +1183,7 @@ def require_valid_staged_release(
     the verdict as `validate --format json` prints it (`ValidationResult.verdict`).
 
     Shared with the rewrite to 0.3.0 (`opengwasdb.store.rewrite`) and splice
-    (`layouts.hybrid.splice`), which raise their own `error` and name themselves as
+    (`splice.release`), which raise their own `error` and name themselves as
     `what`. `n_workers` is `validate --n-workers`: the report is the same at any size.
     The LD, Y and MT maps are `validate`'s clumping references. Splice reports the
     verdict, so the registry runs no second `validate` (ADR 0112
