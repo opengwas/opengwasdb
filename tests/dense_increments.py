@@ -22,6 +22,7 @@ from typer.testing import CliRunner
 
 from opengwasdb.admission import admission_record_for
 from opengwasdb.cli.main import app
+from tests.cli_output import normalize_cli_output
 from tests.cpra_genome import contig
 from tests.cpra_hybrid_cases import _HEADER, _VCF, _row
 from tests.dbsnp_writer_fixtures import dbsnp_writer_table, primary_genome
@@ -83,11 +84,11 @@ def cli(*args: str) -> str:
 
 
 def refused(*args: str) -> str:
-    """The message a command refuses with, its line breaks and box drawing taken out."""
+    """The message a command refuses with, as one unstyled line."""
     result = CliRunner().invoke(app, list(args))
     assert result.exit_code != 0, result.output
     text = result.output if isinstance(result.exception, SystemExit) else str(result.exception)
-    return " ".join(text.replace("│", " ").split())
+    return normalize_cli_output(text)
 
 
 class World:
