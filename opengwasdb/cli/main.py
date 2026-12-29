@@ -2595,6 +2595,53 @@ def _echo_dense_completion_result(result: Any, elapsed: float) -> None:
     )
 
 
+@app.command("extract-observed")
+def extract_observed_command(
+    source_path: Path,
+    dest_path: Path,
+    byte_genome: Annotated[
+        Path, typer.Option(help="The Byte Genome the release's CPRAs were formed on (spec §2)")
+    ],
+    dbsnp: Annotated[
+        Path, typer.Option(help="The derived dbSNP rsid table the release was named from")
+    ],
+    release_id: Annotated[
+        str | None, typer.Option(help="Default: the source's release id with -observed appended")
+    ] = None,
+    n_workers: Annotated[
+        int | None, typer.Option(min=1, help="Forked workers; default every CPU, capped by memory")
+    ] = None,
+) -> None:
+    """Write a completed release's observed associations as an Observed-Only release.
+
+    For completing a published Dense or Hybrid Store again, against another LD panel or
+    with other options, without building it from its study files: complete-dense or
+    complete-hybrid takes the release this writes as it takes a build's (ADR 0126). Every
+    observed association keeps its stored codes; the imputed ones, the variants no Analysis
+    observes, the Clumps, the Rho Matrix and the Indexed Variant Subsets are left out.
+
+    SOURCE_PATH, a Reference-Completed format 0.4.0 release, is only read. DEST_PATH must not
+    exist. check-observed-view DEST_PATH SOURCE_PATH then proves the one is the observed view
+    of the other. It repairs nothing: a wrong observed value is carried as it is stored."""
+    from opengwasdb.completion.extract_observed import ExtractionError, extract_observed
+
+    with _hybrid_completion_errors("source_path", "--dbsnp"):
+        try:
+            result, elapsed = _timed(
+                extract_observed, source_path, dest_path, byte_genome=byte_genome, dbsnp=dbsnp,
+                release_id=release_id, n_workers=_default_workers(n_workers),
+            )
+        except ExtractionError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+    _echo_summary({
+        "output_path": str(result.output_path), "release_id": result.release_id,
+        "n_analyses": result.n_analyses, "n_variants": result.n_variants,
+        "n_variants_dropped": result.n_variants_dropped, "n_dense_rows": result.n_dense_rows,
+        "n_observed_dense": result.n_observed_dense, "n_overflow": result.n_overflow,
+        "elapsed_s": round(elapsed, 1),
+    })
+
+
 @app.command("complete-dense")
 def complete_dense_command(
     source_path: Path,
