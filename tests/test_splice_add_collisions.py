@@ -15,12 +15,12 @@ import pytest
 from clump_stores import panel_rows
 from splice_releases import SUBSET, answer_proof_stood_down, copied, subset_list
 
-from opengwasdb.layouts.hybrid.splice import (
+from opengwasdb.splice.proof import prove_splice
+from opengwasdb.splice.release import (
     SpliceError,
     SpliceProofError,
     plan_splice,
 )
-from opengwasdb.layouts.hybrid.splice_proof import prove_splice
 from opengwasdb.store.collisions import COLLIDED_FILENAME, KNOWN_FILENAME
 from opengwasdb.store_reader.guard import ReleaseIdentity
 from tests.splice_add_cases import (
@@ -102,7 +102,7 @@ def test_the_merge_records_the_collisions_it_makes(
     """Two builds that name one variant's source two ways collide at the merge: the row
     is none, and the spliced record holds it, though neither build's record does (#522
     fix round 11)."""
-    from opengwasdb.layouts.hybrid.splice import SubsetInput, splice_release
+    from opengwasdb.splice.release import SubsetInput, splice_release
 
     alid = panel_rows()[5].alid
     increment, _ = _rewritten_sources(splice_increment, tmp_path / "i", {alid: "21:1:A:C"})
@@ -120,7 +120,7 @@ def test_a_drop_keeps_the_kept_rows_collisions(splice_seed: Path, tmp_path: Path
     only the dropped Analysis observed goes with the row (#522 fix round 11)."""
     from splice_releases import E_ONLY
 
-    from opengwasdb.layouts.hybrid.splice import SubsetInput, splice_release
+    from opengwasdb.splice.release import SubsetInput, splice_release
 
     kept, pruned = panel_rows()[40].alid, E_ONLY[0].alid
     source = _planted_collisions(splice_seed, tmp_path / "b", {kept, pruned})

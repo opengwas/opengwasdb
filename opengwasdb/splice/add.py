@@ -1,6 +1,6 @@
 """Splice's add direction: an Increment's Analyses enter a release (ADR 0112 §1-§5, §7, #522).
 
-`splice.py` owns the operation and its drop; this module is what an add brings to it:
+`release.py` owns the operation and its drop; this module is what an add brings to it:
 
 - **The refusals** an Increment meets before anything is staged (`plan_add`): the version
   gate, the panel identity, the id rules, every pin of §3's table (`increment.pin_mismatches`
@@ -54,10 +54,10 @@ from opengwasdb.layouts.hybrid.increment import (
     pin_mismatches,
     source_pins,
 )
-from opengwasdb.layouts.hybrid.splice_reference_n import column_faults, fills_reference_n
 from opengwasdb.model.analyses import COMPLETION_REFERENCE_N, SPLICE_OPTIONAL_COLUMNS
 from opengwasdb.model.info_score_policy import InfoScoreState
 from opengwasdb.model.maf_policy import MafState
+from opengwasdb.splice.reference_n import column_faults, fills_reference_n
 from opengwasdb.store import effect_rescale
 from opengwasdb.store.arrays import (
     R2_PRED,
@@ -93,12 +93,12 @@ log = logging.getLogger(__name__)
 
 
 class AddRefused(ValueError):
-    """An Increment `plan_add` refuses; `splice.py` raises it as a `SpliceError`."""
+    """An Increment `plan_add` refuses; `release.py` raises it as a `SpliceError`."""
 
 
 @dataclass(frozen=True)
 class HeldRelease(OpenGWASDBStore):
-    """An input as the splice first read its two manifests (`splice.InputManifests`,
+    """An input as the splice first read its two manifests (`splice.release.InputManifests`,
     #597): its `manifest` and its Dense Component's are those records, typed, never the
     files read again, so every check of the plan -- the Increment's schema and its indexed
     records beside SOURCE's, the pins, the planes, the names -- judges the release the join
@@ -137,7 +137,7 @@ def plan_add(
     source_fingerprint: Mapping[str, Any],
 ) -> AddSide:
     """The add's refusals (§1, §3), in the order a request meets them; the Increment
-    itself is already opened by `splice._refuse_increment` (the version gate, the scope,
+    itself is already opened by `splice.release._refuse_increment` (the version gate, the scope,
     the panel identity). Each input is its manifests as the splice first read them
     (`HeldRelease`), and ``source_fingerprint`` SOURCE's as the splice took it."""
     ids = tuple(row["analysis_id"] for row in increment_table.rows)
@@ -170,7 +170,7 @@ def _refuse_uncarried_records(
     """The Increment's per-Analysis provenance, by the check its writing meets
     (`refuse_unsupported_provenance`), on both manifests, and each indexed record beside
     SOURCE's, before anything is staged rather than hours into the splice (#579, #597).
-    SOURCE's own is `splice.plan_splice`'s, a drop's too."""
+    SOURCE's own is `splice.release.plan_splice`'s, a drop's too."""
     for theirs, mine, where in ((source, increment, ROOT_MANIFEST), (
             source.dense_component(), increment.dense_component(), DENSE_MANIFEST)):
         refuse_unsupported_provenance(
@@ -1196,7 +1196,7 @@ _KNOWN = frozenset(KEYED_RECORDS) | frozenset(SPARSE_RECORDS)
 #: (`store.sample_size_repair`, spec §21.4).
 REPAIR = "sample_size_repair"
 
-#: The lists of `analysis_id`s a splice filters to the kept (`splice._kept_provenance`):
+#: The lists of `analysis_id`s a splice filters to the kept (`splice.release._kept_provenance`):
 #: `repair-sample-sizes`' flagged Analyses, beside its lines (`SPARSE_RECORDS`, #597).
 ID_LISTS = ((REPAIR, "flagged"),)
 

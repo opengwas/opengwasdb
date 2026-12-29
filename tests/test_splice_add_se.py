@@ -34,7 +34,7 @@ from splice_releases import (
 )
 
 from opengwasdb.encoding import SE_EXCEPTION_BUDGET
-from opengwasdb.layouts.hybrid.splice import SpliceError, SubsetInput, splice_release
+from opengwasdb.splice.release import SpliceError, SubsetInput, splice_release
 from opengwasdb.store_reader.release import release_arrays
 
 KEPT = ["b", "c", "d", "e"]
@@ -265,9 +265,9 @@ def test_the_cell_proof_refuses_an_added_se_past_the_bound(
 ) -> None:
     """An added SE code moved one step decodes `exp(step)` away, past half a step of the
     Increment's exact value: the cell proof names it. Unmoved, the copy proves."""
-    from opengwasdb.layouts.hybrid import splice_proof
-    from opengwasdb.layouts.hybrid.splice import SpliceProofError, plan_splice
-    from opengwasdb.layouts.hybrid.splice_proof import prove_splice
+    from opengwasdb.splice import proof as splice_proof
+    from opengwasdb.splice.proof import prove_splice
+    from opengwasdb.splice.release import SpliceProofError, plan_splice
     from opengwasdb.store_reader.guard import ReleaseIdentity
 
     plan = plan_splice(seed, add=increment, drop=["a"])
@@ -287,8 +287,8 @@ def test_the_answer_proof_holds_an_added_se_to_the_half_step(
     """The answer proof's `se` allowance is what lets an added Analysis's answers agree:
     at none, a residual-coded SE differs from the Increment's exact one, so the comparison
     is not vacuous; `se` and `beta` are where it differs."""
-    from opengwasdb.layouts.hybrid import splice_proof
-    from opengwasdb.layouts.hybrid.splice import plan_splice
+    from opengwasdb.splice import proof as splice_proof
+    from opengwasdb.splice.release import plan_splice
     from opengwasdb.store_reader.guard import ReleaseIdentity
 
     answers = spliced["report"]["proof"]["answer_proof"]["added"]
@@ -308,7 +308,7 @@ def test_the_added_answer_proof_holds_float16_endpoint_rounding(
     decoded: float, agrees: bool,
 ) -> None:
     from opengwasdb.encoding.codec import StoreCodec, decoded_se_differs
-    from opengwasdb.layouts.hybrid.splice_proof import _se_held
+    from opengwasdb.splice.proof import _se_held
     from opengwasdb.store_reader.encoding.plan import (
         EafEncoding,
         SeEncoding,
@@ -389,8 +389,8 @@ def test_a_nan_relative_error_fails_its_gate() -> None:
     """A gate passes a value within its budget and nothing else: a NaN worst error fails,
     as a build's `_decide_se` fails one, and the refusal names it."""
     from opengwasdb.encoding.se_counts import SeExceptionCounts
-    from opengwasdb.layouts.hybrid.splice_add import AddRefused
-    from opengwasdb.layouts.hybrid.splice_se import _Measured, _refuse_gates
+    from opengwasdb.splice.add import AddRefused
+    from opengwasdb.splice.se import _Measured, _refuse_gates
 
     measured = _Measured(np.array([100]), np.array([0]), np.array([float("nan")]),
                          SeExceptionCounts.zeros(1))
@@ -416,7 +416,7 @@ def test_a_malformed_se_exceptions_record_is_refused_before_any_write(
 ) -> None:
     """An `analyses` that is not a list of entries cannot be filtered or joined, and its
     `over_budget` cannot be taken again: refused by name, for a drop as for an add."""
-    from opengwasdb.layouts.hybrid.splice import plan_splice
+    from opengwasdb.splice.release import plan_splice
 
     def malformed(record: dict[str, Any]) -> None:
         record["analyses"] = {entry["analysis_id"]: entry for entry in record["analyses"]}
@@ -450,8 +450,8 @@ def test_an_added_analysis_its_owner_cannot_fit_is_refused_by_name() -> None:
     """Cells the owner's fit cannot solve, two at one frequency (no spread) for `y` and a
     single cell for `z`, are refused by name; `x`, fitted, is not named."""
     from opengwasdb.encoding.se import fit_each_analysis
-    from opengwasdb.layouts.hybrid.splice_add import AddRefused
-    from opengwasdb.layouts.hybrid.splice_se import _refuse_unfittable
+    from opengwasdb.splice.add import AddRefused
+    from opengwasdb.splice.se import _refuse_unfittable
 
     se = np.array([0.05, 0.07, 0.04, 0.06, 0.09])
     eaf = np.array([0.1, 0.3, 0.2, 0.2, 0.4], np.float32)
@@ -603,7 +603,7 @@ def test_an_increment_without_exact_se_is_refused_for_a_residual_release(
     refused by name, before anything is written."""
     import shutil
 
-    from opengwasdb.layouts.hybrid.splice import plan_splice
+    from opengwasdb.splice.release import plan_splice
 
     copy = Path(shutil.copytree(increment, tmp_path / increment.name))
     shutil.rmtree(copy / component / "se_exact")

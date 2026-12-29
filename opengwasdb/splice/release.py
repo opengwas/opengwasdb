@@ -24,7 +24,7 @@ What a drop does, in one staged pass (`splice_release`):
 4. **Stage** a reflinked copy of the source (`store.rewrite.copy_release`), leaving out what is
    rebuilt, and rewrite through the maps (§4): Dense columns code for code
    (`splice_dense`, one banded pass on the workers), exception tables re-keyed
-   (`splice_dense.rekey_run` a band's run at a time, `rekey_ordinal_table`),
+   (`splice.dense.rekey_run` a band's run at a time, `rekey_ordinal_table`),
    Overflow segments (`carry_segments`) and its per-variant baseline (`scatter_onto_axis`), the
    shared axis and its sidecars (`variants.axis.write_variant_axis`), `dense_to_shared`, the
    Rho Matrix re-packed byte for byte, `completion_quality`, `analyses.tsv` and both manifests
@@ -93,7 +93,17 @@ from opengwasdb.layouts.dense.indexed_subsets import (
 )
 from opengwasdb.layouts.dense.rho import packed_pair_index, packed_pairs
 from opengwasdb.layouts.hybrid.complete import scatter_onto_axis
-from opengwasdb.layouts.hybrid.splice_add import (
+from opengwasdb.layouts.ragged.zarr_csr import analyses_spanning
+from opengwasdb.model.analyses import (
+    COMPLETION_N_BELOW_FLOOR_TOTAL,
+    COMPLETION_REFERENCE_N,
+    SPLICE_OPTIONAL_COLUMNS,
+    owes_orientation_record,
+    write_analyses,
+)
+from opengwasdb.model.file_stamp import FileStamp, file_stamp
+from opengwasdb.model.manifest import ADMISSION_COUNTS_FILE, ADMISSION_COUNTS_SHA256
+from opengwasdb.splice.add import (
     DENSE_MANIFEST,
     ID_LISTS,
     INDEXED_RECORDS,
@@ -122,48 +132,38 @@ from opengwasdb.layouts.hybrid.splice_add import (
     spliced_record,
     union_axis,
 )
-from opengwasdb.layouts.hybrid.splice_cpra import (
+from opengwasdb.splice.cpra import (
     CpraSpliceReferences,
     CpraUnionRows,
     cpra_union_rows,
     open_splice_references,
     write_cpra_axis,
 )
-from opengwasdb.layouts.hybrid.splice_dense import (
+from opengwasdb.splice.dense import (
     PLANE_ROLES,
     DenseMaps,
     DenseSurgery,
     splice_dense,
 )
-from opengwasdb.layouts.hybrid.splice_n import (
-    shard_windows_step,
-    splice_plane,
-    spliced_columns,
-    stamp_sample_size_encodings,
-)
-from opengwasdb.layouts.hybrid.splice_reference_n import (
+from opengwasdb.splice.reference_n import (
     filled_rows,
     filled_value,
     fills_reference_n,
     spliced_fieldnames,
 )
-from opengwasdb.layouts.hybrid.splice_reference_n import lineage_record as reference_n_lineage
-from opengwasdb.layouts.hybrid.splice_se import (
+from opengwasdb.splice.reference_n import lineage_record as reference_n_lineage
+from opengwasdb.splice.sample_size import (
+    shard_windows_step,
+    splice_plane,
+    spliced_columns,
+    stamp_sample_size_encodings,
+)
+from opengwasdb.splice.se import (
     AddedSe,
     completion_se_exceptions,
     fit_added_se,
     se_exception_entries,
 )
-from opengwasdb.layouts.ragged.zarr_csr import analyses_spanning
-from opengwasdb.model.analyses import (
-    COMPLETION_N_BELOW_FLOOR_TOTAL,
-    COMPLETION_REFERENCE_N,
-    SPLICE_OPTIONAL_COLUMNS,
-    owes_orientation_record,
-    write_analyses,
-)
-from opengwasdb.model.file_stamp import FileStamp, file_stamp
-from opengwasdb.model.manifest import ADMISSION_COUNTS_FILE, ADMISSION_COUNTS_SHA256
 from opengwasdb.store import arrays as store_arrays
 from opengwasdb.store.banded_pass import OpensOnce
 from opengwasdb.store.collisions import COLLISIONS, CollisionRecord, declares_record
@@ -434,7 +434,7 @@ class SplicePlan:
     source_spaces: CellSpaces
     #: The spliced shared axis's length: SOURCE's kept rows, and an add's new ones.
     n_variants_after: int = 0
-    #: What an add brings (`splice_add.plan_add`); None for a drop.
+    #: What an add brings (`splice.add.plan_add`); None for a drop.
     add: AddSide | None = None
     #: Which of SOURCE's shared rows a kept Overflow association holds, marked while the
     #: plan reads `variant_index` for the rows the drop prunes (`_observed_by`): the
@@ -447,7 +447,7 @@ class SplicePlan:
     #: Every row whose name or `source_alid` the merge changes, and every SOURCE blank it
     #: kept against an Increment name (§7, §12.3).
     name_changes: tuple[dict[str, Any], ...] = ()
-    #: A 0.4.0 add's union axis named (`splice_cpra.cpra_union_rows`): its CPRAs and
+    #: A 0.4.0 add's union axis named (`splice.cpra.cpra_union_rows`): its CPRAs and
     #: `source_cpra`s, taken once at planning, which the writer and the names proof reuse
     #: (#599). Not part of the plan's identity: ``name_changes`` records what it decides.
     cpra_union: CpraUnionRows | None = field(default=None, compare=False, repr=False)
@@ -850,7 +850,7 @@ def _added(
 ) -> AddSide | None:
     """The Increment, once past the version gate and its panel identity
     (`_refuse_increment`), after every other refusal it meets before anything is staged:
-    the id rules and the pins (`splice_add.plan_add`), each judged on both inputs'
+    the id rules and the pins (`splice.add.plan_add`), each judged on both inputs'
     manifests as the splice first read them (`HeldRelease`) and SOURCE's ``fingerprint``
     as the splice took it; None for a drop."""
     if increment is None:
@@ -2398,9 +2398,9 @@ def _kept_provenance(
     value: Any, plan: SplicePlan, kept_ids: set[str], path: tuple[str, ...] = ()
 ) -> Any:
     """`value` with every per-Analysis list filtered to the kept, by the one registry an
-    add appends by too (`splice_add.INDEXED_RECORDS`, `follows_membership`): a list of
+    add appends by too (`splice.add.INDEXED_RECORDS`, `follows_membership`): a list of
     records keyed by `analysis_id`, the lists of an indexed block, by index, and a list
-    of ids (`splice_add.ID_LISTS`), by id."""
+    of ids (`splice.add.ID_LISTS`), by id."""
     if isinstance(value, dict):
         return _kept_block(value, plan, kept_ids, path)
     if path in ID_LISTS:
@@ -2434,7 +2434,7 @@ def _dropped_disputes(provenance: dict[str, Any], plan: SplicePlan) -> None:
     manifest as the splice first read it. A manifest that records none is left without
     one, as SOURCE is."""
     from opengwasdb.layouts.hybrid.increment import BUILD_INPUTS
-    from opengwasdb.layouts.hybrid.splice_add import SourceDisputes, spliced_disputes
+    from opengwasdb.splice.add import SourceDisputes, spliced_disputes
 
     inputs = provenance.get(BUILD_INPUTS)
     if isinstance(inputs, dict) and isinstance(inputs.get("rsid_disputes"), dict):
@@ -2474,7 +2474,7 @@ def _added_provenance(
     dispute reaching (§7), from each input's record as the splice first read it, as the
     merge planned the names: a later splice withholds a name at them too."""
     from opengwasdb.layouts.hybrid.increment import BUILD_INPUTS, CPRA_BUILD_PINS
-    from opengwasdb.layouts.hybrid.splice_add import (
+    from opengwasdb.splice.add import (
         Membership,
         SourceDisputes,
         appended_provenance,
@@ -2515,7 +2515,7 @@ def _retake_se_exceptions(provenance: dict[str, Any]) -> None:
 
 def _refuse_malformed_se_exceptions(read: InputManifests) -> None:
     """Refuse, before anything is staged, a SOURCE whose Dense `completion.se_exceptions`
-    no splice can filter or join (`splice_se.se_exception_entries`)."""
+    no splice can filter or join (`splice.se.se_exception_entries`)."""
     completion = read.completion()
     if "se_exceptions" in completion:
         _as_refusal(se_exception_entries, completion["se_exceptions"])
@@ -2786,7 +2786,7 @@ def _proof_and_verdict(
     #599: on OGS-00011 the Increment's walk alone ran 32 min after the cells, validate 16
     min after the proof), and is reported as its own phase, ``beside`` the proof. Each
     fails the run by its own error, and a failure of both names the two."""
-    from opengwasdb.layouts.hybrid.splice_proof import Beside, prove_splice
+    from opengwasdb.splice.proof import Beside, prove_splice
 
     beside = Beside(validate)
     with phases.phase("proof"):

@@ -22,8 +22,8 @@ from splice_releases import SUBSET, answer_proof_stood_down, copied, subset_list
 from typer.testing import CliRunner
 
 from opengwasdb.cli.main import app
-from opengwasdb.layouts.hybrid import splice
 from opengwasdb.layouts.hybrid.increment import PINNED
+from opengwasdb.splice import release as splice
 from tests.splice_add_cases import (
     ADDED,
     EUR,
@@ -49,7 +49,7 @@ def legacy(
     `a` replaced from the Increment under the registry's attestation, through publication
     and `validate` (#522 fix round 2, 1). The Increment records a dispute reaching one of
     its variants, which the published release must keep (fix round 3, 2)."""
-    from opengwasdb.layouts.hybrid.splice import SubsetInput, splice_release
+    from opengwasdb.splice.release import SubsetInput, splice_release
 
     root = tmp_path_factory.mktemp("legacy")
     recorded = _manifest(splice_seed)["provenance"]["build_inputs"]
@@ -115,7 +115,7 @@ def test_an_attested_legacy_add_is_proven_again_over_its_attestation(
 ) -> None:
     """`--prove-only`'s owner re-proves the genuine legacy splice, planning its pins with
     the same attestation."""
-    from opengwasdb.layouts.hybrid.splice import SpliceRequest, prove_staged
+    from opengwasdb.splice.release import SpliceRequest, prove_staged
 
     run = prove_staged(legacy["source"], legacy["path"], SpliceRequest(
         drop=["a"], add=legacy["increment"], source_record=legacy["record"], ld_stores=EUR,
@@ -154,7 +154,7 @@ def chained(splice_seed: Path, tmp_path_factory: pytest.TempPathFactory) -> dict
     drop of `f` prunes."""
     from splice_increments import build_increment
 
-    from opengwasdb.layouts.hybrid.splice import SubsetInput, splice_release
+    from opengwasdb.splice.release import SubsetInput, splice_release
 
     root = tmp_path_factory.mktemp("chained")
     blank, twice = list(NAMED)[1], panel_rows()[12].alid
@@ -265,7 +265,7 @@ def test_a_merge_that_reads_an_incomplete_record_as_complete_fails_the_proof(
     """The proof reads each dispute record itself, never through the merge's reader: a
     merge that ignores `kept_unknown` fills both rows with I2's names, and the proof
     refuses them."""
-    from opengwasdb.layouts.hybrid.splice import SpliceProofError
+    from opengwasdb.splice.release import SpliceProofError
 
     def complete(source: Any) -> frozenset[str]:
         return frozenset(source.manifest.provenance["build_inputs"]["rsid_disputes"]["alids"])
@@ -282,7 +282,7 @@ def test_a_spliced_dispute_record_lists_every_withheld_row() -> None:
     rsID change to none), and no other change; `kept_unknown` where SOURCE recorded none
     or says its own kept rows are unknown, whose listed variants are kept all the same
     (#522 fix rounds 8 and 9)."""
-    from opengwasdb.layouts.hybrid.splice_add import SourceDisputes, spliced_disputes
+    from opengwasdb.splice.add import SourceDisputes, spliced_disputes
 
     changes = [{"alid": "21:1:A:G", "field": "rsid", "after": None},
                {"alid": "21:2:A:G", "field": "rsid", "after": "rs1"},
@@ -302,7 +302,7 @@ def test_a_kept_unknown_that_is_not_true_or_false_is_refused(
     splice_seed: Path, tmp_path: Path, value: Any
 ) -> None:
     """Read any other way it would decide which blanks a splice fills by guesswork."""
-    from opengwasdb.layouts.hybrid.splice_add import AddRefused, source_disputes
+    from opengwasdb.splice.add import AddRefused, source_disputes
     from opengwasdb.store import open_store
 
     def unknown(manifest: dict[str, Any]) -> None:
@@ -314,7 +314,7 @@ def test_a_kept_unknown_that_is_not_true_or_false_is_refused(
 
 
 def _legacy_subsets(legacy: dict[str, Any]) -> dict[str, Any]:
-    from opengwasdb.layouts.hybrid.splice import SubsetInput
+    from opengwasdb.splice.release import SubsetInput
 
     return {SUBSET: SubsetInput(Path(legacy["subset_list"]), "skip")}
 
@@ -324,7 +324,7 @@ def test_prove_only_hands_an_adds_attestation_to_the_proof(
 ) -> None:
     """The CLI forwards `--source-record` with `--add --prove-only` (#522 fix 9): checked
     at the call, with the proof itself stubbed; the proof is the test above's."""
-    from opengwasdb.layouts.hybrid import splice as splice_module
+    from opengwasdb.splice import release as splice_module
 
     seen: dict[str, Any] = {}
 
@@ -349,7 +349,7 @@ def test_an_added_analysis_with_no_eaf_has_no_budget_verdict() -> None:
     from types import SimpleNamespace
 
     from opengwasdb.encoding import EAF_EXCEPTION_BUDGET
-    from opengwasdb.layouts.hybrid.splice_add import ExceptionShare
+    from opengwasdb.splice.add import ExceptionShare
 
     share = ExceptionShare(np.array([0, 100]), np.array([0, 3]))
     plan = SimpleNamespace(added_ids=("x", "y"), added_se=None, add=SimpleNamespace(

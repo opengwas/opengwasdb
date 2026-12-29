@@ -235,8 +235,9 @@ def _n_is_carried_across_workers(
 
     from read_counts import OVERFLOW, counted_reads, rechunked
 
-    from opengwasdb.layouts.hybrid import splice, splice_n
     from opengwasdb.layouts.ragged.zarr_csr import write_sample_size_plane
+    from opengwasdb.splice import release as splice
+    from opengwasdb.splice import sample_size as splice_n
     from opengwasdb.store.rewrite import copy_release
     from opengwasdb.store_reader.layout import ArrayRole
 
@@ -471,7 +472,7 @@ def test_a_splice_reads_a_sample_size_as_completion_reads_it(sample_size: str) -
     from types import SimpleNamespace
 
     from opengwasdb.completion import r2_score
-    from opengwasdb.layouts.hybrid import splice_reference_n
+    from opengwasdb.splice import reference_n as splice_reference_n
 
     assert splice_reference_n.sample_size_reference_n is r2_score.sample_size_reference_n
     analysis: Any = SimpleNamespace(analysis_id="kept", sample_size=sample_size)
