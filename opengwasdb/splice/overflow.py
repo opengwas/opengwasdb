@@ -45,14 +45,14 @@ from opengwasdb.encoding.codec import (
     coded_cells_differ,
     exception_values,
 )
-from opengwasdb.layouts.hybrid.splice_cells import (
+from opengwasdb.splice.cells import (
     Run,
     TableRuns,
     bytes_differ,
     cells_differ,
     held_table,
 )
-from opengwasdb.layouts.hybrid.splice_n import chunk_runs
+from opengwasdb.splice.sample_size import chunk_runs
 from opengwasdb.store.arrays import SE_EXACT
 from opengwasdb.store.banded_pass import OpensOnce, RowWindow, banded_pass
 from opengwasdb.store.open import open_store
@@ -64,7 +64,7 @@ from opengwasdb.store_reader.manifest import release_spaces
 from opengwasdb.store_reader.release import release_arrays
 
 if TYPE_CHECKING:
-    from opengwasdb.layouts.hybrid.splice import SplicePlan
+    from opengwasdb.splice.release import SplicePlan
 
 __all__ = ["SPAN_ROWS", "OverflowProof", "prove_overflow_cells"]
 
@@ -297,7 +297,7 @@ class _OverflowWork(OpensOnce):
 
     @classmethod
     def of(cls, plan: SplicePlan, staged: Path) -> _OverflowWork:
-        from opengwasdb.layouts.hybrid.splice_proof import _se_half_step
+        from opengwasdb.splice.proof import _se_half_step
 
         kept = np.asarray(plan.analysis_map.kept, dtype=np.int64)
         paths = {"source": plan.source, "staged": staged,

@@ -12,11 +12,11 @@ import numpy as np
 import pytest
 from splice_releases import copied
 
-from opengwasdb.layouts.hybrid.splice import (
+from opengwasdb.splice.proof import prove_splice
+from opengwasdb.splice.release import (
     SpliceError,
     plan_splice,
 )
-from opengwasdb.layouts.hybrid.splice_proof import prove_splice
 from opengwasdb.store.collisions import COLLIDED_FILENAME
 from opengwasdb.store_reader.guard import ReleaseIdentity
 from tests.splice_add_cases import _manifest

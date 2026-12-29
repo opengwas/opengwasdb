@@ -40,7 +40,7 @@ import numpy as np
 
 from opengwasdb.encoding.se import AnalysisFits, fit_each_analysis
 from opengwasdb.encoding.se_counts import SeExceptionCounts
-from opengwasdb.layouts.hybrid.splice_add import AddedDense, AddedOverflow, AddRefused
+from opengwasdb.splice.add import AddedDense, AddedOverflow, AddRefused
 
 #: One batch of an added Analysis's cells: exact SEs, the frequencies a reader decodes at
 #: them, each cell's added Analysis, and, for a Dense band, its imputed mask.

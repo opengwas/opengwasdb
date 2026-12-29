@@ -28,12 +28,12 @@ from splice_releases import SUBSET, copied, subset_list
 from typer.testing import CliRunner
 
 from opengwasdb.cli.main import app
-from opengwasdb.layouts.hybrid import splice_proof
-from opengwasdb.layouts.hybrid.splice import (
+from opengwasdb.splice import proof as splice_proof
+from opengwasdb.splice.proof import prove_splice
+from opengwasdb.splice.release import (
     SpliceProofError,
     plan_splice,
 )
-from opengwasdb.layouts.hybrid.splice_proof import prove_splice
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.store_reader.guard import ReleaseIdentity
 from tests.splice_add_cases import (
@@ -293,7 +293,8 @@ def test_the_union_axis_maps_each_side_in_one_sort(
     of the two sides together, its maps read off that sort's runs, never an index hashed and
     looked up a row at a time: OGS-00011's union took 760 s that way, 292 s of it lookups,
     318 s the sort, most of the splice's planning (#599 fix 2)."""
-    from opengwasdb.layouts.hybrid import key_table, splice_add
+    from opengwasdb.layouts.hybrid import key_table
+    from opengwasdb.splice import add as splice_add
     from opengwasdb.variants.axis import sorted_alids
 
     source, increment = (splice_add.held_alids(p).tolist() for p in (splice_seed, splice_increment))

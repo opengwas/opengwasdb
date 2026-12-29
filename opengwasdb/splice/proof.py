@@ -1,6 +1,6 @@
 """Splice's proof (ADR 0112 §8b): the spliced axis held to SOURCE's and the Increment's, the
 cell proof of every kept and added Analysis, Rho, the §7 names, the dropped-id and
-pruned-ALID probes, and the answer proof. `splice.py` runs it before it publishes, and
+pruned-ALID probes, and the answer proof. `release.py` runs it before it publishes, and
 `--prove-only` runs it again on a release a splice wrote; it reads both releases and
 writes nothing.
 """
@@ -27,7 +27,12 @@ from opengwasdb.encoding.codec import (
     float16_se_spacing,
 )
 from opengwasdb.layouts.hybrid.increment import BUILD_INPUTS, PinError, require_splice_formats
-from opengwasdb.layouts.hybrid.splice import (
+from opengwasdb.model.analyses import COMPLETION_REFERENCE_N, SPLICE_OPTIONAL_COLUMNS
+from opengwasdb.splice.cells import prove_cells
+from opengwasdb.splice.cpra import cpra_origins, is_none
+from opengwasdb.splice.overflow import prove_overflow_cells
+from opengwasdb.splice.reference_n import filled_value
+from opengwasdb.splice.release import (
     IndexMap,
     SpliceError,
     SplicePlan,
@@ -36,11 +41,6 @@ from opengwasdb.layouts.hybrid.splice import (
     kept_pairs,
     spliced_spaces,
 )
-from opengwasdb.layouts.hybrid.splice_cells import prove_cells
-from opengwasdb.layouts.hybrid.splice_cpra import cpra_origins, is_none
-from opengwasdb.layouts.hybrid.splice_overflow import prove_overflow_cells
-from opengwasdb.layouts.hybrid.splice_reference_n import filled_value
-from opengwasdb.model.analyses import COMPLETION_REFERENCE_N, SPLICE_OPTIONAL_COLUMNS
 from opengwasdb.store.arrays import mask_plane, observed_cells
 from opengwasdb.store.collisions import COLLISIONS, CollisionRecord, CollisionRecordError, recorded
 from opengwasdb.store.open import open_store
@@ -1326,7 +1326,7 @@ def _prove_cpra_names(plan: SplicePlan, staged: Path) -> Iterator[str]:
 def _prove_cpra_union_names(
     plan: SplicePlan, staged: Path, increment: Path, increment_map: npt.NDArray[np.int64],
 ) -> Iterator[str]:
-    from opengwasdb.layouts.hybrid.splice import planned_cpra_union
+    from opengwasdb.splice.release import planned_cpra_union
 
     expected = np.asarray(planned_cpra_union(plan).origins, dtype=object)
     for rows, cpras, got in cpra_origins(staged):

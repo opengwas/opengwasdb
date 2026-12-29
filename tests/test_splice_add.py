@@ -35,13 +35,15 @@ from typer.testing import CliRunner
 
 from opengwasdb.build.eaf_orientation import EafOrientationError
 from opengwasdb.cli.main import app
-from opengwasdb.layouts.hybrid import splice, splice_add, splice_proof
 from opengwasdb.layouts.hybrid.increment import PINNED, PinError
-from opengwasdb.layouts.hybrid.splice import (
+from opengwasdb.model.analyses import write_analyses
+from opengwasdb.splice import add as splice_add
+from opengwasdb.splice import proof as splice_proof
+from opengwasdb.splice import release as splice
+from opengwasdb.splice.release import (
     SpliceError,
     plan_splice,
 )
-from opengwasdb.model.analyses import write_analyses
 from opengwasdb.store.collisions import COLLIDED_FILENAME, COLLISION_FILENAMES
 from opengwasdb.store_reader.analyses import read_analyses
 from tests.splice_add_cases import (
@@ -386,7 +388,7 @@ def test_a_resumed_increment_build_refuses_another_release_at_its_sources_path(
 
 
 def _splice(source: Path, increment: Path, destination: Path, drop: list[str]) -> Path:
-    from opengwasdb.layouts.hybrid.splice import SubsetInput, splice_release
+    from opengwasdb.splice.release import SubsetInput, splice_release
 
     splice_release(source, destination, add=increment, drop=drop, ld_stores=EUR,
                    indexed_subsets={SUBSET: SubsetInput(subset_list(source.parent), "skip")})
@@ -420,7 +422,7 @@ def test_increment_only_maf_evidence_is_rebuilt_for_the_kept(block: str) -> None
     rebuilt from what the absent block means (`unavailable`, `legacy_absent`, no
     threshold), its counts unknown, never 0, as the whole record its build writes; the
     Increment's own records stay as they are."""
-    from opengwasdb.layouts.hybrid.splice_add import Membership, appended_provenance
+    from opengwasdb.splice.add import Membership, appended_provenance
 
     declared = {"maf": DECLARED_MAF, "info_score": DECLARED_INFO}[block][:1]
     out = appended_provenance({}, {block: {"analyses": declared}}, Membership(("b",), ("f",)),
@@ -434,7 +436,7 @@ def test_an_absent_crossover_record_is_one_of_zeros(absent_on: str) -> None:
     (`hybrid.complete._Overwritten.read`), so a side without it overwrote none: it is
     rebuilt as zeros under the other side's keys, `n_below_floor` included, and joined
     (#579). Any other indexed record one side lacks is still refused."""
-    from opengwasdb.layouts.hybrid.splice_add import (
+    from opengwasdb.splice.add import (
         AddRefused,
         Membership,
         appended_provenance,
@@ -470,7 +472,7 @@ def test_a_crossover_record_held_but_malformed_is_refused(held: Any, on: str) ->
     """Only an absent `crossover_overwritten` key means zeros (#579, fix round 1): a record
     held as null, or one whose counts are not a non-negative integer per Analysis, is a lost
     or damaged record, not "nothing overwritten", and the add is refused by name."""
-    from opengwasdb.layouts.hybrid.splice_add import (
+    from opengwasdb.splice.add import (
         AddRefused,
         Membership,
         appended_provenance,
@@ -683,7 +685,7 @@ UNCARRIED: dict[str, tuple[str, str, Callable[[dict[str, Any]], None], str, bool
 
 def _splice_case(editable: dict[str, Path], destination: Path, adds: bool,
                  *, defer_proof: bool = False) -> None:
-    from opengwasdb.layouts.hybrid.splice import SubsetInput, splice_release
+    from opengwasdb.splice.release import SubsetInput, splice_release
 
     source = editable["SOURCE"]
     splice_release(source, destination, drop=["a"], ld_stores=EUR,
@@ -805,7 +807,7 @@ def _gone(name: str) -> Callable[[Path], None]:
 
 def _prove_case(editable: dict[str, Path], destination: Path, adds: bool) -> None:
     """`--prove-only` of `_splice_case`'s request (`prove_staged`)."""
-    from opengwasdb.layouts.hybrid.splice import SpliceRequest, SubsetInput, prove_staged
+    from opengwasdb.splice.release import SpliceRequest, SubsetInput, prove_staged
 
     source = editable["SOURCE"]
     prove_staged(source, destination, SpliceRequest(
@@ -1029,7 +1031,7 @@ def test_the_writer_writes_only_the_join_it_planned(
 
 
 def _drop_deferred(source: Path, destination: Path, drop: list[str]) -> None:
-    from opengwasdb.layouts.hybrid.splice import SubsetInput, splice_release
+    from opengwasdb.splice.release import SubsetInput, splice_release
 
     splice_release(source, destination, drop=drop, ld_stores=EUR, defer_proof=True,
                    indexed_subsets={SUBSET: SubsetInput(subset_list(source.parent), "skip")})
@@ -1040,7 +1042,7 @@ def _drop_deferred(source: Path, destination: Path, drop: list[str]) -> None:
 
 def test_an_add_with_no_new_entries_keeps_the_kept_buffers() -> None:
     """The one-buffer re-key (ADR 0112 §13) stays one buffer when nothing is added."""
-    from opengwasdb.layouts.hybrid.splice_add import merged_entries
+    from opengwasdb.splice.add import merged_entries
 
     keys, values = np.array([1, 5, 9], np.int64), np.array([0.1, 0.5, 0.9], np.float32)
     out = merged_entries((keys, values), (np.empty(0, np.int64), np.empty(0, np.float32)))
@@ -1114,7 +1116,7 @@ def test_a_table_written_run_by_run_refuses_a_run_out_of_order(tmp_path: Path) -
 
 
 def test_new_entries_merge_into_the_kept_order() -> None:
-    from opengwasdb.layouts.hybrid.splice_add import merged_entries
+    from opengwasdb.splice.add import merged_entries
 
     kept = (np.array([1, 5, 9], np.int64), np.array([1, 5, 9], np.float32))
     added = (np.array([0, 6, 7, 12], np.int64), np.array([0, 6, 7, 12], np.float32))
@@ -1226,7 +1228,7 @@ def test_a_completion_setting_missing_on_both_sides_is_refused(
 
 def test_an_add_onto_an_empty_kept_table_keeps_the_added_buffers() -> None:
     """Either side empty: the other is the table, no copy (#522 fix round 2, 9)."""
-    from opengwasdb.layouts.hybrid.splice_add import merged_entries
+    from opengwasdb.splice.add import merged_entries
 
     added = (np.array([2, 4], np.int64), np.array([0.2, 0.4], np.float32))
     out = merged_entries((np.empty(0, np.int64), np.empty(0, np.float32)), added)
@@ -1236,7 +1238,7 @@ def test_an_add_onto_an_empty_kept_table_keeps_the_added_buffers() -> None:
 def test_the_merge_fills_one_output_in_bounded_chunks(monkeypatch: pytest.MonkeyPatch) -> None:
     """Kept entries are placed a bounded chunk at a time, never with a table-length mask:
     with the chunk at 2, a 7-entry kept side merges correctly."""
-    from opengwasdb.layouts.hybrid import splice_add
+    from opengwasdb.splice import add as splice_add
 
     monkeypatch.setattr(splice_add, "_MERGE_CHUNK", 2)
     kept = (np.array([1, 3, 5, 7, 9, 11, 13], np.int64), np.arange(7, dtype=np.float32))
@@ -1273,7 +1275,7 @@ def test_the_merge_never_allocates_scratch_beyond_a_chunk(
     (#522 fix round 3, 7; fix round 4, 7)."""
     import tracemalloc
 
-    from opengwasdb.layouts.hybrid import splice_add
+    from opengwasdb.splice import add as splice_add
 
     chunk, n = 1_000, 1_000_000
     monkeypatch.setattr(splice_add, "_MERGE_CHUNK", chunk)
@@ -1298,7 +1300,7 @@ def test_a_literal_dotted_key_is_an_unknown_record() -> None:
     """Provenance paths are tuples throughout: a key spelled `build_inputs.source_assembly`
     is not that path, and its records are refused as unknown, never passed and dropped
     (#522 fix round 3, 8)."""
-    from opengwasdb.layouts.hybrid.splice_add import (
+    from opengwasdb.splice.add import (
         AddRefused,
         Membership,
         appended_provenance,

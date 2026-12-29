@@ -37,13 +37,13 @@ from typer.testing import CliRunner
 
 from opengwasdb.cli.main import app
 from opengwasdb.encoding.codec import SE_FLOAT16_MAX
-from opengwasdb.layouts.hybrid.splice_add import (
+from opengwasdb.model.analyses import write_analysis_columns
+from opengwasdb.query import query_store
+from opengwasdb.splice.add import (
     DENSE_MANIFEST,
     INCREMENT,
     ROOT_MANIFEST,
 )
-from opengwasdb.model.analyses import write_analysis_columns
-from opengwasdb.query import query_store
 from opengwasdb.store import effect_rescale, swap
 from opengwasdb.store.effect_rescale import (
     OPERATION,
@@ -558,7 +558,7 @@ def _splice_inputs(root: Path) -> list[str]:
 def test_a_splice_refuses_the_record_where_the_command_never_writes_it(
     corrected: dict[str, Any], where: str, side: str, message: str
 ) -> None:
-    from opengwasdb.layouts.hybrid.splice_add import (
+    from opengwasdb.splice.add import (
         AddRefused,
         ProvenanceManifest,
         ProvenanceSide,

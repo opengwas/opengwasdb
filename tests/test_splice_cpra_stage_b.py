@@ -16,7 +16,7 @@ from typer.testing import CliRunner
 
 from opengwasdb.cli.main import app
 from opengwasdb.layouts.hybrid.increment import IncrementTarget, PinError
-from opengwasdb.layouts.hybrid.splice import (
+from opengwasdb.splice.release import (
     SpliceError,
     SpliceRequest,
     SubsetInput,
@@ -99,8 +99,8 @@ def test_a_scored_hybrid_s_imputed_cells_are_not_observations_to_the_splice(
 ) -> None:
     """The splice names a variant observed only where some Analysis observed it: a cell whose
     `r2_pred` code is not 255 is a fill, read through the one predicate (#562)."""
-    from opengwasdb.layouts.hybrid.splice_add import observed_at
-    from opengwasdb.layouts.hybrid.splice_proof import _observed
+    from opengwasdb.splice.add import observed_at
+    from opengwasdb.splice.proof import _observed
     from opengwasdb.variants.axis import VariantAxis
 
     keys = ["1:100003:T:C", "1:100016:A:G", "1:100021:A:G"]  # observed, then the two filled
@@ -289,7 +289,8 @@ def test_a_deferred_proof_splices_without_proving_and_prove_only_proves_it_later
     targeted repair) writes the spliced release without the splice proof or `validate`: the
     report says each is deferred, and so does the lineage entry. `--prove-only` is
     unchanged and proves it afterwards. It is refused beside --plan or --prove-only."""
-    from opengwasdb.layouts.hybrid import splice, splice_proof
+    from opengwasdb.splice import proof as splice_proof
+    from opengwasdb.splice import release as splice
 
     destination = tmp_path / "spliced"
     args = [
@@ -343,7 +344,7 @@ def test_a_source_amended_as_the_last_fingerprint_walk_ends_is_refused(
     a fact amended into SOURCE as the last walk ends, once that walk has read its
     manifest, refuses both, and the deferred write publishes nothing, never a release
     whose lineage names the fingerprint of the release before it."""
-    from opengwasdb.layouts.hybrid import splice
+    from opengwasdb.splice import release as splice
     from opengwasdb.store.open import open_store
 
     source = completed_hybrid.resolve()

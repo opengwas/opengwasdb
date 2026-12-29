@@ -29,15 +29,15 @@ from typer.testing import CliRunner
 
 from opengwasdb.cli.main import app
 from opengwasdb.encoding import banding
-from opengwasdb.layouts.hybrid.splice import (
+from opengwasdb.query import query_store
+from opengwasdb.splice.proof import prove_answers, prove_splice
+from opengwasdb.splice.release import (
     SpliceError,
     SpliceProofError,
     SubsetInput,
     plan_splice,
     splice_release,
 )
-from opengwasdb.layouts.hybrid.splice_proof import prove_answers, prove_splice
-from opengwasdb.query import query_store
 from opengwasdb.store.fingerprint import release_fingerprint
 from opengwasdb.store_reader.analyses import AnalysesTable, read_analyses
 from opengwasdb.store_reader.guard import ReleaseIdentity
@@ -620,8 +620,8 @@ _PER_VARIANT = ("eaf_baseline", "eaf_exception_index", "eaf_exception_value")
 def _spans_of(monkeypatch: pytest.MonkeyPatch, release: Path) -> int:
     """Shrink the Overflow proof's windows to about a third of ``release``'s Overflow rows,
     in whole 8-row chunks, so its pass has several windows to split, and a long Analysis
-    is split across two (`splice_overflow.SPAN_ROWS`); the windows' count."""
-    from opengwasdb.layouts.hybrid import splice_overflow
+    is split across two (`splice.overflow.SPAN_ROWS`); the windows' count."""
+    from opengwasdb.splice import overflow as splice_overflow
 
     ragged = zarr.open_group(str(release / "data.zarr" / "ragged"), mode="r")
     rows = int(ragged["z"].shape[0])
@@ -709,7 +709,7 @@ def test_the_overflow_proof_reads_only_the_chunks_kept_rows_touch(
     once across windows and workers, never a chunk of `c`'s alone, and no window decodes
     more SOURCE rows than `SPAN_ROWS` (#599 review 2: on OGS-00011 one 4M-row window
     decoded 65.0M SOURCE rows across dropped Analyses)."""
-    from opengwasdb.layouts.hybrid import splice_overflow
+    from opengwasdb.splice import overflow as splice_overflow
 
     _without_the_answer_proof(monkeypatch)
     out = tmp_path / "spliced.opengwasdb"
@@ -752,7 +752,7 @@ def test_the_spliced_overflow_baseline_reads_only_the_kept_segments(
     `variant_index` (`SplicePlan.kept_observed`), reading none of the sequence itself, never
     the whole of it loaded, gathered and sorted (#599: 881M rows as int64 on OGS-00011,
     twice over)."""
-    from opengwasdb.layouts.hybrid import splice
+    from opengwasdb.splice import release as splice
 
     source = _sharded(splice_seed, tmp_path / "source")
     plan = plan_splice(source, drop=["c"])
@@ -1076,7 +1076,7 @@ def test_plan_refuses_a_rho_matrix_it_cannot_carry(splice_seed: Path, tmp_path: 
 def _without_the_answer_proof(monkeypatch: pytest.MonkeyPatch) -> None:
     """Stand the answer proof down where the cell proof is what a test proves: it is proven
     on the module's splice and by its own mutations, and costs seconds a run."""
-    from opengwasdb.layouts.hybrid import splice_proof
+    from opengwasdb.splice import proof as splice_proof
 
     monkeypatch.setattr(splice_proof, "_answer_proof", lambda *_args: ({}, []))
 
@@ -1086,7 +1086,8 @@ def test_the_proof_refuses_broken_surgery_and_publishes_nothing(
 ) -> None:
     """A Dense exception table re-keyed with the wrong values, and the Overflow baseline
     left on the old axis: the proof names both, and the staging directory goes."""
-    from opengwasdb.layouts.hybrid import splice, splice_dense
+    from opengwasdb.splice import dense as splice_dense
+    from opengwasdb.splice import release as splice
 
     real = splice_dense.rekey_run
 
@@ -1189,7 +1190,8 @@ def test_prove_only_proves_a_published_splice_and_writes_nothing(
     already wrote, the plan of SOURCE and the same request, and the identity its manifest
     records, with no surgery, and prints their report. Recording stubs stand in for both:
     the proof itself is proven on the module's splice."""
-    from opengwasdb.layouts.hybrid import splice, splice_proof
+    from opengwasdb.splice import proof as splice_proof
+    from opengwasdb.splice import release as splice
 
     calls: dict[str, Any] = {}
 
@@ -1238,7 +1240,8 @@ def test_prove_only_fails_by_the_name_of_what_failed(
     `--prove-only`, naming which; and where both fail, each is named, neither hidden by
     the other. The proof's cells and walks are real; validate is stubbed to fail or pass."""
     from opengwasdb.build.ordered_pool import ordered_map
-    from opengwasdb.layouts.hybrid import splice, splice_proof
+    from opengwasdb.splice import proof as splice_proof
+    from opengwasdb.splice import release as splice
 
     walks = splice_proof._answer_proof
 
@@ -1383,7 +1386,7 @@ def test_an_axis_mismatch_opens_the_spliced_release_for_no_query(
 ) -> None:
     """The axis check gates the whole proof: on a mismatch neither the dropped-id probe
     nor the projector runs (recording stubs), in `prove_splice` as `--prove-only` runs it."""
-    from opengwasdb.layouts.hybrid import splice_proof
+    from opengwasdb.splice import proof as splice_proof
     from opengwasdb.store import query_digests
 
     called: list[str] = []
@@ -1404,7 +1407,7 @@ def test_an_axis_mismatch_opens_the_spliced_release_for_no_query(
 def test_a_missing_alid_on_both_sides_is_a_difference() -> None:
     """Two rows that name no ALID do not agree: a missing ALID, on either side, differs
     (`ogquery.hybrid.misnamed_panel_rows`'s rule)."""
-    from opengwasdb.layouts.hybrid.splice_proof import _first_misnamed
+    from opengwasdb.splice.proof import _first_misnamed
 
     kept = np.array([0, 2, 3])
     assert _first_misnamed(kept, ["a", "c", "d"], ["a", "c", "d"]) is None
@@ -1417,7 +1420,7 @@ def test_the_pruned_probes_span_every_pruned_alid() -> None:
     """Of 39 pruned ALIDs, the 20 asked span them all, both ends included (§8b)."""
     from types import SimpleNamespace
 
-    from opengwasdb.layouts.hybrid.splice_proof import _pruned_spread
+    from opengwasdb.splice.proof import _pruned_spread
 
     alids = tuple(f"1:{i}:A:C" for i in range(39))
     spread = _pruned_spread(SimpleNamespace(removed_alids=alids))

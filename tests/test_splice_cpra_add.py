@@ -64,7 +64,7 @@ def _spy_hashing(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     from opengwasdb.completion import naming
     from opengwasdb.layouts.hybrid import build as hybrid_build
     from opengwasdb.layouts.hybrid import checkpoint as hybrid_checkpoint
-    from opengwasdb.layouts.hybrid import splice_cpra
+    from opengwasdb.splice import cpra as splice_cpra
     from opengwasdb.variants import dbsnp_build
 
     seen: list[str] = []
@@ -306,7 +306,7 @@ def test_native_cpra_add_writes_signed_overflow_and_proves_both_inputs(
     os.utime(payload, ns=(stat.st_atime_ns, stat.st_mtime_ns))
 
     # A consumed file changing after preflight, before the publication or proof check.
-    from opengwasdb.layouts.hybrid.splice_cpra import CpraSpliceReferences
+    from opengwasdb.splice.cpra import CpraSpliceReferences
 
     check = CpraSpliceReferences.require_unchanged
 
@@ -333,7 +333,7 @@ def test_the_union_names_each_row_once_and_refuses_what_the_record_loop_refused(
     a row named two ways, or given two `source_cpra`s, is refused."""
     import numpy as np
 
-    from opengwasdb.layouts.hybrid.splice_cpra import _merge_window
+    from opengwasdb.splice.cpra import _merge_window
     from opengwasdb.variants.dbsnp import DbsnpError
 
     def union() -> tuple[Any, Any, list[dict[str, str | None]]]:
@@ -370,7 +370,7 @@ def test_the_union_s_none_masks_never_build_a_python_list() -> None:
     names proof's) are numpy, never a Python list of the axis (#599 fix round 1)."""
     import numpy as np
 
-    from opengwasdb.layouts.hybrid.splice_cpra import is_none
+    from opengwasdb.splice.cpra import is_none
 
     class Unlisted(np.ndarray):
         def tolist(self) -> Any:  # a Python list of the axis is the cost being refused
@@ -382,8 +382,10 @@ def test_the_union_s_none_masks_never_build_a_python_list() -> None:
 
 
 def _spied_unions(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """Each CPRA union merged (`splice_cpra.cpra_union_rows`), wherever it is called from."""
-    from opengwasdb.layouts.hybrid import splice, splice_cpra, splice_proof
+    """Each CPRA union merged (`splice.cpra.cpra_union_rows`), wherever it is called from."""
+    from opengwasdb.splice import cpra as splice_cpra
+    from opengwasdb.splice import proof as splice_proof
+    from opengwasdb.splice import release as splice
 
     merged: list[str] = []
     real = splice_cpra.cpra_union_rows
@@ -406,7 +408,7 @@ def _spied_genome_hashes(monkeypatch: pytest.MonkeyPatch, genome: Path) -> list[
 
     from ogquery.genome import ByteGenome
 
-    from opengwasdb.layouts.hybrid import splice_cpra
+    from opengwasdb.splice import cpra as splice_cpra
 
     seen: list[str] = []
     real_compute, real_sha = ByteGenome._compute, splice_cpra.compute_file_sha256
@@ -606,7 +608,8 @@ def test_native_cpra_add_pins_judge_source_as_the_splice_read_it(
     never reaches the pins; the plan refuses it, naming the change (#597). Unamended, it
     plans."""
     from opengwasdb.layouts.hybrid import increment as increment_module
-    from opengwasdb.layouts.hybrid import splice, splice_add
+    from opengwasdb.splice import add as splice_add
+    from opengwasdb.splice import release as splice
     from opengwasdb.store.open import open_store
 
     source, increment, record, references = completed_pair
@@ -811,7 +814,7 @@ def test_a_source_completed_before_587_is_asked_at_the_reference_n_it_applied(
     largest N (12,000) that is not its `sample_size` (10,000). ogquery refuses its imputed
     rows (`MissingSampleSize`): SOURCE does not record which rule its completion applied.
     It applied `sample_size` (before #587), which the splice fills and states by one owner
-    (`splice_reference_n.filled_value`), so SOURCE's walk is asked at that N for each kept
+    (`splice.reference_n.filled_value`), so SOURCE's walk is asked at that N for each kept
     Analysis that needs it (`reference_ns`, ogquery's #599 lane), every column compared,
     and the splice is proved. An N the release contradicts is ogquery's to refuse, and
     the refusal is the proof's failure, by name: never a skip, and never ogquery's guess."""
@@ -819,8 +822,8 @@ def test_a_source_completed_before_587_is_asked_at_the_reference_n_it_applied(
 
     from ogquery.associations import MissingSampleSize
 
-    from opengwasdb.layouts.hybrid import splice_proof
-    from opengwasdb.layouts.hybrid.splice import plan_splice
+    from opengwasdb.splice import proof as splice_proof
+    from opengwasdb.splice.release import plan_splice
     from opengwasdb.store import query_digests
 
     source, increment, record, references = pre587_pair

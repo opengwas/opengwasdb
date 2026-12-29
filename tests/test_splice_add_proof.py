@@ -24,12 +24,14 @@ from splice_increments import (
 from splice_releases import SUBSET, copied, subset_list
 
 from opengwasdb.encoding import banding
-from opengwasdb.layouts.hybrid import splice, splice_overflow, splice_proof
-from opengwasdb.layouts.hybrid.splice import (
+from opengwasdb.splice import overflow as splice_overflow
+from opengwasdb.splice import proof as splice_proof
+from opengwasdb.splice import release as splice
+from opengwasdb.splice.proof import prove_splice
+from opengwasdb.splice.release import (
     SpliceProofError,
     plan_splice,
 )
-from opengwasdb.layouts.hybrid.splice_proof import prove_splice
 from opengwasdb.store_reader.guard import ReleaseIdentity
 from tests.splice_add_cases import ADDED, SPLICED, _manifest, _rewrite
 from tests.splice_add_cases import replaced as replaced
@@ -227,7 +229,7 @@ def test_the_cell_proof_names_an_added_overflow_eaf_not_coded_from_the_increment
     windows that read those rows, two workers splitting them)."""
     import zarr
 
-    from opengwasdb.layouts.hybrid import splice_overflow
+    from opengwasdb.splice import overflow as splice_overflow
 
     copy = copied(replaced["path"], tmp_path)
     ragged = zarr.open_group(str(copy / "data.zarr" / "ragged"), mode="r+")
@@ -602,7 +604,7 @@ def _counted_eaf_lookups(monkeypatch: pytest.MonkeyPatch, where: Path) -> Any:
     own = EafExceptionTable.lookup
 
     def lookup(self: Any, positions: np.ndarray) -> np.ndarray:
-        if any(frame.filename.endswith("splice_cells.py") for frame in traceback.extract_stack()):
+        if any(frame.filename.endswith("splice/cells.py") for frame in traceback.extract_stack()):
             with open(where / str(os.getpid()), "a", encoding="utf-8") as out:
                 out.write(f"{len(np.asarray(positions).reshape(-1))}\n")
         return own(self, positions)
