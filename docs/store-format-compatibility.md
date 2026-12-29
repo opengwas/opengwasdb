@@ -47,6 +47,11 @@ on the resulting CPRA axis, and records the Increment's content fingerprint in i
 lineage. When the splice keeps every SOURCE Analysis, both manifests carry the sum of
 the two builds' Admission totals.
 
+They also take a Reference-Completed Dense release of 0.4.0 (ADR 0125), never of an earlier
+format, and write 0.4.0. Its Variant Axis files are carried byte for byte, dbSNP names included.
+The rule `side_tables.eaf_baseline`, new with it, judges every release and moves no format: a
+cell it fails already read as having no frequency.
+
 Dense 0.4.0 completion reuses format 10 block checkpoints after verifying the
 source identity, Byte Genome sequence digest and LD Reference Panel digest.
 Older CPRA checkpoints require a fresh completion, and the refusal names the

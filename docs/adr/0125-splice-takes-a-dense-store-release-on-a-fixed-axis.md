@@ -6,8 +6,8 @@ Accepted by the owner, Gibran Hemani (`explodecomputer`), on 29 December 2026
 ([#624](https://github.com/opengwas/opengwasdb/pull/624)). Epic [#508](https://github.com/opengwas/opengwasdb/issues/508),
 milestone [#623](https://github.com/opengwas/opengwasdb/issues/623). Extends
 [ADR 0112](0112-splice-analyses-into-and-out-of-a-hybrid-store-release.md), which takes a Hybrid
-only; everything it decides for a Hybrid stands. §2, and §5's pins as the build and the
-completion of an Increment hold them, are implemented; the splice of a Dense release is not.
+only; everything it decides for a Hybrid stands. Implemented, but for the splices on real data
+(§8). *Corrected in implementation* marks what the code found to be otherwise.
 
 **The owner's decisions** (Gibran Hemani, 29 December 2026; recorded on #508 and
 opengwas/opengwasdb-stores#647):
@@ -91,6 +91,14 @@ The reference is a **fixed-axis rebuild**: one build of SOURCE's Analyses and th
 SOURCE's axis as its Variant Reference, completed against the same panel. The splice must equal it
 wherever ADR 0112 §8 requires equality, with that ADR's permitted differences.
 
+*Corrected in implementation, 29 December 2026.* The rebuild differs from the splice in two more
+ways, neither of them a statistic:
+
+- A joint build drops a key that a GRCh37 and a GRCh38 file both declare (§2). So the rebuild that a
+  splice of lifted sources is held to takes those sources already lifted.
+- A row that completion added, and that only an added Analysis observed, has no `source_cpra` in the
+  splice, because the axis files are SOURCE's bytes (§1). The rebuild records the Analysis's.
+
 A rebuild from the sources alone could hold more variants. That difference is the owner's decision,
 not a defect, and §2 records its size.
 
@@ -105,6 +113,8 @@ is the Increment's own.
 
 - **It equals the fixed-axis rebuild's.** A baseline is a median of the frequencies reported at the
   row, and SOURCE has none that count.
+- **Only observed frequencies count** towards it. An imputed cell's is the panel's, which the
+  build's own baselines never counted, so a row the Increment only imputes stays without one.
 - **It changes no kept answer**, because no kept cell there is coded against a baseline (Context).
   The splice checks this and doesn't assume it: a kept cell that holds a residual code on a filled
   row refuses the splice.
@@ -131,6 +141,24 @@ OGS-00009 included, is pinned by what it did record, and by the registry's attes
 | Ancestry fallback | Refused where the splice would switch it, as ADR 0112 §3 does |
 
 Name disputes and collision records aren't pinned: they decide names, and the names are SOURCE's.
+
+**What the spliced release records**, so that its next Increment can be pinned (added in
+implementation): a `build_inputs` true of every Analysis in it. It holds the pins, SOURCE's
+`variant_reference_sha256`, and `build_rules` and `source_assembly` only where they hold for the
+whole release (spec §2c). A pin SOURCE never recorded, and an attestation gave, is listed in
+`attested`. What the Increment's build read is in the lineage entry, whole.
+
+**Admission counts** (added in implementation). A splice restates the release's Admission totals
+(ADR 0112 §4). A Hybrid keeps each Analysis's counts for that. A Dense release keeps only their
+totals, so on its own no Dense release could give up an Analysis.
+
+- `--admission-record` gives the splice the Admission Record each build wrote beside its Store,
+  oldest first. They are believed only where they are under the release's rule set, name every
+  Analysis it holds, and add up to its totals, reason by reason. The seven published 0.4.0 Dense
+  Stores each have one that does (checked 29 December 2026). An add needs none.
+- The spliced release holds its totals alone, as any Dense release does.
+- A lineage entry that added and dropped nothing no longer voids the totals. OGS-00009 has one, for
+  its effect scales, and the check would have refused every add to it.
 
 ### 6. One splice, with the Hybrid's extra parts apart
 
@@ -183,6 +211,11 @@ rows read and by Analyses. The third is a target, to be measured.
 
 Only the shards from column 2,048 on are written; the rest stay reflinked. No plane is read more
 than once in the surgery and once in the proof.
+
+*Added in implementation:* before the surgery, an add into an `int8_residual` release reads the
+Increment's `eaf`, `se_exact` and mask twice, to fit each Analysis's SE model with the filled
+baselines, and then to hold it to the SE gates (ADR 0112, ruling 10). Both passes run on the
+workers. No plane of SOURCE is read for them.
 
 ### 10. Not covered
 

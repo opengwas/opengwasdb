@@ -16,6 +16,9 @@ Neither the table nor a copy of it is held anywhere: the serial surgery held OGS
 2.02e9-entry `eaf` table re-keyed and again merged, ~48 GB, and took 8,588 s over its
 planes in turn in one process.
 
+Every path here is a grid's own (`splice.release.SplicePlan.grid`): `dense/` in a Hybrid, the
+release itself in a Dense Store (ADR 0125 §6).
+
 A band also counts its stored cells, every `z` cell decoding to a value, so the splice's
 report counts them here, not in a second decode of the whole staged plane in one process
 afterwards (~25 min on OGS-00011).
@@ -35,6 +38,7 @@ import numpy as np
 from opengwasdb.layouts.dense.indexed_subsets import flat_column, flat_key, flat_row
 from opengwasdb.splice.add import (
     AddedDense,
+    AddRefused,
     ExceptionShare,
     merged_entries,
 )
@@ -79,9 +83,12 @@ class DenseMaps:
 
 @dataclass(frozen=True)
 class DenseSurgery:
-    """What the pass found: every stored Dense cell (a `z` cell decoding to a value)."""
+    """What the pass found: every stored Dense cell (a `z` cell decoding to a value), and,
+    where it was asked, the rows that hold no observed cell: how many, and how many of
+    those are off the LD panel, so hold nothing at all (ADR 0125 §1)."""
 
     stored_cells: int
+    unobserved_rows: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -100,6 +107,7 @@ class _Band:
     cells: np.ndarray
     exceptions: np.ndarray
     stored: int
+    unobserved: tuple[int, int] = (0, 0)
 
 
 def rekey_run(keys: np.ndarray, values: np.ndarray, maps: DenseMaps) -> Run:
@@ -116,31 +124,35 @@ def rekey_run(keys: np.ndarray, values: np.ndarray, maps: DenseMaps) -> Run:
 def splice_dense(
     source: Path, staged: Path, maps: DenseMaps, *, added: AddedDense | None,
     grid: list[SplicedColumn], share: ExceptionShare, n_workers: int,
+    count_unobserved: bool = False,
 ) -> DenseSurgery:
     """Rewrite the staged Dense planes, `n` grid and exact-value tables from SOURCE's (and
-    an add's), one shard row a band, on up to `n_workers` (module docstring)."""
-    src = release_arrays(source / "dense")
-    path = staged / "dense" / "data.zarr"
+    an add's), one shard row a band, on up to `n_workers` (module docstring); ``source`` and
+    ``staged`` are the two grids. A row whose EAF Baseline the add fills is refused where a
+    kept cell of it is coded against one (`_refuse_coded`)."""
+    src = release_arrays(source)
+    path = staged / "data.zarr"
     dst = store_arrays.open_group_for_write(path, "a")
-    layout = json.loads((source / "dense" / "manifest.json").read_text(encoding="utf-8"))
+    layout = json.loads((source / "manifest.json").read_text(encoding="utf-8"))
     planes = _planes(src, dst, maps, layout["provenance"]["dense"])
     _prepare_grid(dst, grid, int(src["z"].shape[0]))
     tables = {name: kind for name, kind in _exact_tables().items() if name in src}
     work = _DenseWork(str(source), str(staged), maps, tuple(planes), tuple(tables), tuple(grid),
-                      added)
+                      added, count_unobserved)
     bands = _shard_bands(dst, [p.name for p in planes] + ([N_GRID_ARRAY] if grid else []))
     height = max((r1 - r0 for r0, r1 in bands), default=0)
     passed = banded_pass(work, bands, n_workers, what="the splice's Dense surgery",
                          band_bytes=BYTES_PER_CELL * height * max(maps.n_before, maps.n_after),
                          attach=_SourceRuns(src, tables, maps.n_before).take)
-    return DenseSurgery(_written(passed, path, tables, share))
+    stored, unobserved = _written(passed, path, tables, share)
+    return DenseSurgery(stored, unobserved if count_unobserved else None)
 
 
 def _written(bands: Iterable[_Band], path: Path, tables: Mapping[str, type[SparseExactTable]],
-             share: ExceptionShare) -> int:
+             share: ExceptionShare) -> tuple[int, tuple[int, int]]:
     """The pass's bands folded (`_folded`), each table's runs written into its shard as they
-    come and the tables finished; the stored cells returned. A failure leaves no partial
-    shard behind."""
+    come and the tables finished; the stored cells and unobserved rows returned. A failure
+    leaves no partial shard behind."""
     with streamed_tables(path, tables) as written:
         return _folded(bands, written, share)
 
@@ -153,17 +165,19 @@ def _planes(src: Any, dst: Any, maps: DenseMaps, recorded: Mapping[str, Any]) ->
 
 
 def _folded(bands: Iterable[_Band], written: Mapping[str, StreamedTable],
-            share: ExceptionShare) -> int:
-    """Each band's results, in band order: its tables' runs written, its share and stored
-    cells summed; the stored cells returned."""
-    stored = 0
+            share: ExceptionShare) -> tuple[int, tuple[int, int]]:
+    """Each band's results, in band order: its tables' runs written, its share, stored
+    cells and unobserved rows summed; the last two returned."""
+    stored, unobserved, off_panel = 0, 0, 0
     for band in bands:
         for name, (keys, values) in band.tables.items():
             written[name].add(keys, values)
         share.cells += band.cells
         share.exceptions += band.exceptions
         stored += band.stored
-    return stored
+        unobserved += band.unobserved[0]
+        off_panel += band.unobserved[1]
+    return stored, (unobserved, off_panel)
 
 
 def _exact_tables() -> dict[str, type[SparseExactTable]]:
@@ -248,13 +262,13 @@ class _Held:
     grids the `n` columns come from, and the staged release's encoding."""
 
     def __init__(self, work: _DenseWork) -> None:
-        self.src = release_arrays(Path(work.source) / "dense")
-        self.dst = store_arrays.open_group_for_write(
-            Path(work.staged) / "dense" / "data.zarr", "a")
-        self.encoding = open_store(Path(work.source) / "dense").manifest.encoding
+        self.src = release_arrays(Path(work.source))
+        self.dst = store_arrays.open_group_for_write(Path(work.staged) / "data.zarr", "a")
+        self.encoding = open_store(Path(work.source)).manifest.encoding
+        self.mask = store_arrays.mask_plane(self.src)
         sides = {c.side for c in work.grid}
         self.grids = {side: release_arrays(Path(work.source if side == "source"
-                                                else work.increment) / "dense")[N_GRID_ARRAY]
+                                                else work.increment))[N_GRID_ARRAY]
                       for side in sides}
 
 
@@ -263,34 +277,66 @@ class _DenseWork(OpensOnce):
 
     def __init__(self, source: str, staged: str, maps: DenseMaps, planes: tuple[_Plane, ...],
                  tables: tuple[str, ...], grid: tuple[SplicedColumn, ...],
-                 added: AddedDense | None) -> None:
+                 added: AddedDense | None, count_unobserved: bool = False) -> None:
         self.source, self.staged, self.maps = source, staged, maps
         self.planes, self.tables, self.grid, self.added = planes, tables, grid, added
         self.increment = "" if added is None else str(added.increment)
+        self.count_unobserved = count_unobserved
 
     def band(self, r0: int, r1: int, runs: Mapping[str, Run] | None = None) -> _Band:
         held: _Held = self.opened(lambda: _Held(self))
         runs = runs or {}
         if self.added is not None:
             self.added.fresh()
-        z = np.empty((r1 - r0, 0))
-        for plane in self.planes:
-            codes = self._plane(held, plane, r0, r1)
-            if plane.name == "z":
-                z = codes
+        kept = self._written_planes(held, r0, r1)
         if self.grid:
             held.dst[N_GRID_ARRAY][r0:r1] = grid_band(held.grids, list(self.grid), r0, r1)
         tables = {name: self._table(name, runs.get(name), r0, r1) for name in self.tables}
         share = self.added.share if self.added is not None else ExceptionShare.none(0)
-        return _Band(tables, share.cells, share.exceptions,
-                     self._stored(held, z, tables.get("z_overflow_index"), r0))
+        present = self._present(held, kept["z"], tables.get("z_overflow_index"), r0)
+        return _Band(tables, share.cells, share.exceptions, int(present.sum()),
+                     self._unobserved(held, present, kept, r0, r1))
 
-    def _plane(self, held: _Held, plane: _Plane, r0: int, r1: int) -> np.ndarray:
+    def _written_planes(self, held: _Held, r0: int, r1: int) -> dict[str | None, np.ndarray]:
+        """Write each plane's band; the whole band returned of those read again from it: `z`,
+        `eaf` where a baseline is filled, once no kept cell there is coded (`_refuse_coded`),
+        and the mask where the unobserved rows are counted."""
+        filled = self._filled(r0, r1)
+        whole = {"z", *(["eaf"] if filled is not None else []),
+                 *([held.mask] if self.count_unobserved else [])}
+        kept: dict[str | None, np.ndarray] = {}
+        for plane in self.planes:
+            codes = self._plane(held, plane, r0, r1, whole=plane.name in whole)
+            if plane.name in whole:
+                kept[plane.name] = codes
+        if filled is not None:
+            _refuse_coded(kept["eaf"][:, :self.maps.n_kept], filled, r0)
+        return kept
+
+    def _filled(self, r0: int, r1: int) -> np.ndarray | None:
+        """Which of the band's rows take an EAF Baseline from the add; None where none does."""
+        filled = None if self.added is None else self.added.filled
+        rows = None if filled is None else filled[r0:r1]
+        return rows if rows is not None and rows.any() else None
+
+    def _unobserved(self, held: _Held, present: np.ndarray,
+                    kept: Mapping[str | None, np.ndarray], r0: int, r1: int) -> tuple[int, int]:
+        """The band's rows with no observed cell, and those of them off the panel."""
+        if not self.count_unobserved:
+            return 0, 0
+        if held.mask is None or "on_panel" not in held.src:
+            raise ValueError(f"{self.source}: a completed grid holds an imputed mask and on_panel")
+        observed = present & (store_arrays.imputed_flags(held.mask, kept[held.mask]) != 1)
+        none = ~observed.any(axis=1)
+        off = np.asarray(held.src["on_panel"][r0:r1]) != 1
+        return int(none.sum()), int((none & off).sum())
+
+    def _plane(self, held: _Held, plane: _Plane, r0: int, r1: int, *, whole: bool) -> np.ndarray:
         """Rows `[r0, r1)` of the spliced plane, written from `plane.start` on: SOURCE's kept
-        columns as stored, then an add's. `z` is returned whole, every column, for the
-        count; another plane from `plane.start` on."""
+        columns as stored, then an add's. Returned from `plane.start` on, or ``whole``, every
+        column, as `z` is for the count."""
         kept, target = self.maps.kept, held.dst[plane.name]
-        first = 0 if plane.name == "z" else plane.start
+        first = 0 if whole else plane.start
         parts = []
         if first < len(kept):
             lo, hi = int(kept[first]), int(kept[-1]) + 1
@@ -313,8 +359,8 @@ class _DenseWork(OpensOnce):
             return kept
         return merged_entries(kept, self.added.entries(name, r0, r1))
 
-    def _stored(self, held: _Held, z: np.ndarray, table: Run | None, r0: int) -> int:
-        """The band's `z` cells that decode to a value, decoded as a reader decodes them,
+    def _present(self, held: _Held, z: np.ndarray, table: Run | None, r0: int) -> np.ndarray:
+        """Which of the band's `z` cells decode to a value, decoded as a reader decodes them,
         with the band's own run of the spliced `z` overflow table."""
         from opengwasdb.store_reader.encoding.codec import (
             StoreDecoder,
@@ -326,4 +372,20 @@ class _DenseWork(OpensOnce):
                     else ZOverflowTable(index=table[0], value=table[1]))
         decoded = StoreDecoder(held.encoding, z_overflow=overflow).decode_z(
             z, positions=positions_row_band(r0, self.maps.n_after))
-        return int(np.isfinite(decoded).sum())
+        return np.asarray(np.isfinite(decoded))
+
+
+def _refuse_coded(codes: np.ndarray, filled: np.ndarray, r0: int) -> None:
+    """Refuse a kept cell coded against an EAF Baseline at a row SOURCE has none for, which
+    the splice fills: SOURCE cannot decode it, and the filled baseline would give it a
+    frequency no source reported (ADR 0125 §4)."""
+    from opengwasdb.store_reader.encoding.plan import EAF_ABSENT, EAF_EXCEPTION
+
+    held = codes[filled].astype(np.int64)
+    coded = (held != EAF_ABSENT) & (held != EAF_EXCEPTION)
+    if coded.any():
+        row = r0 + int(np.flatnonzero(filled)[np.argwhere(coded)[0][0]])
+        raise AddRefused(
+            f"SOURCE holds a residual eaf code at row {row}, where it has no eaf_baseline to "
+            f"decode it by, and {int(coded.sum())} such in rows [{r0}, {r0 + len(codes)}): a "
+            "filled baseline would invent their frequencies (ADR 0125 §4)")

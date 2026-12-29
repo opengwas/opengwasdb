@@ -82,7 +82,7 @@ def _rows(plan: SplicePlan, staged: Path) -> int | str:
     held = {"SOURCE": plan.source, "the spliced release": staged}
     if plan.add is not None:
         held["the Increment"] = Path(plan.add.path)
-    rows = {name: int(release_arrays(path / "dense")["z"].shape[0])
+    rows = {name: int(release_arrays(plan.grid(path))["z"].shape[0])
             for name, path in held.items()}
     if len(set(rows.values())) != 1:
         return f"Dense: the grids hold {rows} rows"
@@ -90,20 +90,21 @@ def _rows(plan: SplicePlan, staged: Path) -> int | str:
 
 
 class TableRuns:
-    """Each release's EAF exception table, streamed once in the parent, in row order, by
-    validation's `TablePages`: each band is handed the run of entries its rows can name,
-    and no worker looks the table up (#599 fix round 1; a windowed lookup bisected the
-    2.02e9-entry table on each band, 13 inner chunks, for the decode and again for the
-    added check, ~25 MB a band on OGS-00011). ``ragged`` streams the Overflow's tables,
-    whose positions are rows of the sequence, not cells of a grid."""
+    """Each grid's EAF exception table (``paths``, each a grid's own), streamed once in the
+    parent, in row order, by validation's `TablePages`: each band is handed the run of
+    entries its rows can name, and no worker looks the table up (#599 fix round 1; a
+    windowed lookup bisected the 2.02e9-entry table on each band, 13 inner chunks, for the
+    decode and again for the added check, ~25 MB a band on OGS-00011). ``ragged`` streams
+    the Overflow's tables, of releases, whose positions are rows of the sequence, not cells of
+    a grid."""
 
     def __init__(self, paths: Mapping[str, str], *, ragged: bool = False) -> None:
         from opengwasdb.validation.scans import TablePages
 
         self.pages: dict[str, tuple[Any, int]] = {}
         for name, path in paths.items():
-            group = (release_arrays(Path(path))["ragged"] if ragged
-                     else release_arrays(Path(path) / "dense"))
+            held = release_arrays(Path(path))
+            group = held["ragged"] if ragged else held
             if EafExceptionTable.index_name in group and EafExceptionTable.value_name in group:
                 width = 1 if ragged else int(group["z"].shape[1])
                 self.pages[name] = (TablePages(group, EafExceptionTable), width)
@@ -129,8 +130,8 @@ class _Grid:
     codecs it decodes them with."""
 
     def __init__(self, path: str) -> None:
-        group = release_arrays(Path(path) / "dense")
-        encoding = open_store(Path(path) / "dense").manifest.encoding
+        group = release_arrays(Path(path))
+        encoding = open_store(Path(path)).manifest.encoding
         self.group, self.encoding = group, encoding
         self.mask = mask_plane(group)
         self.shape = (int(group["z"].shape[0]), int(group["z"].shape[1]))
@@ -203,6 +204,7 @@ class _Grid:
 class _CellWork(OpensOnce):
     """One band of the cell proof, in whichever process runs it (`banded_pass`)."""
 
+    #: The grids themselves (`SplicePlan.grid`), never the releases that hold them.
     source: str
     staged: str
     increment: str | None
@@ -224,14 +226,14 @@ class _CellWork(OpensOnce):
     @classmethod
     def of(cls, plan: SplicePlan, staged: Path, grid: KeptGrid | None, rows: int) -> _CellWork:
         increment = None if plan.add is None else Path(plan.add.path)
-        grids = [release_arrays(path / "dense") for path in (plan.source, staged, increment)
+        grids = [release_arrays(plan.grid(path)) for path in (plan.source, staged, increment)
                  if path is not None]
         kept_rows, added_rows, cuts = _cuts(grids, grid)
         se = open_store(plan.source).manifest.encoding.se
         width = sum(int(g["z"].shape[1]) for g in grids)
         return cls(
-            source=str(plan.source), staged=str(staged),
-            increment=None if plan.add is None else str(plan.add.path),
+            source=str(plan.grid(plan.source)), staged=str(plan.grid(staged)),
+            increment=None if increment is None else str(plan.grid(increment)),
             kept=np.asarray(plan.analysis_map.kept, dtype=np.int64),
             kept_ids=tuple(plan.kept_ids), added_ids=tuple(plan.added_ids),
             kept_rows=kept_rows, added_rows=added_rows,
@@ -250,7 +252,7 @@ class _CellWork(OpensOnce):
         if self.increment is not None:
             opened["increment"] = _Grid(self.increment)
             opened["exact"] = SE_EXACT if self.half else None
-            opened["encoding"] = open_store(Path(self.staged)).manifest.encoding
+            opened["encoding"] = opened["staged"].encoding
         return opened
 
     def band(self, r0: int, r1: int, runs: Mapping[str, Run] | None = None,

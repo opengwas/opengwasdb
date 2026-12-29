@@ -175,7 +175,7 @@ components:
     container: engine
     layer: 4
     stages: [cross]
-    summary: Stages a replacement of a completed Hybrid Store Release, changes Analysis membership, rebuilds derived outputs and proves the retained and added answers, `opengwasdb splice-release` (#521, #522, #508, ADR 0112; ADR 0125 extends it to a Dense release).
+    summary: Stages a replacement of a completed Hybrid or 0.4.0 Dense Store Release, changes Analysis membership, rebuilds derived outputs and proves the retained and added answers, `opengwasdb splice-release` (#521, #522, #508, ADR 0112; ADR 0125 for a Dense release, whose Variant Axis is fixed).
     paths: [opengwasdb/splice/]
   # opengwasdb.ld, imported from opengwas/ogld whole (#455), is six components
   # on the engine's layers (#459). Its own layering: format at the

@@ -51,26 +51,26 @@ def spliced_columns(plan: SplicePlan) -> list[SplicedColumn]:
     """The spliced grid's columns, ascending: SOURCE's kept, then an add's."""
     columns = [
         SplicedColumn(int(plan.analysis_map.old_to_new[old]), SOURCE, j, int(old))
-        for j, old in enumerate(_grid_index(plan.source))
+        for j, old in enumerate(_grid_index(plan.grid(plan.source)))
         if plan.analysis_map.old_to_new[old] >= 0
     ]
     if plan.add is not None:
         columns += [
             SplicedColumn(plan.n_kept + int(old), INCREMENT, j, int(old))
-            for j, old in enumerate(_grid_index(plan.add.path))
+            for j, old in enumerate(_grid_index(plan.grid(plan.add.path)))
         ]
     return columns
 
 
-def _grid_index(release: Path) -> list[int]:
-    grid = open_store(release / "dense").manifest.encoding.n_grid
+def _grid_index(component: Path) -> list[int]:
+    grid = open_store(component).manifest.encoding.n_grid
     return [] if grid is None else [int(a) for a in grid.analysis_index]
 
 
 def splice_grid(plan: SplicePlan, staged: Path) -> None:
     """Write the spliced Dense grid over the copied one, or remove the copy where no
     column is kept. The Dense axis is the build's (§2), so each row is the source's."""
-    group = store_arrays.open_group_for_write(staged / "dense" / "data.zarr", "a")
+    group = store_arrays.open_group_for_write(plan.grid(staged) / "data.zarr", "a")
     if N_GRID_ARRAY in group:
         del group[N_GRID_ARRAY]
     columns = spliced_columns(plan)
@@ -85,7 +85,7 @@ def splice_grid(plan: SplicePlan, staged: Path) -> None:
 
 def _grids(plan: SplicePlan, columns: list[SplicedColumn]) -> dict[str, Any]:
     """The `n` grid of each side a spliced column comes from."""
-    return {side: release_arrays(_release(plan, side) / "dense")[N_GRID_ARRAY]
+    return {side: release_arrays(plan.grid(_release(plan, side)))[N_GRID_ARRAY]
             for side in {c.side for c in columns}}
 
 
@@ -349,7 +349,7 @@ def kept_grid(plan: SplicePlan, staged: Path) -> tuple[list[str], KeptGrid | Non
     added Analysis keeping N and no other, or the differences; and, where there are kept
     columns to compare row by row, which (`splice_cells` compares them in its one pass)."""
     columns = spliced_columns(plan)
-    held = release_arrays(staged / "dense")
+    held = release_arrays(plan.grid(staged))
     if N_GRID_ARRAY not in held:
         return (["Dense n: the spliced release has no grid"] if columns else []), None
     spliced = held[N_GRID_ARRAY]
@@ -363,8 +363,8 @@ def kept_grid(plan: SplicePlan, staged: Path) -> tuple[list[str], KeptGrid | Non
 def stamp_sample_size_encodings(
     plan: SplicePlan, data: dict[str, Any], *, root: bool
 ) -> None:
-    """The root's `encoding.n` and the Dense Component's `encoding.n_grid`, as the spliced
-    release holds them."""
+    """A Hybrid root's `encoding.n` (``root``) and the grid's own `encoding.n_grid`, as the
+    spliced release holds them. A Dense release's one manifest is its grid's."""
     columns = spliced_columns(plan)
     encoding = data["encoding"]
     name = "n" if root else "n_grid"
