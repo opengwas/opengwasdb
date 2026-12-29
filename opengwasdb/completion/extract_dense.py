@@ -1,4 +1,4 @@
-"""The observed view of a completed Dense grid, written as an Observed-Only one (ADR 0125).
+"""The observed view of a completed Dense grid, written as an Observed-Only one (ADR 0126).
 
 A Reference Completion replaces its Observed-Only source, which is then deleted (stores ADR
 0037), and holds every association that source held. This writes the source back: the rows an

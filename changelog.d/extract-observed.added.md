@@ -1,5 +1,5 @@
 - **`extract-observed` writes a completed Store's observed associations as an Observed-Only
-  release, so it can be completed again without its study files (ADR 0125).** It takes a
+  release, so it can be completed again without its study files (ADR 0126).** It takes a
   Reference-Completed 0.4.0 Dense or Hybrid release. Every observed association keeps its
   stored codes; imputed ones and the variants no Analysis observes are left out, with what
   describes the completed planes (Clumps, the Rho Matrix, Indexed Variant Subsets).

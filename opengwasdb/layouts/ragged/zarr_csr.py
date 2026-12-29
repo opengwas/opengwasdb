@@ -159,7 +159,7 @@ def write_sample_size_plane(
 def create_sample_size_plane(root: Any, total: int) -> Any:
     """The empty `n` plane of a sequence of ``total`` associations in the Ragged group
     ``root``, as `write_sample_size_plane` makes it: a splice carrying N in windows across
-    workers (`splice_n.splice_plane`) creates it so, and writes the same codes into it."""
+    workers (`splice.sample_size.splice_plane`) creates it so, and writes the same codes into it."""
     return store_arrays.create_array(
         root, "n", ArrayRole.ASSOCIATION_SEQUENCE, shape=(int(total),), dtype=np.uint32,
         compressor=_COMPRESSOR, overwrite=True,

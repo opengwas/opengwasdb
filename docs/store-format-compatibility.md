@@ -33,7 +33,7 @@ Byte Genome and derived dbSNP inputs and an Observed-Only 0.4.0 completion
 parent. Standalone commands retain their existing feature-based format stamps.
 The legacy rewrite still targets 0.3.0.
 
-`extract-observed` (ADR 0125) takes a Reference-Completed 0.4.0 Dense or Hybrid release
+`extract-observed` (ADR 0126) takes a Reference-Completed 0.4.0 Dense or Hybrid release
 and writes an Observed-Only release of 0.4.0. It adds the optional
 `provenance.extracted_from`, which needs no newer reader.
 

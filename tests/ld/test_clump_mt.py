@@ -56,8 +56,8 @@ from opengwasdb.clumps import (
     open_haploid_ld_stores,
     open_ld_stores,
 )
-from opengwasdb.layouts.hybrid.splice import SpliceError, splice_release
 from opengwasdb.ld.build import build_genotypes
+from opengwasdb.splice.release import SpliceError, splice_release
 from opengwasdb.store.fingerprint import release_fingerprint
 
 

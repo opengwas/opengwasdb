@@ -92,8 +92,8 @@ from opengwasdb.encoding.codec import (
     float16_se_spacing,
     stored_eaf_logits,
 )
-from opengwasdb.layouts.hybrid.splice import plan_splice
 from opengwasdb.query import query_store
+from opengwasdb.splice.release import plan_splice
 from opengwasdb.store import open_store
 from opengwasdb.store.fingerprint import release_fingerprint
 from opengwasdb.store.query_digests import array_differences, projected_arrays, reference_of
@@ -194,7 +194,7 @@ def _trial_releases(root: Path) -> dict[str, Path]:
     from opengwasdb.completion.ld_panel import PanelSource
     from opengwasdb.completion.options import CompletionOptions
     from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
-    from opengwasdb.layouts.hybrid.splice import SubsetInput, splice_release
+    from opengwasdb.splice.release import SubsetInput, splice_release
 
     names, left_out = _trial_names(), _left_out()
     r_b = build_published(root / "b", B, names, "drop", se=varied_se, residual=True,
@@ -1795,7 +1795,7 @@ def _spliced_copy(releases: dict[str, Path], destination: Path) -> Path:
     from clump_stores import LD_STORE
     from splice_releases import SUBSET, answer_proof_stood_down, subset_list
 
-    from opengwasdb.layouts.hybrid.splice import SubsetInput, splice_release
+    from opengwasdb.splice.release import SubsetInput, splice_release
 
     with answer_proof_stood_down():
         splice_release(releases["b"], destination, add=releases["increment"],
@@ -1845,8 +1845,9 @@ def test_a_merge_that_forgets_a_recorded_collision_fails_the_proof(
 ) -> None:
     """A merge that names a collided row and omits it from its collision record leaves
     a structurally valid release. The proof still detects the wrong name and record."""
-    from opengwasdb.layouts.hybrid import splice, splice_add
-    from opengwasdb.layouts.hybrid.splice import SpliceProofError
+    from opengwasdb.splice import add as splice_add
+    from opengwasdb.splice import release as splice
+    from opengwasdb.splice.release import SpliceProofError
     from opengwasdb.store.collisions import CollisionRecord
 
     def blind(theirs: Any, mine: Any, merged: Any, _collided: bool) -> str | None:
@@ -1886,8 +1887,8 @@ def test_a_merge_that_blanks_a_one_sided_source_alid_fails_the_proof(
     own record, never from the merge: a merge that calls a value against nothing a
     collision, as 80f65772's did, writes the plan it listed and is refused by the proof at
     the one-sided rows."""
-    from opengwasdb.layouts.hybrid import splice_add
-    from opengwasdb.layouts.hybrid.splice import SpliceProofError
+    from opengwasdb.splice import add as splice_add
+    from opengwasdb.splice.release import SpliceProofError
 
     def collided(theirs: Any, mine: Any, merged: Any, _observed_none: bool) -> str | None:
         if theirs is None or mine is None:

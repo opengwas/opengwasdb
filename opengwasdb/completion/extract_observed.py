@@ -1,5 +1,5 @@
 """`extract-observed`: a Reference-Completed release's observed view, as an Observed-Only
-release that can be completed again (ADR 0125).
+release that can be completed again (ADR 0126).
 
 One command for the two layouts a completion fills through a Dense grid. The grid is extracted
 the same way in both (`completion.extract_dense`), and everything after it differs only in what
@@ -41,8 +41,6 @@ from opengwasdb.completion.naming import completion_dbsnp
 from opengwasdb.completion.se_out_of_range import LeftOut, carried_counts
 from opengwasdb.layouts.dense.build import write_analyses_tsv
 from opengwasdb.layouts.dense.top_hits import build_top_hit_indexes
-from opengwasdb.layouts.hybrid.splice import carry_segments, rows_observed_by
-from opengwasdb.layouts.hybrid.splice_cpra import cpra_origins, write_cpra_axis
 from opengwasdb.layouts.ragged.by_variant import build_variant_index, with_variant_index
 from opengwasdb.layouts.ragged.top_hits import build_ragged_top_hit_indexes
 from opengwasdb.model.analyses import (
@@ -51,6 +49,8 @@ from opengwasdb.model.analyses import (
     reset_top_hit_counts,
     with_se_out_of_range,
 )
+from opengwasdb.splice.cpra import cpra_origins, write_cpra_axis
+from opengwasdb.splice.release import carry_segments, rows_observed_by
 from opengwasdb.store import arrays as store_arrays
 from opengwasdb.store.index_map import IndexMap
 from opengwasdb.store.observed_maf_floor import with_release_floors

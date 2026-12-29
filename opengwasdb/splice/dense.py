@@ -2,7 +2,7 @@
 
 The Dense planes are rewritten a stored shard of rows at a time (`store.banded_pass`): a
 band reads each SOURCE plane once, keeps its columns code for code, appends an add's
-(`splice_add.AddedDense`: `z`, `se` and the mask as the Increment stores them, `eaf`, and
+(`splice.add.AddedDense`: `z`, `se` and the mask as the Increment stores them, `eaf`, and
 a residual `se`, coded under SOURCE's plan), and writes the whole shard row at once, every
 plane and the `n` grid in turn, kept and added columns in the one write. A band is a whole
 shard row, so no two workers write one shard. Only the shard columns from the first that
@@ -33,13 +33,13 @@ from typing import Any
 import numpy as np
 
 from opengwasdb.layouts.dense.indexed_subsets import flat_column, flat_key, flat_row
-from opengwasdb.layouts.hybrid.splice_add import (
+from opengwasdb.splice.add import (
     AddedDense,
     ExceptionShare,
     merged_entries,
 )
-from opengwasdb.layouts.hybrid.splice_n import SplicedColumn
-from opengwasdb.layouts.hybrid.splice_n import _band as grid_band
+from opengwasdb.splice.sample_size import SplicedColumn
+from opengwasdb.splice.sample_size import _band as grid_band
 from opengwasdb.store import arrays as store_arrays
 from opengwasdb.store.banded_pass import OpensOnce, banded_pass
 from opengwasdb.store.open import open_store

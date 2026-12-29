@@ -1,5 +1,5 @@
 """Where each row of an axis goes when some of its rows leave: the one map a rewrite that
-drops Analyses (`layouts.hybrid.splice`) or variants (`completion.extract_observed`) moves
+drops Analyses (`splice.release`) or variants (`completion.extract_observed`) moves
 every array through."""
 
 from __future__ import annotations

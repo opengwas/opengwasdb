@@ -6297,7 +6297,7 @@ the manifest's rows in order.
 ### 20.6 Extracting a completed release's observed view
 
 `opengwasdb extract-observed SOURCE DEST --byte-genome GENOME --dbsnp TABLE [--release-id ID]
-[--n-workers N]` ([ADR 0125](../adr/0125-a-completed-release-gives-back-its-observed-view.md))
+[--n-workers N]` ([ADR 0126](../adr/0126-a-completed-release-gives-back-its-observed-view.md))
 writes the observed associations of a Reference-Completed 0.4.0 Dense or Hybrid release as an
 Observed-Only release, to be completed again without a build from the study files. `SOURCE` is
 only read; `DEST` must not exist, and a failure leaves nothing there. A Ragged, Observed-Only

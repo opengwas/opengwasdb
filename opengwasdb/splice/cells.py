@@ -27,7 +27,7 @@ import numpy as np
 
 from opengwasdb.encoding.banding import BYTES_PER_CELL
 from opengwasdb.encoding.codec import StoreCodec, coded_cells_differ, decoded_se_differs
-from opengwasdb.layouts.hybrid.splice_n import KeptGrid, kept_grid
+from opengwasdb.splice.sample_size import KeptGrid, kept_grid
 from opengwasdb.store.arrays import SE_EXACT, mask_plane
 from opengwasdb.store.banded_pass import OpensOnce, RowWindow, banded_pass, grid_bands
 from opengwasdb.store.open import open_store
@@ -41,7 +41,7 @@ from opengwasdb.store_reader.encoding.plan import EAF_EXCEPTION, N_GRID_ARRAY
 from opengwasdb.store_reader.release import release_arrays
 
 if TYPE_CHECKING:
-    from opengwasdb.layouts.hybrid.splice import SplicePlan
+    from opengwasdb.splice.release import SplicePlan
 
 __all__ = ["CellProof", "Run", "TableRuns", "bytes_differ", "cells_differ", "held_table",
            "prove_cells"]

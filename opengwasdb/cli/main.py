@@ -2584,7 +2584,7 @@ def extract_observed_command(
 
     For completing a published Dense or Hybrid Store again, against another LD panel or
     with other options, without building it from its study files: complete-dense or
-    complete-hybrid takes the release this writes as it takes a build's (ADR 0125). Every
+    complete-hybrid takes the release this writes as it takes a build's (ADR 0126). Every
     observed association keeps its stored codes; the imputed ones, the variants no Analysis
     observes, the Clumps, the Rho Matrix and the Indexed Variant Subsets are left out.
 
@@ -3046,7 +3046,7 @@ def _splice_ids(values: list[str] | None) -> list[str]:
 
 def _splice_subsets(values: list[str] | None) -> dict[str, Any]:
     """`--indexed-subset NAME=PATH,POLICY` values; a malformed or repeated one is refused."""
-    from opengwasdb.layouts.hybrid.splice import SubsetInput
+    from opengwasdb.splice.release import SubsetInput
 
     subsets: dict[str, Any] = {}
     for value in values or []:
@@ -3093,7 +3093,7 @@ def splice_release_command(
     A 0.4.0 write or proof requires --byte-genome and --dbsnp for SOURCE. A 0.4.0
     add also requires the same --source-record used to build the Increment.
     Progress, and each difference a proof finds, go to stderr."""
-    from opengwasdb.layouts.hybrid.splice import SpliceError, SpliceProofError
+    from opengwasdb.splice.release import SpliceError, SpliceProofError
 
     record = None if source_record is None else json.loads(source_record.read_text("utf-8"))
     inputs: dict[str, Any] = {
@@ -3152,7 +3152,7 @@ def _splice_report(
     """The one JSON object `splice-release` prints: the plan, a prove-only run's report,
     or a splice's; on ``workers``, or every usable CPU where none are named (#599)."""
     from opengwasdb.encoding.memory import usable_cpus
-    from opengwasdb.layouts.hybrid.splice import (
+    from opengwasdb.splice.release import (
         SpliceRequest,
         preflight,
         prove_staged,

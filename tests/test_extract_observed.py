@@ -1,4 +1,4 @@
-"""`extract-observed` (ADR 0125): a completed release's observed view is the Observed-Only
+"""`extract-observed` (ADR 0126): a completed release's observed view is the Observed-Only
 release it was completed from, less the rows nothing observes, and completes to the same
 release again; for a Dense release and a Hybrid alike."""
 

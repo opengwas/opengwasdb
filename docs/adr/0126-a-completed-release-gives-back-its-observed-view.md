@@ -2,9 +2,9 @@
 
 ## Status
 
-**Proposed**, 29 December 2026. The owner, Gibran Hemani (`explodecomputer`), asked for the
-ability to complete a published Store again, for Dense and Hybrid Stores, with the Dense
-operation shared by both. The rules below are the implementation's and await their ruling.
+**Accepted** by the owner, Gibran Hemani (`explodecomputer`), 29 December 2026. They asked for
+the ability to complete a published Store again, for Dense and Hybrid Stores, with the Dense
+operation shared by both, and accepted the rules below as written.
 
 ## Context
 
