@@ -2,7 +2,8 @@
 
 ## Status
 
-Proposed, 29 December 2026. Epic [#508](https://github.com/opengwas/opengwasdb/issues/508),
+Accepted by the owner, Gibran Hemani (`explodecomputer`), on 29 December 2026
+([#624](https://github.com/opengwas/opengwasdb/pull/624)). Epic [#508](https://github.com/opengwas/opengwasdb/issues/508),
 milestone [#623](https://github.com/opengwas/opengwasdb/issues/623). Extends
 [ADR 0112](0112-splice-analyses-into-and-out-of-a-hybrid-store-release.md), which takes a Hybrid
 only; everything it decides for a Hybrid stands. Nothing here is implemented.
