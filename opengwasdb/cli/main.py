@@ -2970,7 +2970,7 @@ _SPLICE_DROP_OPTION = typer.Option(
 )
 _SPLICE_ADD_OPTION = typer.Option(
     None, "--add",
-    help="An Increment to add (#522, ADR 0112 §3): built with build-hybrid --increment-of.",
+    help="An Increment to add: built with build-hybrid or build-dense-vcf --increment-of.",
 )
 _SPLICE_SOURCE_RECORD_OPTION = typer.Option(
     None,
@@ -3031,6 +3031,17 @@ _SPLICE_DBSNP_OPTION = typer.Option(
 )
 
 
+_SPLICE_ADMISSION_OPTION = typer.Option(
+    None, "--admission-record",
+    help=(
+        "The Admission Record a build of SOURCE wrote, for a SOURCE that holds only totals, as "
+        "every Dense release does: its own build's, then each Increment's since, oldest first. "
+        "Believed where together they name SOURCE's Analyses and add up to them. A drop from "
+        "such a SOURCE needs them."
+    ),
+)
+
+
 def _splice_ids(values: list[str] | None) -> list[str]:
     return [part for value in values or [] for part in value.split(",") if part]
 
@@ -3074,26 +3085,29 @@ def splice_release_command(
     byte_genome: Path | None = _SPLICE_BYTE_GENOME_OPTION,
     dbsnp: Path | None = _SPLICE_DBSNP_OPTION,
     defer_proof: bool = _SPLICE_DEFER_PROOF_OPTION,
+    admission_record: list[Path] | None = _SPLICE_ADMISSION_OPTION,
 ) -> None:
     """Write a new Store Release of SOURCE's Store at DESTINATION less the --drop Analyses
-    and with the --add Increment's, renumbered and proven (ADR 0112). SOURCE is never
-    written and DESTINATION must not exist. Prints one JSON object to stdout: the plan
-    with --plan, else the splice's report, with the staged release's validate verdict and
-    its post-step counts.
+    and with the --add Increment's, renumbered and proven (ADR 0112). SOURCE is a
+    Reference-Completed Hybrid or a Dense release of format 0.4.0, whose Variant Axis stays
+    as it is (ADR 0125). SOURCE is never written and DESTINATION must not exist. Prints
+    one JSON object to stdout: the plan with --plan, else the splice's report, with the
+    staged release's validate verdict and its post-step counts.
     With --prove-only, DESTINATION is a release this request already wrote, proven again.
-    A 0.4.0 write or proof requires --byte-genome and --dbsnp for SOURCE. A 0.4.0
-    add also requires the same --source-record used to build the Increment.
+    A 0.4.0 write or proof requires --byte-genome and --dbsnp for SOURCE. An add to a 0.4.0
+    Hybrid also requires the --source-record used to build the Increment; an Increment for a
+    Dense release carries its own.
     Progress, and each difference a proof finds, go to stderr."""
     from opengwasdb.splice.release import SpliceError, SpliceProofError
 
-    record = None if source_record is None else json.loads(source_record.read_text("utf-8"))
     inputs: dict[str, Any] = {
-        "add": add, "drop": _splice_ids(drop), "source_record": record,
+        "add": add, "drop": _splice_ids(drop), "source_record": _json_file(source_record),
         "ld_stores": _given_mapping(ld_store, "--ld-store"),
         "ld_stores_y": _given_mapping(ld_store_y, "--ld-store-y"),
         "ld_stores_mt": _given_mapping(ld_store_mt, "--ld-store-mt"),
         "indexed_subsets": _splice_subsets(indexed_subset),
         "byte_genome": byte_genome, "dbsnp": dbsnp,
+        "admission_records": admission_record or (),
     }
     _refuse_splice_modes(plan, prove_only, reason, source_record, adding=add is not None)
     if defer_proof and (plan or prove_only):
@@ -3112,6 +3126,10 @@ def splice_release_command(
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(1) from exc
     typer.echo(json.dumps(report, sort_keys=True))
+
+
+def _json_file(path: Path | None) -> Any:
+    return None if path is None else json.loads(path.read_text("utf-8"))
 
 
 def _refuse_splice_modes(

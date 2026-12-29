@@ -24,10 +24,13 @@ reader of the spliced release decodes.
   Measured by the encoder and the Store Reader's decoder, on the cells as written.
 
 Everything here runs while the splice is planned, so a refusal comes before anything is
-written. Kept Analyses are untouched: their codes are carried and their coefficient rows
-filtered, as for a drop. The Dense manifest's `completion.se_exceptions` record, a
-completion's count of the release's Dense SEs held as exceptions, gains each added
-Analysis's entry, counted from these codes (`completion_se_exceptions`).
+written. The Dense grid is walked twice, each a banded pass across the workers that reads
+each of the Increment's planes once: to sum the fit, and with it to fill the EAF Baseline
+where a Dense SOURCE has none (`sum_grid`, ADR 0125 §4), then to measure the gates. Kept
+Analyses are untouched: their codes are carried and their coefficient rows filtered, as for a
+drop. The Dense manifest's `completion.se_exceptions` record, a completion's count of the
+release's Dense SEs held as exceptions, gains each added Analysis's entry, counted from these
+codes (`completion_se_exceptions`).
 """
 
 from __future__ import annotations
@@ -38,9 +41,10 @@ from typing import Any
 
 import numpy as np
 
-from opengwasdb.encoding.se import AnalysisFits, fit_each_analysis
+from opengwasdb.encoding.se import AnalysisFits, fit_from_sums, fit_sums
 from opengwasdb.encoding.se_counts import SeExceptionCounts
 from opengwasdb.splice.add import AddedDense, AddedOverflow, AddRefused
+from opengwasdb.store.banded_pass import banded_pass
 
 #: One batch of an added Analysis's cells: exact SEs, the frequencies a reader decodes at
 #: them, each cell's added Analysis, and, for a Dense band, its imputed mask.
@@ -72,21 +76,74 @@ class AddedSe:
                 "analyses": [dict(entry) for entry in self.analyses]}
 
 
+#: What a planning band holds at its peak, an added cell: its frequency, mask and exact SE as
+#: read, the decoded frequency, and the coder's `float64` scratch.
+BYTES_PER_ADDED_CELL = 64
+
+
+@dataclass(frozen=True)
+class GridSums:
+    """What the first pass over the added grid finds (`sum_grid`): each band's sums of the
+    SE fit, none where the release's `se` is exact, and the spliced release's whole EAF
+    Baseline, None where it keeps none."""
+
+    bands: tuple[Any, ...]
+    baseline: np.ndarray | None
+
+
+def sum_grid(dense: AddedDense, *, fit: bool, n_workers: int) -> GridSums:
+    """One banded pass over the added Analyses' grid, on up to `n_workers`: the sums their
+    SE fits are solved from, where the plane is residual (``fit``), and the EAF Baseline
+    those SEs' frequencies are coded against, filled where SOURCE has none and ``dense``
+    fills it (`AddedDense.baseline_rows`)."""
+    bands = list(_passed(_Sums(dense, fit), dense, n_workers, "the added Analyses' SE fit"))
+    rows = [baseline for _, baseline in bands if baseline is not None]
+    return GridSums(tuple(sums for sums, _ in bands if sums is not None),
+                    np.concatenate(rows) if rows else None)
+
+
+def _passed(work: Any, dense: AddedDense, n_workers: int, what: str) -> Iterator[Any]:
+    bands = list(dense.bands())
+    height = max((r1 - r0 for r0, r1 in bands), default=0)
+    return banded_pass(work, bands, n_workers, what=what,
+                       band_bytes=BYTES_PER_ADDED_CELL * height * dense.n_added)
+
+
+@dataclass(frozen=True)
+class _Sums:
+    """One band of `sum_grid`."""
+
+    dense: AddedDense
+    fit: bool
+
+    def band(self, r0: int, r1: int) -> tuple[Any, np.ndarray | None]:
+        baseline = self.dense.baseline_rows(r0, r1)
+        if not self.fit:
+            return None, baseline
+        se, eaf, analysis, imputed = _grid_cells(self.dense, r0, r1)
+        return fit_sums((se, eaf, analysis, np.asarray(imputed != 1)), self.dense.n_added), baseline
+
+
 def fit_added_se(
-    ids: Sequence[str], encoding: Any, dense: AddedDense, overflow: AddedOverflow,
-    baseline: np.ndarray | None,
+    ids: Sequence[str], encoding: Any, dense: AddedDense, overflow: AddedOverflow | None,
+    baseline: np.ndarray | None, *, sums: GridSums, n_workers: int = 1,
 ) -> AddedSe:
-    """Fit and gate every added Analysis (module docstring); `baseline` is the spliced
-    Overflow's per-variant `eaf_baseline`, as the surgery writes it. Refused, by name, for
-    each Analysis that cannot be coded or fails a gate."""
+    """Fit and gate every added Analysis (module docstring), from the grid's ``sums``; and,
+    for a Hybrid, its ``overflow``, with `baseline` the spliced Overflow's per-variant
+    `eaf_baseline`, as the surgery writes it. Refused, by name, for each Analysis that
+    cannot be coded or fails a gate."""
     from opengwasdb.completion.se_exceptions import se_exception_record
 
-    fits = fit_each_analysis(
-        ((se, eaf, ai, None if imputed is None else imputed != 1)
-         for se, eaf, ai, imputed in _cells(dense, overflow, baseline)), len(ids))
+    n = len(ids)
+    beside = [] if overflow is None else list(_overflow_cells(overflow, baseline))
+    fits = fit_from_sums(
+        [*sums.bands, *(fit_sums((se, eaf, ai, None), n) for se, eaf, ai, _ in beside)], n)
     _refuse_unfittable(ids, fits)
-    measured = _Measured.of(encoding, fits.coefficients, _cells(dense, overflow, baseline),
-                            len(ids))
+    measured = _Measured.zeros(n)
+    for band in _passed(_Measures(dense, encoding, fits.coefficients), dense, n_workers,
+                        "the added Analyses' SE gates"):
+        measured.merge(band)
+    measured.merge(_Measured.of(encoding, fits.coefficients, beside, n))
     _refuse_gates(ids, measured, float(encoding.se.residual_range))
     return AddedSe(float(encoding.se.residual_range), fits.coefficients,
                    tuple(measured.entries(ids, fits.coefficients)),
@@ -124,13 +181,28 @@ def completion_se_exceptions(record: Any) -> dict[str, Any]:
     return se_exception_record(counts, [entry["analysis_id"] for entry in entries])
 
 
-def _cells(dense: AddedDense, overflow: AddedOverflow, baseline: np.ndarray | None
-           ) -> Iterator[Cells]:
-    """Every added cell, Dense band by band and then the Overflow, with the frequency the
-    spliced release will decode there."""
-    for r0, r1 in dense.bands():
-        yield (dense.se_values(r0, r1), dense.decoded_eaf(r0, r1), dense.columns(r0, r1),
-               dense.imputed(r0, r1))
+@dataclass(frozen=True)
+class _Measures:
+    """One band of the gates' pass: its cells coded and measured (`_Measured`)."""
+
+    dense: AddedDense
+    encoding: Any
+    coefficients: np.ndarray
+
+    def band(self, r0: int, r1: int) -> _Measured:
+        return _Measured.of(self.encoding, self.coefficients,
+                            [_grid_cells(self.dense, r0, r1)], self.dense.n_added)
+
+
+def _grid_cells(dense: AddedDense, r0: int, r1: int) -> Cells:
+    """Every added cell of the grid's rows `[r0, r1)`, with the frequency the spliced
+    release will decode there."""
+    return (dense.se_values(r0, r1), dense.decoded_eaf(r0, r1), dense.columns(r0, r1),
+            dense.imputed(r0, r1))
+
+
+def _overflow_cells(overflow: AddedOverflow, baseline: np.ndarray | None) -> Iterator[Cells]:
+    """Every added Overflow association, as `_grid_cells`."""
     if len(overflow.variant_index):
         yield overflow.se_values(), overflow.decoded_eaf(baseline), overflow.segments(), None
 
@@ -162,10 +234,22 @@ class _Measured:
     dense: SeExceptionCounts
 
     @classmethod
+    def zeros(cls, n: int) -> _Measured:
+        return cls(np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.float64),
+                   SeExceptionCounts.zeros(n))
+
+    def merge(self, other: _Measured) -> None:
+        """Add another band's counts, and keep the worse error of each Analysis, a NaN
+        above any, in place."""
+        self.cells[:] += other.cells
+        self.exceptions[:] += other.exceptions
+        np.maximum(self.worst, other.worst, out=self.worst)
+        self.dense.merge(other.dense)
+
+    @classmethod
     def of(cls, encoding: Any, coefficients: np.ndarray, batches: Iterable[Cells], n: int
            ) -> _Measured:
-        out = cls(np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.float64),
-                  SeExceptionCounts.zeros(n))
+        out = cls.zeros(n)
         for se, eaf, analysis_index, imputed in batches:
             codes = out._add(encoding, coefficients, se, eaf, np.asarray(analysis_index, np.int64))
             if imputed is not None:
@@ -233,4 +317,5 @@ def _refuse_gates(ids: Sequence[str], measured: _Measured, residual_range: float
             + "; ".join(found))
 
 
-__all__ = ["AddedSe", "completion_se_exceptions", "fit_added_se", "se_exception_entries"]
+__all__ = ["AddedSe", "GridSums", "completion_se_exceptions", "fit_added_se",
+           "se_exception_entries", "sum_grid"]

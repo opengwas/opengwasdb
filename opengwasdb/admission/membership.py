@@ -1,4 +1,10 @@
-"""Release-bound Admission rejection counts for CPRA Hybrid membership changes."""
+"""Release-bound Admission rejection counts for a CPRA release's membership changes.
+
+A splice restates the release's Admission totals, so it needs what each Analysis it drops
+was counted. A Hybrid build keeps them (`ADMISSION_COUNTS_FILE`); a Dense build does not, but
+its own Admission Record, beside the Store, does, and is believed only where it names each of
+the release's Analyses and adds up to its totals (`from_build_records`, ADR 0125 §5).
+"""
 
 from __future__ import annotations
 
@@ -12,9 +18,15 @@ from typing import TYPE_CHECKING, Any
 
 from ogquery.format import UnsupportedFormatVersion, require_admission
 
-from opengwasdb.admission.record import ADMISSION_RULES, RULE_SET_REASONS, reason_mismatch
+from opengwasdb.admission.record import (
+    ADMISSION_RULES,
+    RULE_SET_REASONS,
+    SUMMARY,
+    reason_mismatch,
+)
 from opengwasdb.admission.rules import AdmissionCounts, Reason
 from opengwasdb.model.manifest import ADMISSION_COUNTS_FILE, ADMISSION_COUNTS_SHA256
+from opengwasdb.store_reader.enums import PrimaryStorageLayout
 
 if TYPE_CHECKING:
     from opengwasdb.store.open import OpenGWASDBStore
@@ -25,7 +37,7 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 class AdmissionMembershipError(ValueError):
-    """A CPRA Hybrid's Admission counts cannot prove its membership."""
+    """A CPRA release's Admission counts cannot prove its membership."""
 
 
 @dataclass(frozen=True)
@@ -75,9 +87,9 @@ def write_membership_counts(path: Path, membership: MembershipAdmission) -> str 
 def read_membership_counts(
     store: OpenGWASDBStore, ids: Sequence[str],
 ) -> MembershipAdmission:
-    """Read a CPRA Hybrid's shared summary after checking its declaration, IDs and totals."""
-    root = store.manifest.provenance
-    dense = store.dense_component().manifest.provenance
+    """Read a CPRA Hybrid's shared summary, or a Dense release's own, after checking its
+    declaration, IDs and totals."""
+    root, dense = store.manifest.provenance, _grid_component(store).manifest.provenance
     rules, totals = _verified_totals(store.path, root.get("admission"), dense.get("admission"))
     path = store.path / ADMISSION_COUNTS_FILE
     if ADMISSION_COUNTS_SHA256 not in root and ADMISSION_COUNTS_SHA256 not in dense:
@@ -90,6 +102,53 @@ def read_membership_counts(
     if digest != dense.get(ADMISSION_COUNTS_SHA256):
         raise AdmissionMembershipError(f"{path}: root and Dense Admission digests differ")
     return _read_verified_counts(path, ids, totals, digest, rules)
+
+
+def _grid_component(store: OpenGWASDBStore) -> OpenGWASDBStore:
+    """The component whose manifest restates the root's: a Dense release is its own."""
+    hybrid = store.manifest.primary_layout is PrimaryStorageLayout.HYBRID
+    return store.dense_component() if hybrid else store
+
+
+def from_build_records(
+    held: MembershipAdmission, records: Sequence[str | Path], ids: Sequence[str],
+) -> MembershipAdmission:
+    """``held`` with each Analysis's counts, taken from the Admission Records of the builds
+    that made the release (each an `admission.json`, or the directory it is in), oldest
+    first: its own build's, then each Increment's spliced into it since. A later record's row
+    stands for an Analysis an earlier one names too, which it replaced; an Analysis dropped
+    since is passed over. Refused unless each is under this rule set and together they name
+    every one of ``ids`` and add up to ``held``'s totals, reason by reason, and, where
+    ``held`` has each Analysis's already, agree with them."""
+    named = ", ".join(map(str, records))
+    rows: dict[str, dict[str, int]] = {}
+    for record in records:
+        rows.update(_recorded_drops(Path(record)))
+    missing = [analysis for analysis in ids if analysis not in rows]
+    if missing:
+        raise AdmissionMembershipError(
+            f"{named}: no Admission Record given names {len(missing)} of the release's "
+            f"Analyses (first: {missing[:3]})")
+    found = _from_rows({analysis: rows[analysis] for analysis in ids})
+    if found.totals != held.totals or held.rows not in (None, found.rows):
+        raise AdmissionMembershipError(
+            f"{named}: the counts are not the release's: these are not the Admission Records "
+            "of the builds that made it")
+    return found
+
+
+def _recorded_drops(record: Path) -> dict[str, dict[str, int]]:
+    """An Admission Record's drops by Analysis, a reason that dropped nothing left out."""
+    path = record / SUMMARY if record.is_dir() else record
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
+        rows = _unique_object([
+            (row["analysis_id"], {k: n for k, n in row["dropped"].items() if n})
+            for row in data["analyses"]])
+        return _summary_rows({"rules": data["rules"], "analyses": rows}, list(rows),
+                             ADMISSION_RULES)
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        raise AdmissionMembershipError(f"{path}: {exc}") from exc
 
 
 def _verified_totals(path: Path, root: Any, dense: Any) -> tuple[str, dict[str, int]]:
@@ -135,8 +194,13 @@ def _older_counts(
 
 
 def _has_proven_membership(lineage: Any) -> bool:
-    return (isinstance(lineage, list) and isinstance(lineage[-1], dict)
-            and lineage[-1].get(ADMISSION_MEMBERSHIP_PROVEN) is True)
+    """Whether the last change of membership proved its counts: an entry that added and
+    dropped nothing (`rescale-effects`, `repair-sample-sizes`) left them as they were."""
+    if not isinstance(lineage, list) or not all(isinstance(entry, dict) for entry in lineage):
+        return False
+    changed = [entry for entry in lineage
+               if entry.get("added") != [] or entry.get("dropped") != []]
+    return not changed or changed[-1].get(ADMISSION_MEMBERSHIP_PROVEN) is True
 
 
 def _read_verified_counts(
@@ -203,8 +267,9 @@ def retain_membership(
     if not removed and before.totals is not None:
         return before
     raise AdmissionMembershipError(
-        "cannot establish Admission counts for the kept Analyses. "
-        "Rebuild SOURCE with per-Analysis Admission counts before splicing"
+        "cannot establish Admission counts for the kept Analyses: SOURCE holds only their "
+        "totals. Give --admission-record, the record its build wrote, or rebuild SOURCE with "
+        "per-Analysis Admission counts before splicing"
     )
 
 

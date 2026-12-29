@@ -7,6 +7,7 @@ writes nothing.
 
 from __future__ import annotations
 
+import filecmp
 import logging
 import queue
 import threading
@@ -38,6 +39,7 @@ from opengwasdb.splice.release import (
     SplicePlan,
     SpliceProofError,
     _added_pairs,
+    axis_file,
     kept_pairs,
     spliced_spaces,
 )
@@ -79,18 +81,17 @@ def prove_splice(
         _require_axis(plan, staged, identity)
     with _walks_begun(plan, staged, identity, n_workers) as walks:
         with _step("names and admission"):
-            found = list(_prove_names(plan, staged))
+            found = list(_prove_names(plan, staged)) if plan.hybrid else []
             found.extend(_prove_admission(plan, staged))
         with _step("the Dense cell proof"):
             dense = prove_cells(plan, staged, n_workers)
-        with _step("the Overflow cell proof"):
-            overflow = prove_overflow_cells(plan, staged, spliced_spaces(identity), n_workers)
         found.extend(dense.kept)
-        found.extend(overflow.kept)
-        if plan.add is not None:
-            found.extend(dense.added)
-            found.extend(overflow.added)
-            found.extend(overflow.eaf)
+        found.extend(dense.added if plan.add is not None else [])
+        if plan.hybrid:
+            with _step("the Overflow cell proof"):
+                found.extend(_prove_overflow(plan, staged, identity, n_workers))
+        else:
+            found.extend(_prove_per_variant(plan, staged))
         with _step("Rho and the dropped and pruned probes"):
             found.extend(_prove_rho(plan, staged, n_workers))
             found.extend(_probe_dropped_and_pruned(plan, staged))
@@ -113,6 +114,14 @@ def prove_splice(
         "pruned_variants_absent": len(plan.removed_alids),
         "answer_proof": answers,
     }
+
+
+def _prove_overflow(
+    plan: SplicePlan, staged: Path, identity: ReleaseIdentity, n_workers: int,
+) -> list[str]:
+    """The Overflow cell proof's differences (`splice.overflow`)."""
+    overflow = prove_overflow_cells(plan, staged, spliced_spaces(identity), n_workers)
+    return [*overflow.kept, *(() if plan.add is None else (*overflow.added, *overflow.eaf))]
 
 
 #: What `validate` holds while it runs beside the answer walks (`prove_splice`'s
@@ -291,7 +300,8 @@ def _prove_admission(plan: SplicePlan, staged: Path) -> Iterator[str]:
     except AdmissionMembershipError as exc:
         yield str(exc)
         return
-    if (actual.totals, actual.rows) != (plan.admission.totals, plan.admission.rows):
+    if actual.totals != plan.admission.totals or (
+            plan.hybrid and actual.rows != plan.admission.rows):
         yield "Admission counts differ from the planned Analysis membership"
 
 
@@ -911,8 +921,14 @@ def _sample_sizes(release: Path) -> np.ndarray:
 def _gained_n(release: Path, staged: Path) -> bool:
     """Whether ``release`` (the Increment, or SOURCE) keeps no per-variant N and the
     spliced release does."""
-    return (open_store(release).manifest.encoding.n is None
-            and open_store(staged).manifest.encoding.n is not None)
+    return _keeps_n(staged) and not _keeps_n(release)
+
+
+def _keeps_n(release: Path) -> bool:
+    """Whether ``release`` declares per-variant N: a Dense release in its `n` grid, a Hybrid's
+    root in `encoding.n`, which its Dense Component's grid obliges it to (ADR 0117)."""
+    encoding = open_store(release).manifest.encoding
+    return encoding.n is not None or encoding.n_grid is not None
 
 
 #: What `_set_aside_n` names a stored N one release answers and the other does not.
@@ -981,8 +997,7 @@ def _fill_rows(table: Mapping[str, Any]) -> list[dict[str, str]]:
 
 
 def _dropped_every_n(plan: SplicePlan, staged: Path) -> bool:
-    return (open_store(plan.source).manifest.encoding.n is not None
-            and open_store(staged).manifest.encoding.n is None)
+    return _keeps_n(plan.source) and not _keeps_n(staged)
 
 
 def _answers_n_only_in_source(arrays: Any, theirs: Any) -> bool:
@@ -1165,12 +1180,51 @@ def _added_reference(plan: SplicePlan, identity: ReleaseIdentity) -> Any:
 _AXIS_BATCH = 1_000_000
 
 
+def _axis_file_differences(source: Path, staged: Path) -> list[str]:
+    """Each Variant Axis file of a Dense release that is not SOURCE's, byte for byte, one
+    held by either release alone included (ADR 0125 §§1, 8)."""
+    held = [{e.name for e in release.iterdir() if axis_file(e)} for release in (source, staged)]
+    found = [f"{name}: held by one release alone" for name in sorted(held[0] ^ held[1])]
+    return [*found, *(f"{name}: not SOURCE's bytes" for name in sorted(held[0] & held[1])
+                      if not filecmp.cmp(source / name, staged / name, shallow=False))]
+
+
+def _prove_per_variant(plan: SplicePlan, staged: Path) -> Iterator[str]:
+    """A Dense release's per-variant arrays: `on_panel` and `eaf_reference` SOURCE's bytes,
+    and `eaf_baseline` SOURCE's where it has one, and elsewhere what this plan, read again
+    from the Increment, fills (ADR 0125 §4)."""
+    theirs, mine = (release_arrays(release) for release in (plan.source, staged))
+    for name in ("on_panel", "eaf_reference", "eaf_baseline"):
+        if (name in theirs) != (name in mine):
+            yield f"{name}: held by one release alone"
+        elif name in theirs:
+            want = np.asarray(theirs[name][:])
+            if name == "eaf_baseline" and plan.eaf_baseline is not None:
+                want = np.where(np.isnan(want), plan.eaf_baseline, want).astype(want.dtype)
+            yield from _per_variant_difference(name, want, np.asarray(mine[name][:]))
+
+
+def _per_variant_difference(name: str, want: np.ndarray, got: np.ndarray) -> Iterator[str]:
+    if want.shape != got.shape:
+        yield f"{name}: {got.shape} where SOURCE's is {want.shape}"
+    elif not _same(want, got):
+        rows = np.flatnonzero(~((want == got) | ((want != want) & (got != got))))
+        yield f"{name}: not SOURCE's" + (f", first at row {int(rows[0])}" if rows.size else "")
+
+
 def _require_axis(plan: SplicePlan, staged: Path, identity: ReleaseIdentity) -> None:
     """Refuse, before anything opens the spliced release for a query, a shared axis that
     is not SOURCE's under `shared_map`, naming the first row that differs. The projection
     keeps only SOURCE's keys, so an ALID only the spliced axis holds, with no association,
     would otherwise answer no question and pass unseen; and a release whose axis and
-    arrays disagree would be refused on open, masking which row (ADR 0112 §2, §13)."""
+    arrays disagree would be refused on open, masking which row (ADR 0112 §2, §13). A Dense
+    release's axis is SOURCE's files (`_axis_file_differences`)."""
+    if not plan.hybrid:
+        differing = _axis_file_differences(plan.source, staged)
+        if differing:
+            raise SpliceProofError("the spliced release's Variant Axis is not SOURCE's: "
+                                   f"{differing[0]}", differing)
+        return
     if plan.source_format_version == CPRA_FORMAT_VERSION:
         source_dense = np.load(dense_to_shared_path(plan.source))
         spliced_dense = np.load(dense_to_shared_path(staged))
@@ -1600,10 +1654,10 @@ def _prove_rho(plan: SplicePlan, staged: Path, n_workers: int) -> Iterator[str]:
     """Every kept pair is SOURCE's bytes; every pair an added Analysis is in is what the
     estimator gives again from the spliced planes, since no Increment answer exists to
     compare such a pair with (§8b)."""
-    group = release_arrays(plan.source / "dense")
+    group = release_arrays(plan.grid(plan.source))
     if "rho" not in group:
         return
-    spliced = release_arrays(staged / "dense")["rho"]
+    spliced = release_arrays(plan.grid(staged))["rho"]
     pairs = kept_pairs(plan.analysis_map)
     held = {name: np.asarray(spliced[name][:]) for name in ("rho", "n_null")}
     for name in ("rho", "n_null"):

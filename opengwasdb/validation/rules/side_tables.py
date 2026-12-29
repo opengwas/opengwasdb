@@ -31,6 +31,7 @@ from opengwasdb.store_reader.encoding.codec import (
     ZOverflowTable,
 )
 from opengwasdb.store_reader.encoding.plan import (
+    EAF_ABSENT,
     EAF_EXCEPTION,
     SE_EXCEPTION,
     Z_OVERFLOW,
@@ -44,6 +45,7 @@ from opengwasdb.validation.rule import (
 from opengwasdb.validation.rules.associations import EAF_EXCEPTIONS, VALUE_KINDS, VALUES_AFTER
 from opengwasdb.validation.rules.encoding import plane_label
 from opengwasdb.validation.rules.release import SeverityByFormat, current_builders_wrote
+from opengwasdb.validation.rules.se_exact import Apart
 from opengwasdb.validation.scans import ASSOCIATIONS, Block
 
 
@@ -245,6 +247,24 @@ def _reconciled_errors(label: str, reconciled: Reconciled) -> Iterator[str]:
         )
 
 
+def _coded_without_baseline(target: Target, block: Block) -> Apart:
+    """Cells whose `eaf` code is a residual and that decode to no frequency: their row has no
+    `eaf_baseline`, the one thing a residual is an offset from (spec §6a)."""
+    if block.eaf_codes is None or block.eaf is None or not target.encoding.eaf.is_residual:
+        return Apart()
+    coded = (block.eaf_codes != EAF_ABSENT) & (block.eaf_codes != EAF_EXCEPTION)
+    return Apart.at(block.offset, np.flatnonzero(coded & np.isnan(block.eaf)))
+
+
+def _judge_coded_without_baseline(target: Target, apart: Apart) -> Iterator[str]:
+    """A row holding a residual `eaf` code has an `eaf_baseline`: without one the source's
+    frequency is lost and the cell reads as if it had none (ADR 0125 §8)."""
+    if apart.count:
+        yield (f"{plane_label(target, 'eaf')}: {apart.count} cell(s) hold a residual code at a "
+               f"variant with no eaf_baseline, so read as having no frequency (first at flat "
+               f"position {apart.first})")
+
+
 def _se_exceptions(target: Target, block: Block) -> Marked:
     if not target.encoding.se.is_residual:
         return Marked()
@@ -376,6 +396,15 @@ RULES: tuple[Rule, ...] = (
         zero=Reconciled(),
         measure=_eaf_exceptions,
         judge=_judge_eaf_exceptions,
+    ),
+    Fold(
+        name="side_tables.eaf_baseline",
+        kinds=VALUE_KINDS,
+        after=(*VALUES_AFTER, EAF_EXCEPTIONS),
+        scan=ASSOCIATIONS,
+        zero=Apart(),
+        measure=_coded_without_baseline,
+        judge=_judge_coded_without_baseline,
     ),
     Fold(
         name="side_tables.se_exceptions",

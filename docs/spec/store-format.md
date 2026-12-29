@@ -304,7 +304,7 @@ carries no Variant Table (§16).
 | `provenance.dbsnp` | The dbSNP release the release's rsids were joined from (§4.0, ADR 0110), a recorded build input as `provenance.reference_sequence` is: an object of exactly seven keys, `build`, `reference`, `vcf`, `merged`, `table`, `variants` and `aliases`, whose types and values §4.0 defines. A Hybrid's root manifest carries it and its Dense Component's does not |
 | `provenance.admission` | The build's Association Admission totals (ADR 0072), so the release itself says what forming its CPRAs dropped: `{"rules": <string>, "dropped": {<reason>: <integer>, …}}`. `rules` names the rule set the build applied, `"admission/17"` or a later one. `dropped` has one key per reason of that rule set and no other, each a JSON integer of at least `0`: the rows dropped for that reason, summed over every Analysis. The full record stays beside the release (ADR 0072, D8); this restates its totals. A Reference Completion keeps its source's |
 
-### Admission counts for a CPRA Hybrid
+### Admission counts for a CPRA release
 
 A Hybrid Build, including an Increment Build, writes
 `admission-counts.json` at the Store root. It holds `rules` and
@@ -330,7 +330,14 @@ exact counts for the retained members and refuses when they cannot be
 established. A splice that proves current aggregate totals without individual
 counts records `admission_membership_proven` in its lineage. Summaries and
 trusted current totals are required before relying on a previously spliced
-release's Admission declaration.
+release's Admission declaration. An entry that added and dropped no Analysis
+(`rescale-effects`, `repair-sample-sizes`) leaves the totals as proven as it found them.
+
+A Dense release holds its totals alone and never `admission-counts.json`. To drop one of its
+Analyses, `splice-release --admission-record` takes the Admission Record of each build that made
+it, oldest first: its own, then each Increment's since. Together they must be under the
+release's rule set, name every one of its Analyses, and add up to its totals, reason by reason
+(ADR 0125 §5).
 
 **The sequence digest** (ADR 0108 §9) is the SHA-256, in lower-case hex, of one ASCII
 line per primary contig the sequence holds, in the variant order (`1`–`22`, `X`, `Y`,
@@ -406,7 +413,7 @@ A release written by `opengwasdb splice-release` (ADR 0112; #521, #522), by
 (§21.4, ADR 0122), is a new release of the same Store. It has a fresh `release_id` and `created_at`, and it records in
 `provenance.lineage` the releases it derives from: a list, oldest first, with one entry
 per splice. The first splice of a release starts the list, and each later splice copies
-it and appends one entry. Root and Dense Component manifests carry the same list. A
+it and appends one entry. A Hybrid's root and Dense Component manifests carry the same list. A
 release that was never spliced has no `lineage` key.
 
 | Key of an entry | Meaning |
@@ -420,6 +427,8 @@ release that was never spliced has no `lineage` key.
 | `se_fit` | *(optional: an entry written before ADR 0112's ruling 10 has none, and `manifest.lineage` does not require it)* `null`, or, for an add into a release whose `se` is `int8_residual` (ADR 0112 §5, ruling 10): `residual_range` (the release's, frozen), `exception_budget` and `relative_error_budget` (the gates it was held to), and `analyses`, one record per added Analysis: `analysis_id`, its `se_coefficients` row as fitted, `se_cells` (its SEs), `se_exceptions`, `se_exception_fraction` and `se_worst_relative_error` (each decoded SE against the Increment's exact one) |
 | `completion_reference_n` | *(optional, #579)* present only where an add filled `completion_reference_n` (§7a) for a SOURCE completed before #587's ruling, which records none: `filled_from` (`sample_size`), `analyses` (the kept `analysis_id`s given a value) and `why` |
 | `proof` | *(optional, #579)* `deferred` where the splice was written with `--defer-proof`, without its proof and `validate`; `splice-release --prove-only` runs both later |
+| `increment_rows` | *(a Dense add's alone, ADR 0125 §2)* one record per added Analysis, in order: `analysis_id`, `rows_read` (the rows its source gave) and `off_axis` (how many of those had no row on the release's fixed Variant Axis, so were dropped) |
+| `increment_build_inputs` | *(a Dense add's alone)* the Increment's own `provenance.build_inputs` (§2c), whole |
 | `reason` | the operator's free text, e.g. a Release Erratum's reference, or `null` |
 | `at`, `tool`, `opengwasdb_version`, `opengwasdb_git_hash` | when and by what the splice ran |
 
@@ -464,6 +473,14 @@ CPRA pins, and a `build_rules` of `admission` and `effect_consistency`. A Dense 
 share the CPRA pins but `source_assembly` (its rows are placed on a fixed axis, whatever they
 were lifted from) and not `build_rules`, which it only records. A Dense release built before
 this records none, and an Increment's `--source-record` attests its `dbsnp_inputs`.
+
+A Dense release a splice added Analyses to records what is true of all of it, and so pins its
+next Increment as a built one does (ADR 0125 §5): the CPRA pins, which every Increment shares
+with its release; `variant_reference_sha256` as its source recorded it, since its axis is still
+its source's; `build_rules` only where the source and the Increment were built under the same;
+and `source_assembly` only where the source recorded its own Analyses'. **`attested`** lists the
+keys whose value its source never recorded and an accepted attestation gave (`dbsnp_inputs`);
+the lineage entry's `source_record` names the attestation. A drop carries the source's.
 
 An Increment (`build-hybrid` or `build-dense-vcf` with `--increment-of`) also records
 `increment_of`: the `store_id` and `release_id` of the release it was built for. A 0.4.0 one
@@ -5369,6 +5386,7 @@ change to this table, which the test suite holds to the registry, in its order.
 | `associations.every_analysis` | grid, sequence | fold | on a genome-wide Dense or Hybrid release (`association_coverage` `gwas`), every Analysis has an observed association; imputed cells are not counted, and a Hybrid's Analysis is judged on its counts summed over the Dense Component and the Overflow, reported once, by the component whose pass ends second. A Ragged release is not judged. An error from `format_version` 0.2.2, a warning before it. Catches a study whose every row was dropped on the way in, which a query reads as no association (#613) |
 | `side_tables.z_overflow` | grid, sequence | fold | the `z` overflow table describes exactly the overflow cells |
 | `side_tables.eaf_exceptions` | grid, sequence | fold | the `eaf` exception table describes exactly the exception cells, and a plane that cannot be decoded is reported |
+| `side_tables.eaf_baseline` | grid, sequence | fold | every cell holding a residual `eaf` code is at a variant with an `eaf_baseline`; without one its frequency is lost, and it would read as having none (§6a, ADR 0125 §8) |
 | `side_tables.se_exceptions` | grid, sequence | fold | the `se` exception table describes exactly the exception cells |
 | `side_tables.se_exceptions_rounded` | grid, sequence | check | no more than 1% of the `se` exception table is a value a `float16` plane stores, which is what a plane rounded before its plan was chosen holds; an error from `format_version` 0.2.2 and a warning before it, 0.9.0's 0.2.1 included |
 | `se_exact.rounds_to_se` | grid, sequence | fold | where `se_exact` appears beside a `float16` `se`, each of its cells is `float16(se_exact)`, bit for bit, wherever `se_exact` is finite (§2c) |

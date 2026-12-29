@@ -1322,12 +1322,24 @@ def fit_each_analysis(batches: Iterable[FitBatch], n_analyses: int) -> AnalysisF
     and completion never refits (ADR 0037 §3, ADR 0078), so an imputed cell is never in a
     build's fit: a caller fitting a completed Analysis passes its observed cells. Every
     cell given counts towards `without_eaf`, fitted or not, since every one is coded."""
+    return fit_from_sums((fit_sums(batch, n_analyses) for batch in batches), n_analyses)
+
+
+def fit_sums(batch: FitBatch, n_analyses: int) -> _FitSums:
+    """One batch's per-Analysis sums (`fit_each_analysis`), which a worker makes of its band."""
+    se, eaf, analysis_index, fitted = batch
+    if fitted is None:
+        return _add_fit_sums(se, eaf, analysis_index, n_analyses)
+    sums = _add_fit_sums(np.where(fitted, se, np.nan), eaf, analysis_index, n_analyses)
+    return sums._replace(without_eaf=_without_eaf(se, eaf, analysis_index, n_analyses))
+
+
+def fit_from_sums(batches: Iterable[_FitSums], n_analyses: int) -> AnalysisFits:
+    """`fit_each_analysis` from its batches' sums (`fit_sums`), added in the order given: the
+    same coefficients, whichever process summed each batch."""
     acc = _FitAccumulators.zeros(n_analyses)
-    for se, eaf, analysis_index, fitted in batches:
-        used = se if fitted is None else np.where(fitted, se, np.nan)
-        sums = _add_fit_sums(used, eaf, analysis_index, n_analyses)
-        acc.add_band(sums if fitted is None else sums._replace(
-            without_eaf=_without_eaf(se, eaf, analysis_index, n_analyses)))
+    for sums in batches:
+        acc.add_band(sums)
     solved = _solve_each(acc)
     coefficients = (np.concatenate([row for row, _ in solved]) if solved
                     else np.empty((0, 2), dtype=np.float32))

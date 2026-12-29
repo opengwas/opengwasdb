@@ -2,6 +2,10 @@
 
 ## Status
 
+**Extended by [ADR 0125](0125-splice-takes-a-dense-store-release-on-a-fixed-axis.md)**: splice
+also takes a Dense release, on a Variant Axis that never changes. What this ADR decides for a
+Hybrid stands.
+
 Proposed. Issue [#520](https://github.com/opengwas/opengwasdb/issues/520), the design ticket of
 epic [#508](https://github.com/opengwas/opengwasdb/issues/508). The implementing tickets are
 [#521](https://github.com/opengwas/opengwasdb/issues/521) (drop) and

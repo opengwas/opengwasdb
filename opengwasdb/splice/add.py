@@ -73,6 +73,7 @@ from opengwasdb.store.open import OpenGWASDBStore, open_store
 from opengwasdb.store.sample_size_repair import record_faults
 from opengwasdb.store_reader.analyses import AnalysesTable
 from opengwasdb.store_reader.arrays import inner_chunk_of
+from opengwasdb.store_reader.enums import PrimaryStorageLayout
 from opengwasdb.store_reader.format import (
     CPRA_FORMAT_VERSION,
     require_joinable,
@@ -105,11 +106,21 @@ class HeldRelease(OpenGWASDBStore):
     is made from. Its arrays and tables are the release's own files. Build's owner judges
     SOURCE's pins on it too (`IncrementTarget.of`), never on a second reading."""
 
-    held_dense: OpenGWASDBStore = field(kw_only=True, repr=False, compare=False)
+    #: A Hybrid's Dense Component; None for a Dense release, which is its own grid.
+    held_dense: OpenGWASDBStore | None = field(kw_only=True, repr=False, compare=False)
+
+    @property
+    def is_hybrid(self) -> bool:
+        return self.manifest.primary_layout is PrimaryStorageLayout.HYBRID
 
     def dense_component(self) -> OpenGWASDBStore:
         self._require_hybrid()
+        assert self.held_dense is not None, "a Hybrid is read with its Dense Component"
         return self.held_dense
+
+    def grid_component(self) -> OpenGWASDBStore:
+        """The component that holds the Dense grid (ADR 0125 §6)."""
+        return self.dense_component() if self.is_hybrid else self
 
 
 @dataclass(frozen=True)
@@ -125,6 +136,8 @@ class AddSide:
     pins: SourcePins
     table: AnalysesTable
     fingerprint: Mapping[str, Any] | None = None
+    #: What a Dense add's lineage entry records besides (`dense_add.dense_lineage`).
+    lineage: Mapping[str, Any] = field(default_factory=dict)
 
 
 def plan_add(
@@ -146,22 +159,57 @@ def plan_add(
     _refuse_uncarried_records(source, increment, ProvenanceSide(INCREMENT, ids, adding=True),
                               len(source_rows))
     is_cpra = source.manifest.format_version == CPRA_FORMAT_VERSION
-    pins, found = _input_pins(source, increment, record, source_rows, ids,
-                              source_fingerprint, is_cpra=is_cpra)
+    pins, found = (_hybrid_pins if source.is_hybrid else _dense_pins)(
+        source, increment, record, source_rows, ids, source_fingerprint, is_cpra=is_cpra)
     if not found:
-        found.extend(_pins(source, increment, pins, is_cpra=is_cpra))
         found.extend(_planes(source, increment))
     found.extend(_columns(source_rows, increment_table, cpra=is_cpra))
-    if found:
-        raise AddRefused(
-            f"{increment.path} is not an Increment of {source.path} (ADR 0112 §3): "
-            + "; ".join(found)
-        )
+    _refuse_found(source, increment, found)
     return AddSide(
         path=increment.path, release_id=increment.manifest.release_id, ids=ids,
         replaced=tuple(aid for aid in ids if aid in held), pins=pins, table=increment_table,
         fingerprint=release_fingerprint(increment.path) if is_cpra else None,
+        lineage=_dense_lineage(increment),
     )
+
+
+def _refuse_found(source: HeldRelease, increment: HeldRelease, found: Sequence[str]) -> None:
+    if found:
+        raise AddRefused(
+            f"{increment.path} is not an Increment of {source.path} "
+            f"({'ADR 0112 §3' if source.is_hybrid else 'ADR 0125 §5'}): " + "; ".join(found))
+
+
+def _hybrid_pins(
+    source: HeldRelease, increment: HeldRelease, record: Mapping[str, Any] | None,
+    source_rows: Sequence[Mapping[str, str]], ids: Sequence[str],
+    source_fingerprint: Mapping[str, Any], *, is_cpra: bool,
+) -> tuple[SourcePins, list[str]]:
+    """A Hybrid SOURCE's pins, and where the Increment does not share them."""
+    pins, found = _input_pins(source, increment, record, source_rows, ids,
+                              source_fingerprint, is_cpra=is_cpra)
+    return pins, found or _pins(source, increment, pins, is_cpra=is_cpra)
+
+
+def _dense_pins(
+    source: HeldRelease, increment: HeldRelease, record: Mapping[str, Any] | None,
+    _source_rows: Sequence[Mapping[str, str]], ids: Sequence[str],
+    source_fingerprint: Mapping[str, Any], *, is_cpra: bool,
+) -> tuple[SourcePins, list[str]]:
+    """A Dense SOURCE's (`splice.dense_add`)."""
+    from opengwasdb.splice.dense_add import dense_faults, dense_pins
+
+    assert is_cpra, "splice takes a Dense release of format 0.4.0 only"
+    pins = dense_pins(source, increment, record, source_fingerprint)
+    return pins, list(dense_faults(source, increment, pins, ids))
+
+
+def _dense_lineage(increment: HeldRelease) -> dict[str, Any]:
+    """What a Dense Increment's lineage entry records besides (`dense_lineage`); a Hybrid's,
+    nothing."""
+    from opengwasdb.splice.dense_add import dense_lineage
+
+    return {} if increment.is_hybrid else dense_lineage(increment)
 
 
 def _refuse_uncarried_records(
@@ -171,11 +219,14 @@ def _refuse_uncarried_records(
     (`refuse_unsupported_provenance`), on both manifests, and each indexed record beside
     SOURCE's, before anything is staged rather than hours into the splice (#579, #597).
     SOURCE's own is `splice.release.plan_splice`'s, a drop's too."""
-    for theirs, mine, where in ((source, increment, ROOT_MANIFEST), (
-            source.dense_component(), increment.dense_component(), DENSE_MANIFEST)):
+    pairs: list[tuple[OpenGWASDBStore, OpenGWASDBStore, str]] = [
+        (source, increment, ROOT_MANIFEST)]
+    if source.is_hybrid:
+        pairs.append((source.dense_component(), increment.dense_component(), DENSE_MANIFEST))
+    for theirs, mine, where in pairs:
         refuse_unsupported_provenance(
             mine.manifest.provenance, side,
-            ProvenanceManifest(where, mine.manifest.format_version))
+            ProvenanceManifest(where, mine.manifest.format_version, grid=len(pairs) == 1))
         for path in INDEXED_RECORDS:
             _paired_indexed(theirs.manifest.provenance, mine.manifest.provenance, path,
                             (n_source, len(side.ids)))
@@ -232,7 +283,7 @@ def _recorded_cpra_inputs(
         return ["the Increment records no CPRA increment_source evidence"]
     found = [f"increment_source.{key}: differs from the source record" for key, value in
              pins.attested.items() if expected.get(key) != value]
-    build_faults = list(_cpra_build_faults(p, inputs, pins, ids))
+    build_faults = list(cpra_build_faults(p, inputs, pins, ids))
     build_faults.extend(
         f"build_inputs records no {key}" for key in CPRA_BUILD_PINS if key not in inputs
     )
@@ -242,7 +293,7 @@ def _recorded_cpra_inputs(
     return [*found, *build_faults]
 
 
-def _cpra_build_faults(
+def cpra_build_faults(
     provenance: Mapping[str, Any], inputs: Mapping[str, Any],
     pins: SourcePins, ids: Sequence[str],
 ) -> Iterator[str]:
@@ -256,7 +307,7 @@ def _cpra_build_faults(
     expected = pins.values
     completion = provenance.get("completion", {})
     orientation = provenance.get("eaf_orientation", {})
-    yield from _equal("", {
+    yield from equal_faults("", {
         "admission.rules": (provenance.get("admission", {}).get("rules"), ADMISSION_RULES),
         "dbsnp": (_increment_dbsnp_identity(provenance), expected["dbsnp"]),
         "reference_sequence.sha256": (provenance.get("reference_sequence", {}).get("sha256"),
@@ -313,7 +364,7 @@ def _pins(
     if named.get("store_id") != theirs.store_id:
         found.append(f"increment_of: the Increment was built for store "
                      f"{named.get('store_id')!r}, and SOURCE is {theirs.store_id!r}")
-    found.extend(_equal("", {
+    found.extend(equal_faults("", {
         "reference_assembly": (mine.reference_assembly, theirs.reference_assembly),
         "association_coverage": (mine.association_coverage, theirs.association_coverage),
         "chain_file": (mine.provenance.get("chain_file"), theirs.provenance.get("chain_file")),
@@ -322,30 +373,30 @@ def _pins(
     }))
     dense = (increment.dense_component().manifest.provenance,
              source.dense_component().manifest.provenance)
-    found.extend(_equal("dense ", {"ld_panel_digest": (
+    found.extend(equal_faults("dense ", {"ld_panel_digest": (
         dense[0].get("completion", {}).get("ld_panel_digest"),
         dense[1].get("completion", {}).get("ld_panel_digest") or pins.values["ld_panel_digest"],
     )}))
-    found.extend(_settings("completion", *dense, _COMPLETION_SETTINGS))
-    found.extend(_settings("eaf_orientation", mine.provenance, theirs.provenance,
+    found.extend(setting_faults("completion", *dense, _COMPLETION_SETTINGS))
+    found.extend(setting_faults("eaf_orientation", mine.provenance, theirs.provenance,
                            _ORIENTATION_SETTINGS))
     return found
 
 
-def _equal(prefix: str, pairs: Mapping[str, tuple[Any, Any]]) -> Iterator[str]:
+def equal_faults(prefix: str, pairs: Mapping[str, tuple[Any, Any]]) -> Iterator[str]:
     for key, (mine, theirs) in pairs.items():
         if mine != theirs:
             yield f"{prefix}{key}: the Increment's {mine!r}, SOURCE's {theirs!r}"
 
 
-def _settings(
+def setting_faults(
     block: str, mine: Mapping[str, Any], theirs: Mapping[str, Any], keys: Sequence[str]
 ) -> Iterator[str]:
     """`keys` of each release's `block`: the Dense manifest's completion settings."""
     a, b = mine.get(block, {}), theirs.get(block, {})
     yield from (f"{block}.{key}: recorded by neither release, so nothing says the two agree"
                 for key in keys if key not in a and key not in b)
-    yield from _equal(f"{block}.", {key: (a.get(key), b.get(key)) for key in keys
+    yield from equal_faults(f"{block}.", {key: (a.get(key), b.get(key)) for key in keys
                                     if key in a or key in b})
 
 
@@ -364,27 +415,33 @@ def _planes(source: HeldRelease, increment: HeldRelease) -> list[str]:
     add; and the Dense axes, `eaf_reference` and `on_panel` identical, the pinned inputs'
     consistency check (§3)."""
     mine, theirs = increment.manifest.encoding, source.manifest.encoding
-    found = list(_equal("encoding.", {"z": (mine.z.to_manifest(), theirs.z.to_manifest())}))
+    found = list(equal_faults("encoding.", {"z": (mine.z.to_manifest(), theirs.z.to_manifest())}))
     if mine.se.kind != "float16":
         found.append(f"encoding.se: the Increment's is {mine.se.kind}, not float16")
     if mine.eaf.kind not in ("float32", "absent"):
         found.append(f"encoding.eaf: the Increment's is {mine.eaf.kind}, not exact (float32)")
-    if theirs.se.is_residual and not carries_exact_se(increment.path):
+    if theirs.se.is_residual and not _carries_exact_se(increment):
         found.append(f"{SE_EXACT}: SOURCE's se is int8_residual, and the Increment carries "
                      "no exact SEs beside its float16 plane, in both components, which the "
                      "splice codes each added SE from (#355); build it again with this "
-                     "version's build-hybrid --increment-of")
+                     "version's --increment-of")
     if theirs.eaf.is_absent and not mine.eaf.is_absent:
         found.append("encoding.eaf: SOURCE stores no eaf, and the Increment carries one, "
                      "which would be dropped silently")
-    found.extend(_same_dense(source.path, increment.path))
+    found.extend(_same_dense(source, increment))
     return found
 
 
-def _same_dense(source: Path, increment: Path) -> Iterator[str]:
-    """The Dense axes ALID for ALID (through `dense_to_shared` and each shared ALID
-    sidecar), and `eaf_reference` and `on_panel` bitwise (§3)."""
-    alids = [_dense_alids(path) for path in (source, increment)]
+def _carries_exact_se(increment: HeldRelease) -> bool:
+    if increment.is_hybrid:
+        return carries_exact_se(increment.path)
+    return SE_EXACT in release_arrays(increment.path)
+
+
+def _same_dense(source: HeldRelease, increment: HeldRelease) -> Iterator[str]:
+    """The Dense axes ALID for ALID (a Hybrid's through `dense_to_shared` and each shared
+    ALID sidecar), and `eaf_reference` and `on_panel` bitwise (§3, ADR 0125 §5)."""
+    alids = [_dense_alids(release) for release in (source, increment)]
     if len(alids[0]) != len(alids[1]) or not np.array_equal(alids[0], alids[1]):
         differs = np.flatnonzero(alids[0][: len(alids[1])] != alids[1][: len(alids[0])])
         row = int(differs[0]) if differs.size else min(len(alids[0]), len(alids[1]))
@@ -392,7 +449,7 @@ def _same_dense(source: Path, increment: Path) -> Iterator[str]:
                f"Increment {len(alids[1])}): they were not built from one Variant Reference "
                "and reference panel, or completed against one panel")
         return
-    held = [release_arrays(path / "dense") for path in (source, increment)]
+    held = [release_arrays(release.grid_component().path) for release in (source, increment)]
     for name in ("eaf_reference", "on_panel"):
         found = _same_array(name, held[0], held[1])
         if found:
@@ -409,9 +466,11 @@ def _same_array(name: str, theirs: Any, mine: Any) -> str | None:
     return None
 
 
-def _dense_alids(path: Path) -> np.ndarray:
-    rows = np.load(dense_to_shared_path(path))
+def _dense_alids(release: HeldRelease) -> np.ndarray:
+    path = release.path
     with closing(open_store(path).variant_axis(aliases=False)) as axis:
+        rows = (np.load(dense_to_shared_path(path)) if release.is_hybrid
+                else np.arange(axis.n_variants, dtype=np.int64))
         return np.asarray(
             axis.alid_index.alids(rows, expect_space=release_spaces(path).variant), dtype=object
         )
@@ -1230,10 +1289,18 @@ class ProvenanceManifest:
 
     where: str
     format_version: str | None
+    #: Whether it is a Dense release's one manifest, both its root and its grid's.
+    grid: bool = False
 
     @property
     def dense(self) -> bool:
-        return self.where == DENSE_MANIFEST
+        """Whether it describes a Dense grid: a Hybrid's Dense Component's, or a Dense
+        release's own."""
+        return self.grid or self.where == DENSE_MANIFEST
+
+    @property
+    def root(self) -> bool:
+        return self.where == ROOT_MANIFEST
 
     @property
     def scored(self) -> bool:
@@ -1460,7 +1527,7 @@ def _repair_faults(value: Any, at: _At, check: _Check) -> Iterator[str]:
     if check.side.name == INCREMENT:
         yield (f"provenance {REPAIR}: an Increment is built with its N, and a repair record "
                "there describes no Analysis a splice adds")
-    elif check.manifest.dense:
+    elif not check.manifest.root:
         yield f"provenance {REPAIR} is written on the root manifest only"
     else:
         yield from (f"provenance {REPAIR} {fault}" for fault in record_faults(value))
@@ -1473,11 +1540,24 @@ def _rescale_faults(value: Any, at: _At, check: _Check) -> Iterator[str]:
     if check.side.name == INCREMENT:
         yield (f"provenance {record}: an Increment is built on its true scale, and a rescale "
                "record there describes no Analysis a splice adds")
-    elif check.manifest.dense:
+    elif not check.manifest.root:
         yield f"provenance {record} is written on the root manifest only"
     else:
         yield from (f"provenance {record} {fault}" for fault in effect_rescale.record_faults(value))
 
+
+def _increment_rows_faults(value: Any, at: _At, check: _Check) -> Iterator[str]:
+    """`increment_rows.analyses`, a Dense Increment's count of the rows its build dropped for
+    having no place on SOURCE's axis (ADR 0125 §2). A splice moves it into its lineage entry,
+    so a published release holds none."""
+    if check.side.name != INCREMENT:
+        yield f"provenance {at.named}: only an Increment records its rows"
+    else:
+        yield from _keyed_faults(value, at, check)
+
+
+#: A Dense Increment's own record (`layouts.dense.increment.INCREMENT_ROWS`).
+_INCREMENT_ROWS = ("increment_rows", "analyses")
 
 #: What each registered path's writer writes, by its check.
 _REGISTERED: Mapping[tuple[str, ...], Callable[[Any, _At, _Check], Iterator[str]]] = {
@@ -1488,11 +1568,13 @@ _REGISTERED: Mapping[tuple[str, ...], Callable[[Any, _At, _Check], Iterator[str]
     ("completion", CROSSOVER_OVERWRITTEN): _crossover_faults,
     (REPAIR,): _repair_faults,
     (effect_rescale.RECORD,): _rescale_faults,
+    _INCREMENT_ROWS: _increment_rows_faults,
 }
 assert set(INDEXED_RECORDS) <= set(_REGISTERED), "every indexed record has its writer's check"
 
 #: The registered paths whose contents are their records' own (rows, counts, ids).
-_CONTENTS_HELD = frozenset(_KNOWN) | frozenset(INDEXED_RECORDS) | frozenset(ID_LISTS)
+_CONTENTS_HELD = (frozenset(_KNOWN) | frozenset(INDEXED_RECORDS) | frozenset(ID_LISTS)
+                  | {_INCREMENT_ROWS})
 
 
 # ── the new cells, coded under SOURCE's plan (§4, §5) ────────────────────────
@@ -1541,15 +1623,21 @@ class AddedDense:
     code for code (the plans are pinned equal), `eaf` coded once under SOURCE's plan
     against its `eaf_baseline`, `se` carried, or coded with `se_coefficients` (each added
     Analysis's row) against the EAF the spliced release stores, and the exact-value
-    entries of the new columns."""
+    entries of the new columns.
+
+    ``increment`` is where the Increment's grid is (`splice.release.SplicePlan.grid`), and
+    ``source`` SOURCE's grid's arrays. ``fills`` gives a row SOURCE has no EAF Baseline at
+    the median of the frequencies the Increment observed there (`baseline_rows`, ADR 0125
+    §4); ``baseline``, once a plan holds it filled, is that whole baseline."""
 
     def __init__(self, increment: Path, source: Any, encoding: Any, n_kept: int,
                  n_after: int, share: ExceptionShare,
-                 se_coefficients: np.ndarray | None = None) -> None:
+                 se_coefficients: np.ndarray | None = None, *,
+                 baseline: np.ndarray | None = None, fills: bool = False) -> None:
         from opengwasdb.encoding.codec import EafExceptionBuilder, SeExceptionBuilder, StoreCodec
 
         self.increment = increment
-        self.held = release_arrays(increment / "dense")
+        self.held = release_arrays(increment)
         self.mask_name = mask_plane(self.held) or "imputed"
         self.n_added = int(self.held["z"].shape[1])
         self.n_kept, self.n_after, self.encoding = n_kept, n_after, encoding
@@ -1557,6 +1645,12 @@ class AddedDense:
         self.baseline, self.reference = (
             np.asarray(source[name][:], dtype=np.float32) if name in source else None
             for name in ("eaf_baseline", "eaf_reference"))
+        self.fills, self.filled = fills and self.baseline is not None, None
+        if baseline is not None and self.baseline is not None:
+            self.filled = np.isnan(self.baseline) & np.isfinite(baseline)
+            self.baseline, self.fills = baseline, False
+        #: The band last read, and what was read of it: each plane once a band (`_rows`).
+        self._band: tuple[tuple[int, int] | None, dict[str, np.ndarray]] = (None, {})
         self.eaf_exceptions, self.se_exceptions = EafExceptionBuilder(), SeExceptionBuilder()
         self.se_coefficients = se_coefficients
         self.made = _made_tables(self.eaf_exceptions, self.se_exceptions, se_coefficients)
@@ -1589,11 +1683,41 @@ class AddedDense:
         if name == "se" and self.se_coefficients is not None:
             return self._coded_se(r0, r1)
         if name != "eaf":
-            return np.asarray(self.held[name][r0:r1])
+            return self._rows(name, r0, r1)
         values, codes = self._coded_eaf(r0, r1, self.eaf_exceptions)
         self.share.add(self.columns(r0, r1).ravel(), values.ravel(), codes.ravel(),
                        self.encoding)
         return codes
+
+    def _rows(self, name: str, r0: int, r1: int) -> np.ndarray:
+        """Rows `[r0, r1)` of the Increment's plane `name`, read once however many of the
+        band's planes are made from it: an SE is coded against the frequency, and a
+        frequency is the panel's by the imputed mask."""
+        if self._band[0] != (r0, r1):
+            self._band = ((r0, r1), {})
+        held = self._band[1]
+        if name not in held:
+            held[name] = np.asarray(self.held[name][r0:r1])
+        return held[name]
+
+    def baseline_rows(self, r0: int, r1: int) -> np.ndarray | None:
+        """Rows `[r0, r1)` of the EAF Baseline the spliced plane is coded against: SOURCE's,
+        and, where it has none and this fills, the build's own median (`eaf_baseline_from_grid`)
+        of the frequencies the Increment observed there. An imputed cell's is the panel's, and
+        never counts (ADR 0125 §4)."""
+        from opengwasdb.encoding.codec import eaf_baseline_from_grid
+
+        if self.baseline is None:
+            return None
+        rows = self.baseline[r0:r1]
+        holes = np.isnan(rows)
+        if not self.fills or "eaf" not in self.held or not holes.any():
+            return rows
+        observed = np.where(self.imputed(r0, r1)[holes] == 1, np.nan,
+                            self._rows("eaf", r0, r1)[holes])
+        rows = rows.copy()
+        rows[holes] = eaf_baseline_from_grid(observed)
+        return rows
 
     def columns(self, r0: int, r1: int) -> np.ndarray:
         """Each cell's added Analysis, by its index among the added."""
@@ -1607,13 +1731,14 @@ class AddedDense:
         return positions
 
     def _baseline(self, r0: int, r1: int) -> np.ndarray | None:
-        return None if self.baseline is None else np.broadcast_to(
-            self.baseline[r0:r1, None], (r1 - r0, self.n_added))
+        rows = self.baseline_rows(r0, r1)
+        return None if rows is None else np.broadcast_to(
+            rows[:, None], (r1 - r0, self.n_added))
 
     def _coded_eaf(self, r0: int, r1: int, exceptions: Any) -> tuple[np.ndarray, np.ndarray]:
         """Rows `[r0, r1)`'s exact frequencies and their codes, the exceptions going to
         `exceptions`."""
-        values = (np.asarray(self.held["eaf"][r0:r1], dtype=np.float32) if "eaf" in self.held
+        values = (self._rows("eaf", r0, r1).astype(np.float32, copy=False) if "eaf" in self.held
                   else np.full((r1 - r0, self.n_added), np.nan, dtype=np.float32))
         codes = self.codec.encode_eaf(values, baseline=self._baseline(r0, r1),
                                       exceptions=exceptions, positions=self._positions(r0, r1))
@@ -1641,14 +1766,14 @@ class AddedDense:
         """Rows `[r0, r1)`'s imputed flags: the `imputed` mask, or, where the Increment scores
         its fills, the cells whose `r2_pred` code is not 255 (§15.1). The plane itself is
         carried code for code (`_band`)."""
-        return imputed_flags(self.mask_name, self.held[self.mask_name][r0:r1])
+        return imputed_flags(self.mask_name, self._rows(self.mask_name, r0, r1))
 
     def se_values(self, r0: int, r1: int) -> np.ndarray:
         """Rows `[r0, r1)`'s SEs as the Increment carries them exactly: its `se_exact`,
         where it carries one (into an `int8_residual` release, ADR 0112 §3), else its
         `float16` plane, which a `float16` release stores as it is."""
         name = SE_EXACT if SE_EXACT in self.held else "se"
-        return np.asarray(self.held[name][r0:r1], dtype=np.float64)
+        return self._rows(name, r0, r1).astype(np.float64)
 
     def _coded_se(self, r0: int, r1: int) -> np.ndarray:
         """Rows `[r0, r1)`'s SEs coded into the residual plane, the exceptions kept."""

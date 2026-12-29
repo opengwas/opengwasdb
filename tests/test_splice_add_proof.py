@@ -344,8 +344,8 @@ def test_validate_runs_beside_the_answer_walks_once_the_cells_are_proved(
         return {"ok": True}
 
     monkeypatch.setattr(splice_proof, "_answer_proof", answered)
-    plan: Any = SimpleNamespace(add=object(), n_kept=1, added_ids=("f",), dropped_only=(),
-                                removed_alids=())
+    plan: Any = SimpleNamespace(hybrid=True, add=object(), n_kept=1, added_ids=("f",),
+                                dropped_only=(), removed_alids=())
     beside = splice_proof.Beside(validated)
     proof = prove_splice(plan, Path("staged"), Any, n_workers=8, beside=beside)
     assert proof["answer_proof"] == {"questions": 0}
