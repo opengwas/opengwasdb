@@ -131,10 +131,26 @@ def _panel_checked(value: Any) -> Any:
     return out
 
 
+#: The file of a derived dbSNP table that says how it was made, and what a pin holds in place
+#: of its digest: it names this run's directory and the times its files were written.
+_DBSNP_RECEIPT = "dbsnp/provenance.json"
+DBSNP_RECEIPT = "<sha256 of the dbSNP table's receipt>"
+
+
+def _receipt_unnamed(manifest: dict[str, Any]) -> dict[str, Any]:
+    """A manifest whose `build_inputs` name the dbSNP files a build consumed, the receipt's
+    digest among them replaced by `DBSNP_RECEIPT`; the tables' own digests are pinned."""
+    files = manifest.get("provenance", {}).get("build_inputs", {}).get("dbsnp_inputs")
+    if files is not None:
+        assert re.fullmatch(r"[0-9a-f]{64}", files[_DBSNP_RECEIPT]), files
+        files[_DBSNP_RECEIPT] = DBSNP_RECEIPT
+    return manifest
+
+
 def _file(path: Path) -> Any:
     content = comparable(path, dump_sqlite=True)
     if path.name == "manifest.json":
-        return _source_names(_panel_checked(content))
+        return _source_names(_receipt_unnamed(_panel_checked(content)))
     if path.suffix == ".sqlite":
         return _sha256("\n".join(map(_pearson_at_float32, content)).encode())
     return _sha256(content)

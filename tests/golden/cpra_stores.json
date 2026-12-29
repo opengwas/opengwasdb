@@ -127,6 +127,56 @@
       },
       "rules": "admission/18"
      },
+     "build_inputs": {
+      "build_rules": {
+       "admission": "admission/18",
+       "effect_consistency": "effect_consistency/2"
+      },
+      "byte_genome_sha256": "a78a3ba44b4f71147ca088569c3105fe7c4511642068b0d83ffec37e3838fac2",
+      "cpra_normal_form": {
+       "alleles": "ref_alt",
+       "indels": "left_aligned",
+       "sequence": {
+        "assembly": "GRCh38",
+        "digest": "6dc76393ecfc05f12536db91b94d075e36d5da19383ad95b12cdfd8eaea9c0a0"
+       },
+       "signed_for": "alt"
+      },
+      "dbsnp": {
+       "build": "157",
+       "merged_sha256": "c32adeacebc2615718cfc2b13408636fd975ffa7441902d8bf721764ad0ac379",
+       "reference": "GRCh38.p14",
+       "table": {
+        "format": "opengwasdb-dbsnp-rsids",
+        "format_version": 2,
+        "sequence_digest": "6dc76393ecfc05f12536db91b94d075e36d5da19383ad95b12cdfd8eaea9c0a0"
+       },
+       "vcf_sha256": "1f935d05a42b6a12002491009d48cc2ede9128f25bb828b0ebd658e33d6e0ceb"
+      },
+      "dbsnp_inputs": {
+       "dbsnp/disputes.tsv.gz": "c3d3327f893266079cac5bb091ff209ee4d8e9f7f7a6f8cedd670c60ef09e6c7",
+       "dbsnp/merged_current_rsid.npy": "cf75419672393122ebcaa4fbdfb3595b548bec0278975d6ff078bb4a43f98d80",
+       "dbsnp/merged_rsid.npy": "714f47bba6649e737ef8490cfedb297ba72267b971d4da15e45ee0e54de18e60",
+       "dbsnp/other_alleles_offsets.npy": "30c0c0f336e69b86ee3da30f0f4ce1d9a138d503845c586e993ff31e8003fee1",
+       "dbsnp/other_alleles_utf8.npy": "4ca930d4c39dd441d095d27d2ac61750ccb0f54238f1eed588061be710bf4bb6",
+       "dbsnp/other_rsid.npy": "b3806cfdd39c236e0175fa1cdf64c61dd3fc252e9a16b4cc5215c222a26a5255",
+       "dbsnp/other_site.npy": "cfaedf9c45482660c6a7b24e3bf8cc135dd48706cab446718c3a1e61c0dea999",
+       "dbsnp/provenance.json": "<sha256 of the dbSNP table's receipt>",
+       "dbsnp/snv_key.npy": "69dacbfc71efbe86e0760315b9baa735df8d0b8d05b0f413fece1bcef5ec8068",
+       "dbsnp/snv_rsid.npy": "f0d2ebb7f7e783d2866e53a82ac5fd86673af65f2e541a60cbda99cbcebdc308"
+      },
+      "source_assembly": [
+       {
+        "analysis_id": "a",
+        "source_assembly": "hg38"
+       },
+       {
+        "analysis_id": "b",
+        "source_assembly": "hg38"
+       }
+      ],
+      "variant_reference_sha256": null
+     },
      "builder": "opengwasdb.v0.1_dense_vcf_two_pass",
      "chain_file": "pyliftover_builtin_hg19_hg38",
      "dbsnp": {
@@ -841,7 +891,7 @@
     }
    }
   },
-  "written_by": "7e7c2f8 (#537's base); analyses.tsv and overview.html re-derived for #568, whose observed_maf_floor column is the only difference; analyses.tsv and overview.html re-derived for #585, whose sample_size_scope (analysis_level, the scope a build-dense-vcf now stamps) is the only difference; and the seven effect-consistency scan columns #643 adds"
+  "written_by": "7e7c2f8 (#537's base); analyses.tsv and overview.html re-derived for #568, whose observed_maf_floor column is the only difference; analyses.tsv and overview.html re-derived for #585, whose sample_size_scope (analysis_level, the scope a build-dense-vcf now stamps) is the only difference; and the seven effect-consistency scan columns #643 adds; and provenance.build_inputs, which a 0.4.0 build-dense-vcf records from ADR 0125 on, is the only other difference (#508)"
  },
  "dense_lift_rsid": {
   "store": {
@@ -970,6 +1020,56 @@
        "z_nonfinite": 0
       },
       "rules": "admission/18"
+     },
+     "build_inputs": {
+      "build_rules": {
+       "admission": "admission/18",
+       "effect_consistency": "effect_consistency/2"
+      },
+      "byte_genome_sha256": "a78a3ba44b4f71147ca088569c3105fe7c4511642068b0d83ffec37e3838fac2",
+      "cpra_normal_form": {
+       "alleles": "ref_alt",
+       "indels": "left_aligned",
+       "sequence": {
+        "assembly": "GRCh38",
+        "digest": "6dc76393ecfc05f12536db91b94d075e36d5da19383ad95b12cdfd8eaea9c0a0"
+       },
+       "signed_for": "alt"
+      },
+      "dbsnp": {
+       "build": "157",
+       "merged_sha256": "72db8b4d3596f3771a9135bf4b2280c0ca20a9b32a3fc56294a9cdda531ce943",
+       "reference": "GRCh38.p14",
+       "table": {
+        "format": "opengwasdb-dbsnp-rsids",
+        "format_version": 2,
+        "sequence_digest": "6dc76393ecfc05f12536db91b94d075e36d5da19383ad95b12cdfd8eaea9c0a0"
+       },
+       "vcf_sha256": "a5590fd3b1b7a0ea90709bd80d2de9236e783c580410d03dca26b20aad079d86"
+      },
+      "dbsnp_inputs": {
+       "dbsnp/disputes.tsv.gz": "2ae587f44728510e358085ca46dee23fad7a6472de3fb2b6273cc3be72b9a017",
+       "dbsnp/merged_current_rsid.npy": "c56218cc3540554bbeda1b44a125f2167e906c9d6a5bc5fa74b637b25fd54e50",
+       "dbsnp/merged_rsid.npy": "0801b037b1065628aba023c6e9f1d36285daa46b0af8c0b36036bc68daf048b7",
+       "dbsnp/other_alleles_offsets.npy": "30c0c0f336e69b86ee3da30f0f4ce1d9a138d503845c586e993ff31e8003fee1",
+       "dbsnp/other_alleles_utf8.npy": "4ca930d4c39dd441d095d27d2ac61750ccb0f54238f1eed588061be710bf4bb6",
+       "dbsnp/other_rsid.npy": "b3806cfdd39c236e0175fa1cdf64c61dd3fc252e9a16b4cc5215c222a26a5255",
+       "dbsnp/other_site.npy": "cfaedf9c45482660c6a7b24e3bf8cc135dd48706cab446718c3a1e61c0dea999",
+       "dbsnp/provenance.json": "<sha256 of the dbSNP table's receipt>",
+       "dbsnp/snv_key.npy": "99d8f92c77d1e07737e689c422ac19ff35fbb4b250331b269e5ae0b583321762",
+       "dbsnp/snv_rsid.npy": "9783a27a4a3b906a18ef37a9125e1d6068cdcf33dfa005f6da628b626eb03fa9"
+      },
+      "source_assembly": [
+       {
+        "analysis_id": "lifted",
+        "source_assembly": "hg19"
+       },
+       {
+        "analysis_id": "native",
+        "source_assembly": "hg38"
+       }
+      ],
+      "variant_reference_sha256": null
      },
      "builder": "opengwasdb.v0.1_dense_vcf_two_pass",
      "chain_file": "two_strand.chain",
@@ -1681,7 +1781,7 @@
     "native": {}
    }
   },
-  "written_by": "7e7c2f8 (#537's base); analyses.tsv and overview.html re-derived for #568, whose observed_maf_floor column is the only difference; analyses.tsv and overview.html re-derived for #585, whose sample_size_scope (analysis_level, the scope a build-dense-vcf now stamps) is the only difference; and the seven effect-consistency scan columns #643 adds"
+  "written_by": "7e7c2f8 (#537's base); analyses.tsv and overview.html re-derived for #568, whose observed_maf_floor column is the only difference; analyses.tsv and overview.html re-derived for #585, whose sample_size_scope (analysis_level, the scope a build-dense-vcf now stamps) is the only difference; and the seven effect-consistency scan columns #643 adds; and provenance.build_inputs, which a 0.4.0 build-dense-vcf records from ADR 0125 on, is the only other difference (#508)"
  },
  "dense_study": {
   "store": {
@@ -1810,6 +1910,56 @@
        "z_nonfinite": 0
       },
       "rules": "admission/18"
+     },
+     "build_inputs": {
+      "build_rules": {
+       "admission": "admission/18",
+       "effect_consistency": "effect_consistency/2"
+      },
+      "byte_genome_sha256": "a78a3ba44b4f71147ca088569c3105fe7c4511642068b0d83ffec37e3838fac2",
+      "cpra_normal_form": {
+       "alleles": "ref_alt",
+       "indels": "left_aligned",
+       "sequence": {
+        "assembly": "GRCh38",
+        "digest": "6dc76393ecfc05f12536db91b94d075e36d5da19383ad95b12cdfd8eaea9c0a0"
+       },
+       "signed_for": "alt"
+      },
+      "dbsnp": {
+       "build": "157",
+       "merged_sha256": "c32adeacebc2615718cfc2b13408636fd975ffa7441902d8bf721764ad0ac379",
+       "reference": "GRCh38.p14",
+       "table": {
+        "format": "opengwasdb-dbsnp-rsids",
+        "format_version": 2,
+        "sequence_digest": "6dc76393ecfc05f12536db91b94d075e36d5da19383ad95b12cdfd8eaea9c0a0"
+       },
+       "vcf_sha256": "1f935d05a42b6a12002491009d48cc2ede9128f25bb828b0ebd658e33d6e0ceb"
+      },
+      "dbsnp_inputs": {
+       "dbsnp/disputes.tsv.gz": "c3d3327f893266079cac5bb091ff209ee4d8e9f7f7a6f8cedd670c60ef09e6c7",
+       "dbsnp/merged_current_rsid.npy": "cf75419672393122ebcaa4fbdfb3595b548bec0278975d6ff078bb4a43f98d80",
+       "dbsnp/merged_rsid.npy": "714f47bba6649e737ef8490cfedb297ba72267b971d4da15e45ee0e54de18e60",
+       "dbsnp/other_alleles_offsets.npy": "30c0c0f336e69b86ee3da30f0f4ce1d9a138d503845c586e993ff31e8003fee1",
+       "dbsnp/other_alleles_utf8.npy": "4ca930d4c39dd441d095d27d2ac61750ccb0f54238f1eed588061be710bf4bb6",
+       "dbsnp/other_rsid.npy": "b3806cfdd39c236e0175fa1cdf64c61dd3fc252e9a16b4cc5215c222a26a5255",
+       "dbsnp/other_site.npy": "cfaedf9c45482660c6a7b24e3bf8cc135dd48706cab446718c3a1e61c0dea999",
+       "dbsnp/provenance.json": "<sha256 of the dbSNP table's receipt>",
+       "dbsnp/snv_key.npy": "69dacbfc71efbe86e0760315b9baa735df8d0b8d05b0f413fece1bcef5ec8068",
+       "dbsnp/snv_rsid.npy": "f0d2ebb7f7e783d2866e53a82ac5fd86673af65f2e541a60cbda99cbcebdc308"
+      },
+      "source_assembly": [
+       {
+        "analysis_id": "a",
+        "source_assembly": "hg38"
+       },
+       {
+        "analysis_id": "b",
+        "source_assembly": "hg19"
+       }
+      ],
+      "variant_reference_sha256": null
      },
      "builder": "opengwasdb.v0.1_dense_vcf_two_pass",
      "chain_file": "two_strand.chain",
@@ -2521,7 +2671,7 @@
     "b": {}
    }
   },
-  "written_by": "7e7c2f8 (#537's base); analyses.tsv and overview.html re-derived for #568, whose observed_maf_floor column is the only difference; analyses.tsv and overview.html re-derived for #585, whose sample_size_scope (analysis_level, the scope a build-dense-vcf now stamps) is the only difference; and the seven effect-consistency scan columns #643 adds"
+  "written_by": "7e7c2f8 (#537's base); analyses.tsv and overview.html re-derived for #568, whose observed_maf_floor column is the only difference; analyses.tsv and overview.html re-derived for #585, whose sample_size_scope (analysis_level, the scope a build-dense-vcf now stamps) is the only difference; and the seven effect-consistency scan columns #643 adds; and provenance.build_inputs, which a 0.4.0 build-dense-vcf records from ADR 0125 on, is the only other difference (#508)"
  },
  "dense_unplaced": {
   "store": {
@@ -2649,6 +2799,52 @@
        "z_nonfinite": 0
       },
       "rules": "admission/18"
+     },
+     "build_inputs": {
+      "build_rules": {
+       "admission": "admission/18",
+       "effect_consistency": "effect_consistency/2"
+      },
+      "byte_genome_sha256": "a78a3ba44b4f71147ca088569c3105fe7c4511642068b0d83ffec37e3838fac2",
+      "cpra_normal_form": {
+       "alleles": "ref_alt",
+       "indels": "left_aligned",
+       "sequence": {
+        "assembly": "GRCh38",
+        "digest": "6dc76393ecfc05f12536db91b94d075e36d5da19383ad95b12cdfd8eaea9c0a0"
+       },
+       "signed_for": "alt"
+      },
+      "dbsnp": {
+       "build": "157",
+       "merged_sha256": "c32adeacebc2615718cfc2b13408636fd975ffa7441902d8bf721764ad0ac379",
+       "reference": "GRCh38.p14",
+       "table": {
+        "format": "opengwasdb-dbsnp-rsids",
+        "format_version": 2,
+        "sequence_digest": "6dc76393ecfc05f12536db91b94d075e36d5da19383ad95b12cdfd8eaea9c0a0"
+       },
+       "vcf_sha256": "1f935d05a42b6a12002491009d48cc2ede9128f25bb828b0ebd658e33d6e0ceb"
+      },
+      "dbsnp_inputs": {
+       "dbsnp/disputes.tsv.gz": "c3d3327f893266079cac5bb091ff209ee4d8e9f7f7a6f8cedd670c60ef09e6c7",
+       "dbsnp/merged_current_rsid.npy": "cf75419672393122ebcaa4fbdfb3595b548bec0278975d6ff078bb4a43f98d80",
+       "dbsnp/merged_rsid.npy": "714f47bba6649e737ef8490cfedb297ba72267b971d4da15e45ee0e54de18e60",
+       "dbsnp/other_alleles_offsets.npy": "30c0c0f336e69b86ee3da30f0f4ce1d9a138d503845c586e993ff31e8003fee1",
+       "dbsnp/other_alleles_utf8.npy": "4ca930d4c39dd441d095d27d2ac61750ccb0f54238f1eed588061be710bf4bb6",
+       "dbsnp/other_rsid.npy": "b3806cfdd39c236e0175fa1cdf64c61dd3fc252e9a16b4cc5215c222a26a5255",
+       "dbsnp/other_site.npy": "cfaedf9c45482660c6a7b24e3bf8cc135dd48706cab446718c3a1e61c0dea999",
+       "dbsnp/provenance.json": "<sha256 of the dbSNP table's receipt>",
+       "dbsnp/snv_key.npy": "69dacbfc71efbe86e0760315b9baa735df8d0b8d05b0f413fece1bcef5ec8068",
+       "dbsnp/snv_rsid.npy": "f0d2ebb7f7e783d2866e53a82ac5fd86673af65f2e541a60cbda99cbcebdc308"
+      },
+      "source_assembly": [
+       {
+        "analysis_id": "a",
+        "source_assembly": "hg38"
+       }
+      ],
+      "variant_reference_sha256": null
      },
      "builder": "opengwasdb.v0.1_dense_vcf_two_pass",
      "chain_file": "pyliftover_builtin_hg19_hg38",
@@ -3288,7 +3484,7 @@
     }
    }
   },
-  "written_by": "7e7c2f8 (#537's base); analyses.tsv and overview.html re-derived for #568, whose observed_maf_floor column is the only difference; analyses.tsv and overview.html re-derived for #585, whose sample_size_scope (analysis_level, the scope a build-dense-vcf now stamps) is the only difference; and the seven effect-consistency scan columns #643 adds"
+  "written_by": "7e7c2f8 (#537's base); analyses.tsv and overview.html re-derived for #568, whose observed_maf_floor column is the only difference; analyses.tsv and overview.html re-derived for #585, whose sample_size_scope (analysis_level, the scope a build-dense-vcf now stamps) is the only difference; and the seven effect-consistency scan columns #643 adds; and provenance.build_inputs, which a 0.4.0 build-dense-vcf records from ADR 0125 on, is the only other difference (#508)"
  },
  "hybrid_lift_rsid": {
   "store": {

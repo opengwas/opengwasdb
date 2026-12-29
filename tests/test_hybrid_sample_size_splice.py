@@ -17,7 +17,6 @@ from ogquery.release import open_release
 from typer.testing import CliRunner
 
 from opengwasdb.cli.main import app
-from opengwasdb.layouts.hybrid import build as hybrid_build
 from opengwasdb.layouts.hybrid.build import build_hybrid_from_vcf_manifest
 from opengwasdb.store_reader.hybrid import dense_component_path
 from tests.cpra_stores import analyses_column, set_analyses_cells
@@ -107,13 +106,14 @@ def _increment(
     """An Increment of ``source`` holding ``study``, built and completed (``not_imputed``
     left Observed-Only), and the source record it was built with."""
     from opengwasdb.completion.ld_panel import PanelSource
+    from opengwasdb.layouts import increment as increment_build
     from opengwasdb.layouts.hybrid.complete import complete_hybrid_store
     from tests.test_splice_cpra_add import _source_record
 
     # Three rows cannot reach the 500 an orientation is verified on against SOURCE's EAF
     # Baselines, to which an Increment is pinned (ADR 0112 §3); orientation is not these
     # tests', so its verdict is not enforced here.
-    monkeypatch.setattr(hybrid_build, "enforce_eaf_orientation", lambda *a, **k: None)
+    monkeypatch.setattr(increment_build, "enforce_eaf_orientation", lambda *a, **k: None)
     tmp = tmp_path / "increment-inputs"
     tmp.mkdir()
     built = store.parent

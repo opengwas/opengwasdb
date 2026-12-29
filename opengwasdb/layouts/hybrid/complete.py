@@ -87,8 +87,9 @@ from opengwasdb.completion.hybrid_checkpoint import (
     hand_back,
     recover_staging,
 )
+from opengwasdb.completion.increment import check_increment_inputs
 from opengwasdb.completion.keys import source_keys, source_records
-from opengwasdb.completion.ld_panel import BoundPanel, PanelSource, bound_cpra_panel
+from opengwasdb.completion.ld_panel import BoundPanel, PanelSource
 from opengwasdb.completion.manifest import PANEL_FIELDS, panel_fields
 from opengwasdb.completion.naming import (
     completion_dbsnp,
@@ -138,7 +139,6 @@ from opengwasdb.model.analyses import (
     read_analysis_records,
     with_se_out_of_range,
 )
-from opengwasdb.model.digests import compute_file_sha256
 from opengwasdb.model.manifest import ADMISSION_COUNTS_FILE
 from opengwasdb.store.arrays import SE_EXACT
 from opengwasdb.store.banded_pass import OpensOnce, banded_pass
@@ -548,13 +548,14 @@ def _check_increment_completion(
     increment_of: str | Path | None,
 ) -> BoundPanel | None:
     """A CPRA Increment's inputs held to its SOURCE's, and the panel its preflight gated, which
-    its Dense Component completes against (`_check_increment_panel`); None for another source."""
+    its Dense Component completes against (`check_increment_inputs`); None for another source."""
     if genome is None or INCREMENT_OF not in manifest.provenance:
         if increment_of is not None:
             raise PinError("--increment-of on complete-hybrid applies only to a CPRA Increment")
         return None
     target = _increment_source(manifest, destination, increment_of)
-    return _check_increment_inputs(manifest, panel, options, genome, naming, target)
+    dense = open_store(target.path / "dense").manifest.provenance["completion"]
+    return check_increment_inputs(manifest, panel, options, genome, naming, target, dense)
 
 
 def _increment_source(
@@ -573,44 +574,6 @@ def _increment_source(
     if out.is_relative_to(target.path) or target.path.is_relative_to(out):
         raise PinError("Completion output must be outside the Increment's SOURCE")
     return target
-
-
-def _check_increment_inputs(
-    manifest: StoreManifest, panel: PanelSource, options: CompletionOptions,
-    genome: CompletionGenome, naming: BuildDbsnp | None, target: IncrementTarget,
-) -> BoundPanel:
-    """The Increment's completion reads SOURCE's references, panel and settings."""
-    if manifest.provenance[INCREMENT_OF] != target.as_record():
-        raise PinError("the Increment's provenance.increment_of differs from the completed SOURCE")
-    if manifest.cpra_normal_form_entry != target.pins.values["cpra_normal_form"]:
-        raise PinError("the Increment's CPRA normal form differs from SOURCE")
-    if compute_file_sha256(genome.path) != target.pins.values["byte_genome_sha256"]:
-        raise PinError("the Byte Genome SHA-256 differs from the Increment's SOURCE")
-    if dbsnp_checkpoint_inputs(naming).get("dbsnp_inputs") != target.pins.values["dbsnp_inputs"]:
-        raise PinError("the consumed dbSNP files differ from the Increment's source record")
-    return _check_increment_panel(panel, options, genome, target)
-
-
-def _check_increment_panel(
-    panel: PanelSource, options: CompletionOptions, genome: CompletionGenome,
-    target: IncrementTarget,
-) -> BoundPanel:
-    """The Increment completes against SOURCE's LD panel, ancestry, min-cor and thresh. The
-    panel's inputs are bound and it is opened through the one gate on the Increment's genome
-    (`bound_cpra_panel`), so a CPRA-native panel made on another is refused, naming both, before
-    any of its files is hashed. The panel it gated is the one its Dense Component reads, under
-    the same bound inputs: one check, and no path read again that may name another panel."""
-    if panel.ancestry != target.pins.values["ld_ancestry"]:
-        raise PinError("the Completion LD panel or ancestry differs from the Increment's SOURCE")
-    gated = bound_cpra_panel(panel.path, panel.ancestry, genome.handle)
-    if gated.opened.digest != target.pins.values["ld_panel_digest"]:
-        raise PinError("the Completion LD panel or ancestry differs from the Increment's SOURCE")
-    dense = open_store(target.path / "dense").manifest.provenance["completion"]
-    if options.min_cor != dense.get("min_cor") or options.thresh != dense.get("pca_thresh"):
-        raise PinError("the Completion min-cor or thresh differs from the Increment's SOURCE")
-    if options.max_components != dense.get("max_components"):
-        raise PinError("the Completion max-components differs from the Increment's SOURCE")
-    return gated
 
 
 @dataclass(frozen=True)

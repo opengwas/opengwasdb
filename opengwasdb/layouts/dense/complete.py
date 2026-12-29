@@ -36,6 +36,7 @@ from ogquery.associations.dense_n import DenseNGrid
 from opengwasdb.build.ordered_pool import KEPT_FREE_BYTES, RESULTS_HELD_PER_WORKER, ordered_map
 from opengwasdb.completion.ancestry_filter import derive_impute_analysis_ids
 from opengwasdb.completion.block import (
+    COMPLETION_METHOD,
     REGION_CAP_BP,
     BlockScoring,
     ObservedRead,
@@ -100,6 +101,7 @@ from opengwasdb.completion.hybrid_checkpoint import (
     bindings_digest,
     implementation,
 )
+from opengwasdb.completion.increment import check_increment_inputs
 from opengwasdb.completion.keys import SourceVariant, axis_series, source_records
 from opengwasdb.completion.ld_panel import (
     BlockPlacement,
@@ -118,6 +120,8 @@ from opengwasdb.completion.ld_panel import (
     panel_key_variant,
 )
 from opengwasdb.completion.manifest import (
+    R2_PRED_BASIS,
+    R2_PRED_BASIS_KEY,
     build_completion_provenance,
     completed_release_manifest,
 )
@@ -187,8 +191,10 @@ from opengwasdb.layouts.dense.constants import (
     DEFAULT_DTYPE,
     dense_layout_records,
 )
+from opengwasdb.layouts.dense.increment import DenseIncrementTarget
 from opengwasdb.layouts.dense.sample_size import create_dense_grid
 from opengwasdb.layouts.dense.top_hits import build_top_hit_indexes
+from opengwasdb.layouts.increment import INCREMENT_OF, PinError, require_outside_source
 from opengwasdb.model.analyses import (
     Analysis,
     ancestry_impute_mask,
@@ -524,6 +530,7 @@ def complete_dense_store(
     impute_analysis_ids: set[str] | None = None,
     byte_genome: str | Path | None = None,
     dbsnp: str | Path | None = None,
+    increment_of: str | Path | None = None,
 ) -> CompletionResult:
     """Produce a Dense Reference-Completed Store Release from a `gwas`-coverage
     Dense Observed-Only source.
@@ -544,6 +551,9 @@ def complete_dense_store(
         completed release is 0.4.0, its panel rows keyed by CPRA and signed for ALT.
     dbsnp: the source release's derived table, required at 0.4.0 to name the completed
         Variant Axis, including variants introduced by the panel (spec §4.0).
+    increment_of: the completed release an Increment was built for, where it is no longer at
+        the path its build recorded; refused for any other source. An Increment is held to
+        that release's references, panel and fit, and adds no variant (ADR 0125 §2).
     """
     src = Path(source_path)
     source = open_store(src)
@@ -551,10 +561,51 @@ def complete_dense_store(
     check_writable_format_version(source.manifest.format_version, source=where)
     with completion_genome(source.manifest, byte_genome, source=where) as genome:
         naming = completion_dbsnp(source.manifest, genome, dbsnp, layout="Dense")
+        gated = _gated_increment(
+            source.manifest, Path(dest_path), panel, options, genome, naming, increment_of
+        )
         return start_dense_completion(
             source, Path(dest_path), panel, options, impute_analysis_ids, genome,
-            naming=naming, checkpoint_params=dbsnp_checkpoint_inputs(naming),
+            naming=naming, checkpoint_params={
+                **dbsnp_checkpoint_inputs(naming), **_increment_params(gated, increment_of),
+            },
+            gated=gated, fixed_axis=gated is not None,
         )
+
+
+def _gated_increment(
+    manifest: StoreManifest, destination: Path, panel: PanelSource, options: CompletionOptions,
+    genome: CompletionGenome | None, naming: BuildDbsnp | None,
+    increment_of: str | Path | None,
+) -> BoundPanel | None:
+    """An Increment's inputs held to its SOURCE's (ADR 0125 §5), and the panel its preflight
+    gated, which the completion reads; None for a source that is not an Increment."""
+    if genome is None or INCREMENT_OF not in manifest.provenance:
+        if increment_of is not None:
+            raise PinError("--increment-of on complete-dense applies only to an Increment, "
+                           "which build-dense-vcf --increment-of builds (ADR 0125 §2)")
+        return None
+    target = DenseIncrementTarget.reopened(manifest.provenance, increment_of)
+    require_outside_source(target.path, destination)
+    completion = target.provenance["completion"]
+    for key, writes in (("method", COMPLETION_METHOD),
+                        (R2_PRED_BASIS_KEY, R2_PRED_BASIS)):
+        if completion.get(key) != writes:
+            raise PinError(
+                f"SOURCE's completion records {key} {completion.get(key)!r}, and this writer's "
+                f"is {writes!r}: its fills and the Increment's would not be one completion's"
+            )
+    return check_increment_inputs(manifest, panel, options, genome, naming, target, completion)
+
+
+def _increment_params(
+    gated: BoundPanel | None, increment_of: str | Path | None
+) -> dict[str, Any]:
+    """What an Increment's checkpoint records of its SOURCE: where it was found, if not at
+    the path its build recorded. A resume holds it to the same pins (`_gated_increment`)."""
+    if gated is None:
+        return {}
+    return {INCREMENT_OF: None if increment_of is None else str(Path(increment_of).resolve())}
 
 
 def start_dense_completion(
@@ -568,7 +619,7 @@ def start_dense_completion(
     checkpoint_dir: Path | None = None,
     also_stored: Mapping[int, float] | None = None,
     crossovers: CrossoverSource | None = None,
-    finalisation: Finalisation | None = None,
+    finalisation: Finalisation | None = None, fixed_axis: bool = False,
 ) -> CompletionResult:
     """Run the Dense writer with verified references and crossovers its Hybrid caller shares.
 
@@ -584,7 +635,8 @@ def start_dense_completion(
     ``also_observed`` and ``also_stored`` are the observed MAF floors and largest N of the
     Analyses' associations outside this grid, a Hybrid's Overflow: an Analysis's floor is of
     all it observes (#565), its reference N the largest it stores anywhere (#587).
-    ``finalisation``: `_run_completion`'s. Every run pins the named table for resume.
+    ``finalisation``: `_run_completion`'s, and ``fixed_axis`` `_build_union_axis`'s. Every run
+    pins the named table for resume.
     """
     if impute_analysis_ids is None:
         impute_analysis_ids = _ancestry_matched(source, panel, gated)
@@ -611,7 +663,7 @@ def start_dense_completion(
             opened=identity.opened, options=options, checkpoint_dir=checkpoint_dir,
             impute_analysis_ids=impute_analysis_ids, genome=genome, naming=naming,
             floors=floors, largest=largest, crossovers=crossovers,
-            finalisation=finalisation,
+            finalisation=finalisation, fixed_axis=fixed_axis,
         )
     if owned:
         shutil.rmtree(checkpoint_dir)
@@ -744,9 +796,14 @@ def resume_dense_completion(
     where = f"source release {src}"
     with completion_genome(manifest, params.get("byte_genome"), source=where) as genome:
         naming = resume_completion_dbsnp(manifest, genome, params, layout="Dense")
+        options, dst = checkpoint_options(params, n_workers), Path(params["dest_path"])
+        gated = _gated_increment(
+            manifest, dst, PanelSource(params["ld_dir"], params["ancestry"]), options, genome,
+            naming, params.get(INCREMENT_OF),
+        )
         result = resume_dense_pass(
-            checkpoint_dir, params, source_store, genome, naming,
-            checkpoint_options(params, n_workers), dst=Path(params["dest_path"]),
+            checkpoint_dir, params, source_store, genome, naming, options, dst=dst,
+            gated=gated, fixed_axis=gated is not None,
         )
     shutil.rmtree(checkpoint_dir)
     return result
@@ -757,6 +814,7 @@ def resume_dense_pass(
     genome: CompletionGenome | None, naming: BuildDbsnp | None, options: CompletionOptions,
     *, dst: Path, crossovers: CrossoverSource | None = None,
     finalisation: Finalisation | None = None, gated: BoundPanel | None = None,
+    fixed_axis: bool = False,
 ) -> CompletionResult:
     """Check the checkpoint at ``checkpoint_dir`` against what its fills depend on (its
     source, sample sizes and floors, its panel), then complete the pass from it to ``dst``:
@@ -765,7 +823,8 @@ def resume_dense_pass(
     ``finalisation`` its record of the units after the blocks (#594). The floors and largest
     N are the checkpoint's, over every component, never derived again (#599). ``gated`` is
     the panel a resumed Hybrid Increment's preflight gated, which the checkpoint is held to
-    (`_checked_resume`). The caller removes the checkpoint."""
+    (`_checked_resume`), and ``fixed_axis`` `start_dense_completion`'s. The caller removes
+    the checkpoint."""
     src = source.path
     ld_dir = Path(params["ld_dir"])
     with _checked_resume(checkpoint_dir, params, source, genome, gated) as checked:
@@ -776,7 +835,7 @@ def resume_dense_pass(
             opened=identity.opened, options=options, checkpoint_dir=checkpoint_dir,
             impute_analysis_ids=set(impute_ids) if impute_ids is not None else None,
             genome=genome, naming=naming, floors=floors, largest=largest,
-            crossovers=crossovers, finalisation=finalisation,
+            crossovers=crossovers, finalisation=finalisation, fixed_axis=fixed_axis,
         )
 
 
@@ -1149,6 +1208,18 @@ def _write_union_axis_tables(
     return on_panel, out_to_src, dbsnp
 
 
+def _require_no_new_variant(n_new: int) -> None:
+    """An Increment is built on its SOURCE's completed axis, which already holds the panel's
+    every variant: one the panel would add says the two were not completed against one
+    panel, and a splice only adds columns (ADR 0125 §2)."""
+    if n_new:
+        raise PinError(
+            f"completing this Increment would add {n_new:,} variant(s) its "
+            "SOURCE's axis does not hold: the axis or the LD panel is not SOURCE's "
+            "(ADR 0125 §2)"
+        )
+
+
 def _build_union_axis(
     src: Path,
     staged: StagedRelease,
@@ -1159,11 +1230,13 @@ def _build_union_axis(
     naming: BuildDbsnp | None = None,
     opened: OpenedPanel | None = None,
     recorded: Mapping[str, Any] | None = None,
+    fixed: bool = False,
 ) -> _UnionAxis:
     """Phase 1 — axis union (ADR 0022): read the source, append the panel
     variants it lacks, and seed the staged store's variant tables from the
     merged axis. A 0.4.0 source (``prepared``) is unioned by CPRA. ``recorded``: a
-    resume past the merge, which writes no table (`_write_union_axis_tables`)."""
+    resume past the merge, which writes no table (`_write_union_axis_tables`).
+    ``fixed``: a Dense Increment's, whose panel may add no variant (ADR 0125 §2)."""
     cpra = prepared is not None
     source_axis = _read_source_axis(src, impute_analysis_ids, cpra=cpra)
     panel = _enumerate_panel(ld_dir, ancestry, prepared, opened)
@@ -1171,6 +1244,8 @@ def _build_union_axis(
     merged_variants, new_canonical, new_alid_to_idx = _union_variant_table(
         source_axis.src_variants, source_axis.src_alid_to_idx, panel_alids, cpra=cpra
     )
+    if fixed:
+        _require_no_new_variant(len(new_canonical))
     on_panel, out_to_src, dbsnp = _write_union_axis_tables(
         staged,
         source_variants=source_axis.src_variants,
@@ -1865,9 +1940,9 @@ def _run_completion(
     genome: CompletionGenome | None = None,
     naming: BuildDbsnp | None = None,
     opened: OpenedPanel | None = None,
-    floors: ObservedMafFloors | None = None,
-    largest: Mapping[int, float] | None = None,
+    floors: ObservedMafFloors | None = None, largest: Mapping[int, float] | None = None,
     crossovers: CrossoverSource | None = None, finalisation: Finalisation | None = None,
+    fixed_axis: bool = False,
 ) -> CompletionResult:
     """The Dense Reference Completion pipeline (ADR 0022, ADR 0023): a thin
     orchestrator over the five phases above, all inside one staged release so
@@ -1891,7 +1966,7 @@ def _run_completion(
         with _completion_phase(timer, AXIS_PHASE):
             axis = _build_union_axis(
                 src, staged, ld_dir, ancestry, impute_analysis_ids, prepared, naming, opened,
-                recorded=_claimed(fin),
+                recorded=_claimed(fin), fixed=fixed_axis,
             )
         placed = _placed_crossovers(crossovers, axis)
         src_root = source.arrays(mode="r")

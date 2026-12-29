@@ -99,7 +99,7 @@ components:
     layer: 3
     stages: [build]
     summary: Dense Observed-Only builders (tabular and GWAS-VCF) and the build manifest they read; top hits, Indexed Variant Subsets, Rho and overview.html.
-    paths: [opengwasdb/layouts/dense/, opengwasdb/layouts/build_manifest.py, opengwasdb/overview.py, opengwasdb/build/observed/, opengwasdb/build/__init__.py]
+    paths: [opengwasdb/layouts/dense/, opengwasdb/layouts/build_manifest.py, opengwasdb/layouts/increment.py, opengwasdb/overview.py, opengwasdb/build/observed/, opengwasdb/build/__init__.py]
   - id: ragged
     name: Ragged Layout
     container: engine

@@ -19,6 +19,7 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, S
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import numpy as np
@@ -34,6 +35,8 @@ from opengwasdb.admission.duplicates import record_duplicates
 from opengwasdb.admission.rules import AdmissionCounts
 from opengwasdb.build.cpra_build import CpraBuild, CpraDeclarations, named_build
 from opengwasdb.build.eaf_orientation import (
+    DEFAULT_MIN_OVERLAP,
+    DEFAULT_MIN_VARIANCE,
     DEFAULT_SAMPLE_SITES,
     EafOrientationReport,
     panel_frequency_ids,
@@ -56,7 +59,7 @@ from opengwasdb.encoding import (
     ZOverflowBuilder,
     eaf_baseline_from_grid,
     measure_eaf_sample,
-    optimise_dense_se,
+    optimise_dense_se_joint,
     write_eaf_baseline,
 )
 from opengwasdb.encoding.association_codec import (
@@ -86,6 +89,12 @@ from opengwasdb.layouts.dense.constants import (
     dense_layout_records,
     dense_provenance_block,
 )
+from opengwasdb.layouts.dense.increment import (
+    DenseIncrementTarget,
+    dense_build_inputs,
+    increment_records,
+    require_source_axis,
+)
 from opengwasdb.layouts.dense.routed_read import open_analysis_reader, route_analysis
 from opengwasdb.layouts.dense.sample_size import (
     SampleSizeGrid,
@@ -96,6 +105,12 @@ from opengwasdb.layouts.dense.sample_size import (
     write_sample_size_grid,
 )
 from opengwasdb.layouts.dense.top_hits import write_top_hit_indexes_for_store
+from opengwasdb.layouts.increment import (
+    BUILD_INPUTS,
+    PinError,
+    orientation_against,
+    require_outside_source,
+)
 from opengwasdb.layouts.release_manifest import observed_only_release_manifest
 from opengwasdb.model.analyses import Analysis, with_se_out_of_range
 from opengwasdb.model.enums import EafScope, coverage_for_layout
@@ -120,8 +135,10 @@ from opengwasdb.variants import CanonicalVariant, write_variant_axis
 from opengwasdb.variants.axis import CPRA_AXIS, AxisRows
 from opengwasdb.variants.cpra import require_axis_cpras
 from opengwasdb.variants.dbsnp_build import BuildDbsnp, cpra_dbsnp_identity
+from opengwasdb.variants.reference import VariantReference
 from opengwasdb.variants.routing import (
     FromReference,
+    LiftedUnion,
     RouteTable,
     VariantRouting,
     require_observed_provenance,
@@ -140,6 +157,9 @@ from opengwasdb.variants.routing.provenance import require_observed_source_cpras
 from opengwasdb.variants.routing.route import routing_authority
 
 log = logging.getLogger(__name__)
+
+#: The assembly every Dense VCF build's axis is on.
+_REFERENCE_ASSEMBLY = "GRCh38"
 
 SURVEY_PROGRESS_EVERY = 25
 """Analyses between the EAF survey's progress lines."""
@@ -239,6 +259,7 @@ def build_dense_from_vcf_manifest(
     eaf_reference: str | Path | None = None,
     eaf_reference_ancestry: str | None = None, allow_unverified_eaf: bool = False,
     source_reader_capability: str | None = None, source_assembly: str | None = None,
+    increment_of: str | Path | None = None, source_record: Mapping[str, Any] | None = None,
     variant_reference: str | Path | None = None, column_map: ColumnMap | str | Path | None = None,
     association_coverage: AssociationCoverage | str = AssociationCoverage.GWAS,
     admission_record: str | Path | None = None,
@@ -261,35 +282,141 @@ def build_dense_from_vcf_manifest(
     (#281). Dense matrices support only ``gwas`` coverage (ADR 0064, #298).
     ``admission_record`` records Association Admission (#357) beside the Store.
     ``byte_genome`` and its derived ``dbsnp`` table select 0.4.0 (#517, #524).
+    ``increment_of`` builds an Increment on that completed release's own axis, pinned to it
+    and, for what it did not record, to ``source_record`` (ADR 0125 §2).
     """
     coverage = coverage_for_layout(association_coverage, PrimaryStorageLayout.DENSE)
+    target = _increment_target(
+        increment_of, source_record, variant_reference=variant_reference,
+        eaf_reference=eaf_reference, byte_genome=byte_genome,
+    )
     with named_build(byte_genome, dbsnp, variant_reference) as (cpra, naming):
         manifest_rows, rules = _manifest_and_rules(
             manifest_path, source_reader_capability, source_assembly, column_map
         )
+        out, admitted = Path(output_path), admission_record_for(output_path, admission_record)
+        pinned = _pinned_inputs(
+            target, manifest_rows, cpra, naming, variant_reference, (out, admitted),
+            store_id=store_id, coverage=coverage, allow_unverified_eaf=allow_unverified_eaf,
+        )
         consistency = _verify_effect_consistency(manifest_path, manifest_rows, rules, n_workers)
-        out = Path(output_path)
-        with OpenGWASDBStore.staging(out, overwrite=overwrite) as staged:
-            prepared = _prepare_axis(
-                staged, out, manifest_rows, chain_file, liftover_failure_threshold,
-                n_workers, variant_reference, rules, cpra, naming,
-            )
-            # Phases 5-7 run inside one spill-dir lifetime: every spill is removed
-            # even when a phase fails, keeping the staged release atomic.
-            eaf_report, encoded = _spill_verify_and_encode(
-                staged, out, manifest_rows, prepared, n_workers, chunk_shape, dtype,
-                eaf_reference, eaf_reference_ancestry, allow_unverified_eaf,
-                admission_record_for(out, admission_record),
-            )
-            # Phase 8: top-hit indexes, manifest and analyses.tsv metadata.
-            _finalize_store(
-                staged, prepared, encoded, (eaf_report, consistency), store_id, release_id,
-                chain_file, chunk_shape, dtype, allow_unverified_eaf, n_workers, coverage,
-            )
-            log.info("Build complete: %d variants × %d analyses",
-                     len(prepared.axis.alids), len(prepared.axis.analyses))
+        return _staged_build(
+            _CheckedInputs(manifest_rows, rules, consistency, cpra, naming, pinned), out, admitted,
+            overwrite=overwrite, identity=(store_id, release_id), coverage=coverage,
+            lift=(chain_file, liftover_failure_threshold), variant_reference=variant_reference,
+            eaf_check=(eaf_reference, eaf_reference_ancestry, allow_unverified_eaf),
+            shape=(chunk_shape, dtype), n_workers=n_workers,
+        )
 
-        return DenseBuildResult(out, len(prepared.axis.alids), len(prepared.axis.analyses))
+
+@dataclass(frozen=True)
+class _CheckedInputs:
+    """What a build reads, once everything that can refuse it before Pass 1 has not."""
+
+    manifest_rows: list[ManifestRow]
+    rules: Mapping[str, AnalysisRules]
+    consistency: EffectConsistencyReport
+    cpra: CpraBuild | None
+    naming: BuildDbsnp | None
+    pinned: _PinnedInputs | None
+
+
+def _staged_build(
+    inputs: _CheckedInputs, out: Path, admitted: Path, *, overwrite: bool,
+    identity: tuple[str, str], coverage: AssociationCoverage,
+    lift: tuple[str | Path | None, float], variant_reference: str | Path | None,
+    eaf_check: tuple[str | Path | None, str | None, bool],
+    shape: tuple[tuple[int, int], str], n_workers: int,
+) -> DenseBuildResult:
+    """Phases 1-8, inside one staged release: its axis, its planes, its metadata."""
+    (chain_file, failure_threshold), (chunk_shape, dtype) = lift, shape
+    with OpenGWASDBStore.staging(out, overwrite=overwrite) as staged:
+        prepared = _prepare_axis(
+            staged, out, inputs.manifest_rows, chain_file, failure_threshold, n_workers,
+            variant_reference, inputs.rules, inputs.cpra, inputs.naming, inputs.pinned,
+        )
+        # Phases 5-7 run inside one spill-dir lifetime: every spill is removed
+        # even when a phase fails, keeping the staged release atomic.
+        eaf_report, encoded = _spill_verify_and_encode(
+            staged, out, inputs.manifest_rows, prepared, n_workers, chunk_shape, dtype,
+            *eaf_check, admitted,
+        )
+        # Phase 8: top-hit indexes, manifest and analyses.tsv metadata.
+        _finalize_store(
+            staged, prepared, encoded, (eaf_report, inputs.consistency), *identity,
+            chain_file, chunk_shape, dtype, eaf_check[2], n_workers, coverage,
+        )
+        log.info("Build complete: %d variants × %d analyses",
+                 len(prepared.axis.alids), len(prepared.axis.analyses))
+    return DenseBuildResult(out, len(prepared.axis.alids), len(prepared.axis.analyses))
+
+
+@dataclass(frozen=True)
+class _PinnedInputs:
+    """A 0.4.0 build's `provenance.build_inputs`, and the release it is an Increment of,
+    where it is one (ADR 0125 §2, §5)."""
+
+    build_inputs: Mapping[str, Any]
+    increment_of: DenseIncrementTarget | None = None
+
+    def source_axis(self) -> VariantReference | None:
+        """The Variant Axis an Increment is built on, its release's; None for another build."""
+        return None if self.increment_of is None else self.increment_of.axis()
+
+    def records(self, admission: Mapping[str, AdmissionCounts]) -> dict[str, Any]:
+        """The provenance blocks they are recorded in."""
+        records: dict[str, Any] = {BUILD_INPUTS: dict(self.build_inputs)}
+        if self.increment_of is not None:
+            records.update(increment_records(self.increment_of, admission))
+        return records
+
+
+def _increment_target(
+    increment_of: str | Path | None, source_record: Mapping[str, Any] | None, *,
+    variant_reference: str | Path | None, eaf_reference: str | Path | None,
+    byte_genome: str | Path | None,
+) -> DenseIncrementTarget | None:
+    """The release an Increment is built for, or None. What SOURCE itself gives the build,
+    its axis and the frequencies each Analysis is verified against, is refused as an option."""
+    if increment_of is None:
+        if source_record is not None:
+            raise PinError("--source-record attests SOURCE's facts for --increment-of only")
+        return None
+    for option, given, instead in (
+        ("--variant-reference", variant_reference, "an Increment's axis is its SOURCE's own"),
+        ("--eaf-reference", eaf_reference,
+         "an Increment's EAF orientation is verified against its SOURCE's EAF Baselines"),
+    ):
+        if given is not None:
+            raise PinError(f"{option} {given}: {instead} (ADR 0125 §2)")
+    if byte_genome is None:
+        raise PinError("--increment-of needs --byte-genome and --dbsnp: a Dense release is "
+                       "extended at format 0.4.0 only (ADR 0125 §2)")
+    return DenseIncrementTarget.open(increment_of, source_record)
+
+
+def _pinned_inputs(
+    target: DenseIncrementTarget | None, manifest_rows: Sequence[ManifestRow],
+    cpra: CpraBuild | None, naming: BuildDbsnp | None, variant_reference: str | Path | None,
+    written: tuple[Path, Path], *, store_id: str, coverage: AssociationCoverage,
+    allow_unverified_eaf: bool,
+) -> _PinnedInputs | None:
+    """What a 0.4.0 build read, each digest taken before a source is, and an Increment held
+    to its SOURCE by them; None for a 0.3.0 build, which records none."""
+    if cpra is None or naming is None:
+        return None
+    inputs = dense_build_inputs(manifest_rows, cpra, naming, variant_reference)
+    if target is not None:
+        require_outside_source(target.path, *written)
+        target.refuse(inputs, {
+            "store_id": store_id,
+            "association_coverage": coverage.value,
+            "reference_assembly": _REFERENCE_ASSEMBLY,
+            "min_overlap": DEFAULT_MIN_OVERLAP,
+            "min_variance": DEFAULT_MIN_VARIANCE,
+            "allow_unverified": bool(allow_unverified_eaf),
+        })
+    return _PinnedInputs(inputs, target)
 
 
 def _manifest_and_rules(
@@ -389,6 +516,13 @@ class _PreparedBuild:
     #: On a 0.4.0 build, each site that forms no CPRA by routing key and declaration,
     #: with the reason its rows are counted under (`VariantRouting.drops_by_declaration`).
     cpra_drops: Mapping[tuple[str, bool], str] = field(default_factory=dict)
+    #: On a 0.4.0 build, the inputs it is pinned by and the release it extends (ADR 0125).
+    pinned: _PinnedInputs | None = None
+
+    @property
+    def increment_of(self) -> DenseIncrementTarget | None:
+        """The release this build is an Increment of, where it is one."""
+        return None if self.pinned is None else self.pinned.increment_of
 
 
 def _axis_metadata(alids: list[str], manifest_rows: Sequence[ManifestRow]) -> _AxisMetadata:
@@ -486,6 +620,7 @@ def _prepare_axis(
     rules: Mapping[str, AnalysisRules],
     cpra: CpraBuild | None = None,
     dbsnp: BuildDbsnp | None = None,
+    pinned: _PinnedInputs | None = None,
 ) -> _PreparedBuild:
     """Phases 1-4: route, write the axis, and build the Pass 2 table.
 
@@ -495,22 +630,21 @@ def _prepare_axis(
     build, issues #185, #255, #258). Either way the
     provenance-carrying variant axis is written and checked against the names
     it was written from, and the route table is built -- consuming the
-    routing's site map before any worker forks (issue 043).
+    routing's site map before any worker forks (issue 043). An Increment's axis is its
+    SOURCE's, row for row (ADR 0125 §1).
     """
+    source_axis = None if pinned is None else pinned.source_axis()
     routing = _route_axis(
-        manifest_rows, chain_file, liftover_failure_threshold, n_workers, variant_reference, cpra,
-        dbsnp,
+        manifest_rows,
+        _axis_authority(chain_file, liftover_failure_threshold, variant_reference, cpra, dbsnp)
+        if source_axis is None
+        else FromReference(source_axis, chain_file, liftover_failure_threshold),
+        n_workers, cpra, dbsnp,
     )
-    if routing.names.pending:
-        # A Dense build drops the associations the reference does not route, so
-        # nothing else names a variant; the harvest it held is freed here.
-        routing.names = routing.names.finish()
-        log.info(
-            "Single-pass build: Pass 1 harvest resolved %d rsid(s) for the variant axis, "
-            "the reference's own names winning",
-            len(routing.names.rsid_by_alid),
-        )
+    _finish_harvest(routing)
     axis = _written_axis(staged, routing, manifest_rows, cpras=cpra is not None, dbsnp=dbsnp)
+    if source_axis is not None:
+        require_source_axis(axis.alids, source_axis.alids)
     return _PreparedBuild(
         axis=axis,
         # Its unmatched rows are kept by key so the gate can log them (D6).
@@ -519,6 +653,7 @@ def _prepare_axis(
         column_map=column_map_provenance(manifest_rows),
         rules=rules,
         cpra=cpra,
+        pinned=pinned,
         cpra_drops=routing.drops_by_declaration,
         lifted_away=routing.lifted_away,
         lift_drops=routing.lift_drops,
@@ -534,12 +669,26 @@ def _prepare_axis(
     )
 
 
-def _route_axis(
-    manifest_rows: Sequence[ManifestRow], chain_file: str | Path | None,
-    failure_threshold: float, n_workers: int, variant_reference: str | Path | None,
-    cpra: CpraBuild | None,
-    dbsnp: BuildDbsnp | None = None,
-) -> VariantRouting:
+def _finish_harvest(routing: VariantRouting) -> None:
+    """Resolve the names Pass 1 harvested for a reference that leaves some variants unnamed.
+    A Dense build drops the associations the reference does not route, so nothing else names
+    a variant; the harvest it held is freed here."""
+    if not routing.names.pending:
+        return
+    routing.names = routing.names.finish()
+    log.info(
+        "Single-pass build: Pass 1 harvest resolved %d rsid(s) for the variant axis, "
+        "the reference's own names winning",
+        len(routing.names.rsid_by_alid),
+    )
+
+
+def _axis_authority(
+    chain_file: str | Path | None, failure_threshold: float,
+    variant_reference: str | Path | None, cpra: CpraBuild | None, dbsnp: BuildDbsnp | None,
+) -> LiftedUnion | FromReference:
+    """What decides the axis of a build that is no Increment: its Variant Reference, checked
+    against the genome, or its sources' own union."""
     authority = routing_authority(
         variant_reference, chain_file, failure_threshold, cpras=cpra is not None,
         dbsnp=None if dbsnp is None else cpra_dbsnp_identity(dbsnp.identity),
@@ -547,6 +696,13 @@ def _route_axis(
     if cpra is not None and isinstance(authority, FromReference):
         assert variant_reference is not None
         require_axis_cpras(authority.reference.alids, genome=cpra.genome, path=variant_reference)
+    return authority
+
+
+def _route_axis(
+    manifest_rows: Sequence[ManifestRow], authority: LiftedUnion | FromReference,
+    n_workers: int, cpra: CpraBuild | None, dbsnp: BuildDbsnp | None,
+) -> VariantRouting:
     return route_variants(
         [row.source for row in manifest_rows], authority, n_workers=n_workers,
         # A CPRA build reads each row a harmoniser placed nowhere at its raw position, for
@@ -795,6 +951,7 @@ def _survey_and_verify_eaf(
     allow_unverified_eaf: bool,
     n_workers: int,
     keys_are_cpras: bool = False,
+    increment_of: DenseIncrementTarget | None = None,
 ) -> tuple[EafSpillSurvey, EafOrientationReport]:
     """Sample each Analysis's stored frequencies and verify their orientation.
 
@@ -806,22 +963,27 @@ def _survey_and_verify_eaf(
     ``allow_unverified_eaf`` records Analyses the supplied reference could not
     verify in the store's provenance instead of rejecting them. A 0.4.0 axis
     (``keys_are_cpras``) holds ALT-oriented frequencies by CPRA, which are checked in ALT
-    (`verify_eaf_orientation`'s ``keys_are_cpras``, spec §9.1).
+    (`verify_eaf_orientation`'s ``keys_are_cpras``, spec §9.1). An Increment's are checked
+    against its release's EAF Baselines (``increment_of``, ADR 0125 §5).
     """
     id_by_col = {axis.analysis_index[row.trait_id]: row.trait_id for row in manifest_rows}
     with log_phase(log, "EAF site hashes"):
         hashes = site_hashes(axis.alids)
     eaf_survey = survey_eaf_spills(spill_dir, id_by_col, axis.alids, hashes, n_workers=n_workers)
     observations = eaf_survey.observations
+    panel = panel_frequency_ids(manifest_row_to_analysis(row) for row in manifest_rows)
+    if increment_of is not None:
+        return eaf_survey, orientation_against(
+            increment_of, observations, allow_unverified=allow_unverified_eaf,
+            panel_frequencies=panel,
+        )
     eaf_report = verify_eaf_orientation(
         observations,
         eaf_reference=eaf_reference,
         eaf_reference_ancestry=eaf_reference_ancestry,
         allow_unverified=allow_unverified_eaf,
         keys_are_cpras=keys_are_cpras,
-        panel_frequencies=panel_frequency_ids(
-            manifest_row_to_analysis(row) for row in manifest_rows
-        ),
+        panel_frequencies=panel,
     )
     return eaf_survey, eaf_report
 
@@ -835,6 +997,7 @@ def _write_encoded_bands(
     dtype: str,
     pass2_start: float,
     n_workers: int,
+    increment_of: DenseIncrementTarget | None = None,
 ) -> _EncodedBands:
     """Create the statistic arrays and fill them from the spills.
 
@@ -843,17 +1006,16 @@ def _write_encoded_bands(
     actually carried -- and recorded in manifest.json (ADR 0037, issue #119).
     The z/se planes are then filled in chunk-column bands so peak memory is
     one band (issue 043), the eaf plane is written under the plan, and
-    ``optimise_dense_se`` rewrites ``se`` under the plan's codec. The
-    top-hit candidates are harvested in the same pass (issue 046).
+    ``optimise_dense_se_joint`` rewrites ``se`` under the plan's codec. The
+    top-hit candidates are harvested in the same pass (issue 046). An Increment's plan is
+    its release's, `eaf` exact and `se` `float16`, with the exact SEs kept beside it where
+    the release's `se` is residual (ADR 0112 §3, §5; ADR 0125 §2).
     """
     n_variants, n_analyses = len(axis.alids), len(axis.analyses)
-    encoding = StoreEncoding.decide(
-        EncodingMeasurements(
-            n_analyses=n_analyses,
-            eaf=eaf_survey.measurements(
-                n_cells=n_variants * n_analyses, n_variants=n_variants
-            ),
-        )
+    measured = eaf_survey.measurements(n_cells=n_variants * n_analyses, n_variants=n_variants)
+    encoding = (
+        StoreEncoding.decide(EncodingMeasurements(n_analyses=n_analyses, eaf=measured))
+        if increment_of is None else increment_of.encoding_for(measured.has_eaf)
     )
     log.info("Encoding plan: %s", encoding.to_manifest())
     effective_chunks = create_dense_zarr(
@@ -869,7 +1031,10 @@ def _write_encoded_bands(
         encoding,
         n_workers,
     )
-    encoding = optimise_dense_se(staged.arrays(mode="a"), encoding, n_workers=n_workers)
+    encoding, _coefficients = optimise_dense_se_joint(
+        staged.arrays(mode="a"), encoding, n_workers=n_workers, residual=increment_of is None,
+        keep_exact=increment_of is not None and increment_of.owes_exact_se,
+    )
     return _EncodedBands(
         encoding=encoding,
         hits=_HitCandidates(rows=rows, cols=cols, z=z, se=se),
@@ -923,12 +1088,13 @@ def _spill_verify_and_encode(
                 allow_unverified_eaf=allow_unverified_eaf,
                 n_workers=n_workers,
                 keys_are_cpras=prepared.cpra is not None,
+                increment_of=prepared.increment_of,
             )
         encoded = _with_sample_sizes(
             staged,
             _write_encoded_bands(
                 staged, spill_dir, eaf_survey, prepared.axis, chunk_shape, dtype,
-                pass2_start, n_workers,
+                pass2_start, n_workers, prepared.increment_of,
             ),
             sized,
         )
@@ -1007,6 +1173,7 @@ def _finalize_store(
         cpra=None if prepared.cpra is None else prepared.cpra.declared(encoded.admission),
         dbsnp=axis.dbsnp,
         sample_size=encoded.sample_size,
+        records={} if prepared.pinned is None else prepared.pinned.records(encoded.admission),
     )
     write_top_hit_indexes_for_store(
         staged.path, encoded.hits.rows, encoded.hits.cols, encoded.hits.z, encoded.hits.se,
@@ -2005,6 +2172,7 @@ def _write_manifest(
     cpra: CpraDeclarations | None = None,
     dbsnp: dict[str, Any] | None = None,
     sample_size: dict[str, Any] | None = None,
+    records: Mapping[str, Any] = MappingProxyType({}),
 ) -> None:
     manifest = observed_only_release_manifest(
         PrimaryStorageLayout.DENSE,
@@ -2032,12 +2200,13 @@ def _write_manifest(
             **({"column_map": column_map} if column_map is not None else {}),
             **({"dbsnp": dbsnp} if dbsnp is not None else {}),
             **({"sample_size": sample_size} if sample_size is not None else {}),
+            **records,
         },
         store_id=store_id,
         release_id=release_id,
         encoding=encoding,
         association_coverage=association_coverage,
-        reference_assembly="GRCh38",
+        reference_assembly=_REFERENCE_ASSEMBLY,
         cpra=cpra,
     )
     staged.write_manifest(manifest)

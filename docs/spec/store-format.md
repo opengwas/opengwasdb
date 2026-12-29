@@ -459,8 +459,22 @@ beside them: `cpra_normal_form`, `byte_genome_sha256`, `dbsnp`, `dbsnp_inputs` a
 `source_assembly` (ADR 0112 §11). A 0.4.0 release built before this records none, and an
 Increment's `--source-record` attests its digests in their place.
 
-An Increment (`build-hybrid --increment-of`) also records `increment_of`: the `store_id` and
-`release_id` of the release it was built for.
+A 0.4.0 `build-dense-vcf` build records, from ADR 0125 on, `variant_reference_sha256`, those
+CPRA pins, and a `build_rules` of `admission` and `effect_consistency`. A Dense Increment must
+share the CPRA pins but `source_assembly` (its rows are placed on a fixed axis, whatever they
+were lifted from) and not `build_rules`, which it only records. A Dense release built before
+this records none, and an Increment's `--source-record` attests its `dbsnp_inputs`.
+
+An Increment (`build-hybrid` or `build-dense-vcf` with `--increment-of`) also records
+`increment_of`: the `store_id` and `release_id` of the release it was built for. A 0.4.0 one
+records `increment_source` too: the path that release was read at and the attested facts it was
+pinned by, and for a Dense Increment always its content fingerprint (`source_fingerprint`),
+which the Increment's completion holds the release to.
+
+A Dense Increment has its release's Variant Axis, row for row, and records in
+`increment_rows.analyses`, for each Analysis, `rows_read` from its source and how many of them
+were dropped as `off_axis`, having no row on that axis (ADR 0125 §2). Its completion adds no
+variant.
 
 A 0.3.1 Hybrid root MUST declare the collision record and hold exactly the files its
 entry names. Both arrays are one-dimensional `<u4`, strictly ascending, with rows in
@@ -472,7 +486,8 @@ entry and files belong to the Hybrid root alone. The nested Dense Component rema
 An Increment of a release whose `se` is `int8_residual` also carries **`se_exact`**: every
 SE at the source's `float32` (§6a, #355), NaN where `se` holds none, beside its `float16`
 `se` plane, whose values are its `float16` rounding. It is `dense/data.zarr/se_exact`
-(variant × Analysis, the Dense plane's role and layout) and `data.zarr/ragged/se_exact`
+(variant × Analysis, the Dense plane's role and layout; `data.zarr/se_exact` in a Dense
+release) and `data.zarr/ragged/se_exact`
 (one per association, an association sequence's), written by the build from the values it
 holds until its plan is chosen and carried by its completion, a kept fill at its `float32`
 (ADR 0112 §3, §5). A splice codes each added SE from it, and refuses an Increment of such a

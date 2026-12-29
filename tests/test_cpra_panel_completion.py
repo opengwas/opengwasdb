@@ -373,8 +373,8 @@ def test_a_hybrid_increment_s_panel_check_passes_the_gate_first(
     pin that differs."""
     from types import SimpleNamespace
 
-    from opengwasdb.layouts.hybrid.complete import _check_increment_inputs
-    from opengwasdb.layouts.hybrid.increment import INCREMENT_OF
+    from opengwasdb.completion.increment import check_increment_inputs
+    from opengwasdb.layouts.increment import INCREMENT_OF
     from opengwasdb.model.digests import compute_file_sha256
 
     other = _digest(primary_genome(tmp_path / "other.bytes", changed=True))
@@ -393,9 +393,9 @@ def test_a_hybrid_increment_s_panel_check_passes_the_gate_first(
     real = ld_panel._sha256
     monkeypatch.setattr(ld_panel, "_sha256", lambda path: hashed.append(path) or real(path))
     with ByteGenome.open(genome) as handle, pytest.raises(Exception) as refused:
-        _check_increment_inputs(
+        check_increment_inputs(
             manifest, ld_panel.PanelSource(str(panel), "EUR"), CompletionOptions(),
-            SimpleNamespace(path=genome, handle=handle), None, target,
+            SimpleNamespace(path=genome, handle=handle), None, target, {},
         )
     assert isinstance(refused.value, PanelGenomeMismatch), refused.value
     assert other in str(refused.value) and _digest(genome) in str(refused.value)
