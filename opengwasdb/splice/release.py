@@ -186,6 +186,7 @@ from opengwasdb.store.convert import (
     require_valid_staged_release,
 )
 from opengwasdb.store.fingerprint import release_fingerprint
+from opengwasdb.store.index_map import IndexMap
 from opengwasdb.store.open import INDEX_FILENAME, OpenGWASDBStore, format_version_for, open_store
 from opengwasdb.store.rewrite import copy_release, stamp_manifests, write_completion_quality
 from opengwasdb.store_reader.analyses import AnalysesTable, read_analyses
@@ -266,45 +267,6 @@ class SubsetInput:
 
     variant_list: Path
     overflow_only: str
-
-
-# ── the index maps (§2) ───────────────────────────────────────────────────────
-
-
-@dataclass(frozen=True)
-class IndexMap:
-    """Old index -> new, -1 where the index has no image. Monotone on the kept, so a kept
-    sequence stays in order and a sorted key stays sorted after it is mapped."""
-
-    old_to_new: np.ndarray
-
-    @classmethod
-    def keeping(cls, keep: np.ndarray) -> IndexMap:
-        """The map that keeps the `True` entries of `keep`, in order."""
-        keep = np.asarray(keep, dtype=bool)
-        mapped = np.full(len(keep), -1, dtype=np.int64)
-        mapped[keep] = np.arange(int(keep.sum()), dtype=np.int64)
-        return cls(mapped)
-
-    @property
-    def n_before(self) -> int:
-        return len(self.old_to_new)
-
-    @property
-    def kept(self) -> np.ndarray:
-        """The old indices kept, ascending: new index `i` is old `kept[i]`."""
-        return np.flatnonzero(self.old_to_new >= 0)
-
-    @property
-    def n_after(self) -> int:
-        return int((self.old_to_new >= 0).sum())
-
-    def first_moved(self) -> int:
-        """The first new index whose old index differs: every new index before it is its own
-        old one, so a column or segment before it is unchanged."""
-        kept = self.kept
-        moved = np.flatnonzero(kept != np.arange(len(kept)))
-        return int(moved[0]) if moved.size else len(kept)
 
 
 # ── the plan and its refusals (§1, §3) ────────────────────────────────────────
@@ -478,7 +440,7 @@ class SplicePlan:
     #: What an add brings (`splice.add.plan_add`); None for a drop.
     add: AddSide | None = None
     #: Which of SOURCE's shared rows a kept Overflow association holds, marked while the
-    #: plan reads `variant_index` for the rows the drop prunes (`_observed_by`): the
+    #: plan reads `variant_index` for the rows the drop prunes (`rows_observed_by`): the
     #: spliced baseline's held rows, never read again (#599).
     kept_observed: np.ndarray | None = None
     #: The Increment's shared rows on the spliced axis (§2); None for a drop.
@@ -1485,8 +1447,8 @@ def _shared_map(
     Overflow association holds (`SplicePlan.kept_observed`)."""
     with closing(root.variant_axis(aliases=False)) as axis:
         n_shared = int(axis.n_variants)
-        kept, dropped = _observed_by(root.path, analysis_map.old_to_new >= 0, n_shared,
-                                     n_workers)
+        kept, dropped = rows_observed_by(root.path, analysis_map.old_to_new >= 0, n_shared,
+                                         n_workers)
         dropped[np.load(dense_to_shared_path(root.path), mmap_mode="r")] = False
         pruned = np.flatnonzero(dropped & ~kept)
         found = axis.identity_by_indices(pruned, expect_space=release_spaces(root.path).variant)
@@ -1501,7 +1463,7 @@ def _shared_map(
     return IndexMap.keeping(keep), removed, kept
 
 
-def _observed_by(
+def rows_observed_by(
     path: Path, kept: np.ndarray, n_rows: int, n_workers: int
 ) -> tuple[np.ndarray, np.ndarray]:
     """Which shared rows a kept Analysis's Overflow segment holds, and which a dropped
@@ -1531,7 +1493,7 @@ def _observed_by(
 
 @dataclass(frozen=True)
 class _ObservedBy(OpensOnce):
-    """One window of `_observed_by`: its stretch of `variant_index`, read once, each
+    """One window of `rows_observed_by`: its stretch of `variant_index`, read once, each
     segment's rows marked kept or dropped; the two bitmaps packed, to be ORed."""
 
     path: str

@@ -6327,6 +6327,33 @@ the manifest's rows in order.
   `source_alid` where that chain places it nowhere, or on another row, fails
   the check, naming the chain.
 
+### 20.6 Extracting a completed release's observed view
+
+`opengwasdb extract-observed SOURCE DEST --byte-genome GENOME --dbsnp TABLE [--release-id ID]
+[--n-workers N]` ([ADR 0126](../adr/0126-a-completed-release-gives-back-its-observed-view.md))
+writes the observed associations of a Reference-Completed 0.4.0 Dense or Hybrid release as an
+Observed-Only release, to be completed again without a build from the study files. `SOURCE` is
+only read; `DEST` must not exist, and a failure leaves nothing there. A Ragged, Observed-Only
+or pre-0.4.0 `SOURCE` is refused.
+
+- **Observed** means a `z` that is not the missing code and an `r2_pred` of 255 (§15.1). An
+  observed cell keeps its stored codes in every plane, the `n` grid and the exact-value tables
+  included. Any other cell of a kept row holds each plane's missing marker.
+- **Axis.** A row stays if an Analysis observes it, in either component of a Hybrid, in the
+  source's order. Its `source_cpra` is kept, and its rsid is looked up again in `TABLE`.
+- **Hybrid.** The Dense Component holds its observed cells, crossovers included. The Overflow's
+  codes, offsets and tables are the source's; its `variant_index` and `dense_to_shared` name
+  the kept rows.
+- **Not carried:** `r2_pred`, `on_panel`, `eaf_reference`, Clumps, `rho`, Indexed Variant
+  Subsets, `provenance.completion`, `provenance.source_release_id` and the completion columns
+  of `analyses.tsv` (§7a). `n_missing_se_out_of_range` no longer counts the fills left missing.
+- **Rebuilt:** Top-Hit Indexes and counts, the By-Variant Index and `observed_maf_floor`.
+- `provenance.extracted_from` holds the `release_id` and `created_at` of the release extracted
+  and the `opengwasdb_version` that did it. It is optional, and no reader needs it.
+
+An array `SOURCE` holds that this section does not name is refused by name. The view is proved
+with `check-observed-view DEST SOURCE` (§20.4).
+
 ## 21. Compatibility
 
 `format_version` describes compatibility of the store representation. It does not describe biological data release version or source publication version. The **package version and `format_version` are independent**: a package release may change neither, one, or both. Which package reads and writes which format is recorded in the package's `CHANGELOG.md` compatibility table.
