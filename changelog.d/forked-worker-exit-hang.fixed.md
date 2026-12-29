@@ -8,7 +8,9 @@
   engine's pools or ogquery's, now forgets its parent's process pools
   (`opengwasdb.forked_exit`). And a worker of the engine's pool ends its own exit
   `build.ordered_pool.EXIT_GRACE_SECONDS` (60 s) after it begins, should something else
-  hold it, and the pool names it in a warning.
+  hold it, and the pool names it in a warning. A worker that cannot set that timer works
+  without it. A task given to `ordered_map` must not leave a thread of its own at work
+  when it returns.
 - **The splice proof no longer stops for good when an answer walk forks during Rho.** A
   walk forked a pool while the proof's main thread ran Rho's sums as a DGEMM on several
   OpenBLAS threads, and OpenBLAS's fork handler and the DGEMM then waited on each other

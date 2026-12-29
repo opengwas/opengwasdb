@@ -31,9 +31,11 @@ _installed = False
 
 def _forget_the_parents_pools() -> None:
     """In a forked child: the parent's process pools, no longer woken as it exits."""
-    process = sys.modules.get("concurrent.futures.process")
-    if process is not None:  # unimported, the parent made no process pool
-        process._threads_wakeups.clear()
+    # Unimported, the parent made no process pool; a Python without the table has none to
+    # empty.
+    table = getattr(sys.modules.get("concurrent.futures.process"), "_threads_wakeups", None)
+    if table is not None:
+        table.clear()
 
 
 def install() -> None:

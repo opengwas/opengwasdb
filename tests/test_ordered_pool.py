@@ -712,6 +712,38 @@ def test_a_finished_worker_that_does_not_exit_is_ended_with_a_warning() -> None:
     assert warned.value == done.value, (done.value, warned.value)
 
 
+@pytest.mark.parametrize("why", ["hooks_refused", "no_private_hook"])
+def test_a_worker_that_cannot_bound_its_exit_works_without_the_timer(
+    why: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A worker that cannot register its exit timer -- forked from a process whose threading
+    module refuses new exit hooks, as one whose main thread has finished does, or on a
+    Python without the private hook -- failed in its initializer, and the map with it
+    (review of 19f0885b). It works, and exits, without the timer, as it did before there
+    was one. (A process pool refuses work itself once its interpreter is past its exit
+    hooks, so here the refusal alone is inherited.)"""
+    import threading
+
+    from opengwasdb.build import ordered_pool
+
+    if why == "hooks_refused":
+        monkeypatch.setattr(threading, "_SHUTTING_DOWN", True)
+    else:
+        monkeypatch.delattr(threading, "_register_atexit")
+    assert list(ordered_pool.ordered_map(abs, range(-3, 3), 2)) == [3, 2, 1, 0, 1, 2]
+
+
+def test_the_fork_hook_needs_no_process_pool_table(monkeypatch: pytest.MonkeyPatch) -> None:
+    """On a Python whose process pools keep no exit table, the fork hook has nothing to
+    empty and forks on: it raised in every child (review of 19f0885b)."""
+    import concurrent.futures.process
+
+    from opengwasdb import forked_exit
+
+    monkeypatch.delattr(concurrent.futures.process, "_threads_wakeups")
+    vars(forked_exit)["_forget_the_parents_pools"]()
+
+
 def _close_a_pool_that_cannot_start_a_thread(done: Any) -> None:
     """A pool closed when no new thread can start (a task quota spent): ``done`` 1 where the
     close ran all the same and every worker had exited when it returned."""
@@ -750,8 +782,6 @@ def _square_never_exiting_once_told(i: int) -> int:
 
 
 def _cancel_beside_a_worker_that_never_exits(done: Any, warned: Any) -> None:
-    import threading
-
     from opengwasdb.build import ordered_pool
 
     ordered_pool.EXIT_GRACE_SECONDS = 1.0
@@ -761,7 +791,10 @@ def _cancel_beside_a_worker_that_never_exits(done: Any, warned: Any) -> None:
     pool = ordered_pool.fork_pool(1)
     futures = [pool.submit(_square_never_exiting_once_told, i) for i in range(6)]
     assert _started.wait(30), "fixture: the first task reached the worker"
-    threading.Timer(0.5, _told.set).start()
+    # The worker goes on only once the close has cancelled what it could: then some work is
+    # cancelled and the rest returns, however slow the host.
+    for future in futures:
+        future.add_done_callback(lambda f: f.cancelled() and _told.set())
     # Ctrl-C as a pool warms up: its work cancelled, the work at a worker finished.
     pool.shutdown(wait=True, cancel_futures=True)
     finished = [f.result() for f in futures if not f.cancelled()]

@@ -185,11 +185,28 @@ def _bounded_exit() -> None:
     It runs once the worker has left its work loop: every result it was given returned,
     its exit message sent, nothing left to run, no task and no queue lock held. What a
     timer ends is the interpreter's exit -- exit hooks, the flush of stdio -- which no
-    process reads. The worker ends itself: no other process signals a pid that could have
+    process reads, unless a task left a thread of its own at work (`ordered_map` forbids
+    it). The worker ends itself: no other process signals a pid that could have
     been reaped and reused, and no thread of the parent has to start or watch."""
     signal.signal(signal.SIGALRM, signal.SIG_DFL)
     signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
     signal.setitimer(signal.ITIMER_REAL, EXIT_GRACE_SECONDS)
+
+
+def _arm_bounded_exit() -> None:
+    """Register `_bounded_exit` as this worker's first exit hook, if it can be: after every
+    hook the parent's imports made, so it runs first, as the threading module calls them
+    newest first, before it joins the worker's threads. A worker forked after its parent's
+    main thread finished inherits a threading module that refuses new hooks (RuntimeError),
+    and a Python without the private hook has none to register: the worker then works, and
+    exits, without the timer, as it did before there was one."""
+    register = getattr(threading, "_register_atexit", None)
+    if register is None:
+        return
+    try:
+        register(_bounded_exit)
+    except RuntimeError:
+        pass
 
 
 def _name_hung_exits(workers: Iterable[Any]) -> None:
@@ -198,9 +215,10 @@ def _name_hung_exits(workers: Iterable[Any]) -> None:
         if worker.exitcode == -signal.SIGALRM:
             log.warning(
                 "Worker %d of this pool returned all its work but did not exit within %.0f "
-                "s: its exit timer ended it. Nothing it held was still read. A forked child's "
-                "exit waiting on a lock another thread of its parent held as it forked is "
-                "the known cause (opengwasdb.forked_exit)", worker.pid, EXIT_GRACE_SECONDS)
+                "s: its exit timer ended it, and any thread a task of it left running. A "
+                "forked child's exit waiting on a lock another thread of its parent held as "
+                "it forked is the known cause (opengwasdb.forked_exit)", worker.pid,
+                EXIT_GRACE_SECONDS)
 
 
 #: Whether this process's main thread holds Ctrl-C back now (`interrupts_held`).
@@ -265,9 +283,7 @@ def _start_worker(parent: int, keep_freed: bool) -> None:
     exit (`_bounded_exit`), and, with ``keep_freed``, keep the memory it frees
     (`_keep_freed_memory`)."""
     _exit_with_parent(parent)
-    # Registered after every exit hook the parent's imports made, so it runs first: the
-    # threading module calls them newest first, before it joins the worker's threads.
-    vars(threading)["_register_atexit"](_bounded_exit)
+    _arm_bounded_exit()
     if keep_freed:
         _keep_freed_memory()
 
@@ -523,6 +539,10 @@ def ordered_map(
     ``fn`` propagates from the iteration at that item's position; remaining
     submitted work is cancelled. Inside `owned_pools`, the scope owns the map.
     ``keep_freed``: `fork_pool`'s.
+
+    ``fn`` must not return while a thread it started is still at work, writing above all:
+    once a worker has returned all its work it exits, and an exit not done within
+    `EXIT_GRACE_SECONDS` is ended, with whatever such a thread was doing.
     """
     return _owned(_ordered_map(fn, items, n_workers, shared, keep_freed))
 
