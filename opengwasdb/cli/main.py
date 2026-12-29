@@ -58,6 +58,7 @@ from opengwasdb.version import __version__
 if TYPE_CHECKING:
     from opengwasdb.completion.ld_panel import PanelSource
     from opengwasdb.completion.options import CompletionOptions
+    from opengwasdb.layouts.dense.build import DenseBuildResult
     from opengwasdb.layouts.hybrid.build import HybridBuildResult
     from opengwasdb.store.fingerprint import ReleaseInventory
     from opengwasdb.store.open import OpenGWASDBStore
@@ -1393,6 +1394,14 @@ _BUILD_WORKERS_HELP = (
 )
 
 
+_INCREMENT_OF_OPTION = typer.Option(
+    None, "--increment-of", help="The Reference-Completed release this Increment is for.",
+)
+_INCREMENT_SOURCE_RECORD_OPTION = typer.Option(
+    None, "--source-record", help="The Registry's JSON attestation of the completed SOURCE.",
+)
+
+
 @app.command("build-dense-vcf")
 def build_dense_vcf_command(
     manifest_path: Path,
@@ -1400,6 +1409,8 @@ def build_dense_vcf_command(
     association_coverage: AssociationCoverage = GWAS_ONLY_COVERAGE_OPTION,
     store_id: str = typer.Option(...),
     release_id: str = typer.Option(...),
+    increment_of: Path | None = _INCREMENT_OF_OPTION,
+    source_record: Path | None = _INCREMENT_SOURCE_RECORD_OPTION,
     overwrite: bool = typer.Option(False),
     n_workers: int = typer.Option(1, help=_BUILD_WORKERS_HELP),
     chunk_variants: _CHUNK_VARIANTS_OPTION = DEFAULT_CHUNK_SHAPE[0],
@@ -1432,9 +1443,10 @@ def build_dense_vcf_command(
     --association-coverage states what the release retains: a Dense release can
     carry only `gwas`, its default (issue #298). --admission-record names where
     Association Admission's record goes (#357).
+    --increment-of builds an Increment on that Dense release's own Variant Axis, dropping and
+    counting a row it has no place for; --source-record attests what it lacks (ADR 0125 §2).
     """
-    from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
-    result = build_dense_from_vcf_manifest(
+    result = _dense_vcf_build_or_refuse(
         manifest_path, output_path, store_id=store_id, release_id=release_id,
         association_coverage=association_coverage,
         overwrite=overwrite, n_workers=n_workers, chunk_shape=(chunk_variants, chunk_analyses),
@@ -1443,6 +1455,7 @@ def build_dense_vcf_command(
         source_reader_capability=source_reader_capability, source_assembly=source_assembly,
         variant_reference=variant_reference, column_map=column_map,
         admission_record=admission_record, byte_genome=byte_genome, dbsnp=dbsnp,
+        increment_of=increment_of, source_record=_read_source_record(source_record),
     )
     _echo_summary({
         "output_path": str(result.output_path),
@@ -1452,12 +1465,31 @@ def build_dense_vcf_command(
     })
 
 
-_INCREMENT_OF_OPTION = typer.Option(
-    None, "--increment-of", help="The Reference-Completed Hybrid this Increment is for.",
-)
-_INCREMENT_SOURCE_RECORD_OPTION = typer.Option(
-    None, "--source-record", help="The Registry's JSON attestation of the completed SOURCE.",
-)
+def _read_source_record(path: Path | None) -> dict[str, Any] | None:
+    """The attestation ``--source-record`` names, or None."""
+    return None if path is None else json.loads(path.read_text(encoding="utf-8"))
+
+
+def _dense_vcf_build_or_refuse(
+    manifest_path: Path, output_path: Path, **options: Any
+) -> "DenseBuildResult":
+    """`build_dense_from_vcf_manifest`, an Increment it cannot pin to its SOURCE reported as
+    a bad parameter."""
+    from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
+
+    with _increment_refusals():
+        return build_dense_from_vcf_manifest(manifest_path, output_path, **options)
+
+
+@contextmanager
+def _increment_refusals() -> Iterator[None]:
+    """Present a Dense Increment's refused pin as an option error."""
+    from opengwasdb.layouts.increment import PinError
+
+    try:
+        yield
+    except PinError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--increment-of") from exc
 
 
 @app.command("build-hybrid")
@@ -1516,7 +1548,7 @@ def build_hybrid_command(
         resume=resume, column_map=column_map, on_rsid_conflict=on_rsid_conflict,
         admission_record=admission_record, byte_genome=byte_genome, dbsnp=dbsnp,
         increment_of=increment_of,
-        source_record=None if source_record is None else json.loads(source_record.read_text()),
+        source_record=_read_source_record(source_record),
     )
     _echo_hybrid_result(res)
 
@@ -2578,22 +2610,27 @@ def complete_dense_command(
     overwrite: bool = typer.Option(False),
     byte_genome: CompleteByteGenome = None,
     dbsnp: _BUILD_DBSNP_OPTION = None,
+    increment_of: Path | None = _INCREMENT_OF_OPTION,
 ) -> None:
     """Produce a Reference-Completed Dense store from a `gwas`-coverage observed-only store.
 
     A format 0.4.0 source needs its --byte-genome and --dbsnp table and completes to 0.4.0
-    (spec §2, §4.0, §21.4)."""
+    (spec §2, §4.0, §21.4). An Increment is held to its release's references, panel and fit,
+    and adds no variant; --increment-of says where that release is, if it has moved since
+    the Increment was built (ADR 0125 §2)."""
     from opengwasdb.layouts.dense.complete import complete_dense_store
 
-    _echo_dense_completion_result(*_timed(
-        complete_dense_store, source_path, dest_path,
-        _panel_source(ld_panel, ancestry, ld_panel_id),
-        _with_thresh(
-            _completion_options(min_cor, release_id, n_workers, overwrite), thresh,
-            max_components,
-        ),
-        byte_genome=byte_genome, dbsnp=dbsnp,
-    ))
+    with _increment_refusals():
+        done = _timed(
+            complete_dense_store, source_path, dest_path,
+            _panel_source(ld_panel, ancestry, ld_panel_id),
+            _with_thresh(
+                _completion_options(min_cor, release_id, n_workers, overwrite), thresh,
+                max_components,
+            ),
+            byte_genome=byte_genome, dbsnp=dbsnp, increment_of=increment_of,
+        )
+    _echo_dense_completion_result(*done)
 
 
 @app.command("complete-dense-resume")
@@ -2608,9 +2645,10 @@ def complete_dense_resume_command(
     """
     from opengwasdb.layouts.dense.complete import resume_dense_completion
 
-    result, elapsed = _timed(
-        resume_dense_completion, checkpoint_dir, n_workers=_default_workers(n_workers)
-    )
+    with _increment_refusals():
+        result, elapsed = _timed(
+            resume_dense_completion, checkpoint_dir, n_workers=_default_workers(n_workers)
+        )
     _echo_dense_completion_result(result, elapsed)
 
 

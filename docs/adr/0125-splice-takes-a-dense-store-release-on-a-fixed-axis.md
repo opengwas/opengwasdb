@@ -6,7 +6,8 @@ Accepted by the owner, Gibran Hemani (`explodecomputer`), on 29 December 2026
 ([#624](https://github.com/opengwas/opengwasdb/pull/624)). Epic [#508](https://github.com/opengwas/opengwasdb/issues/508),
 milestone [#623](https://github.com/opengwas/opengwasdb/issues/623). Extends
 [ADR 0112](0112-splice-analyses-into-and-out-of-a-hybrid-store-release.md), which takes a Hybrid
-only; everything it decides for a Hybrid stands. Nothing here is implemented.
+only; everything it decides for a Hybrid stands. §2, and §5's pins as the build and the
+completion of an Increment hold them, are implemented; the splice of a Dense release is not.
 
 **The owner's decisions** (Gibran Hemani, 29 December 2026; recorded on #508 and
 opengwas/opengwasdb-stores#647):
@@ -122,7 +123,9 @@ OGS-00009 included, is pinned by what it did record, and by the registry's attes
 | `on_panel`, `eaf_reference` | Equal, bit for bit |
 | LD panel, method, `ancestry`, `min_cor`, `pca_thresh`, `max_components`, `r2_pred_basis` | Equal to `provenance.completion` |
 | Admission rules | Equal to `provenance.admission.rules` |
-| The build's other rules | `build_inputs`, or the attestation |
+| The build's other rules | Recorded in `build_inputs`, not pinned. *Corrected in implementation, 29 December 2026:* this row first pinned them. [ADR 0124](0124-record-significant-variant-disagreement-in-effect-consistency.md) already leaves them out of a 0.4.0 Increment's pins, and OGS-00009 was built under `effect_consistency/1`, before main's `/2`: the pin would have refused it. They judge a whole Analysis against its own source, and never which rows it keeps |
+| dbSNP files the build consumed | `build_inputs`, or the attestation |
+| Chain file | Recorded, not pinned: a lift places a row, and the fixed axis and the reference sequence judge it |
 | Reference sequence, dbSNP table, Store Encoding, Association Coverage, `format_version` | Equal |
 | EAF orientation settings | Equal. Each added Analysis is verified against SOURCE's baselines, as ADR 0112 §3 does |
 | Ancestry fallback | Refused where the splice would switch it, as ADR 0112 §3 does |

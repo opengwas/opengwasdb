@@ -145,6 +145,29 @@ def test_a_dense_vcf_build_records_each_source_cpra(dense_vcf: Path) -> None:
         assert (identity["ref"][row], identity["alt"][row]) == (ref, alt)
 
 
+def test_a_0_4_0_dense_vcf_build_records_what_an_increment_would_be_pinned_to(
+    dense_vcf: Path, genome: Path, tmp_path: Path
+) -> None:
+    """`provenance.build_inputs` (spec §2c, ADR 0125 §5); a 0.3.0 build records none."""
+    from opengwasdb.model.digests import compute_file_sha256
+    from opengwasdb.variants.dbsnp_build import dbsnp_input_paths
+
+    manifest = json.loads((dense_vcf / "manifest.json").read_text(encoding="utf-8"))
+    inputs = manifest["provenance"]["build_inputs"]
+    assert inputs["variant_reference_sha256"] is None
+    assert inputs["byte_genome_sha256"] == compute_file_sha256(genome)
+    assert inputs["cpra_normal_form"] == manifest["cpra_normal_form"]
+    assert inputs["dbsnp_inputs"] == {
+        name: compute_file_sha256(path)
+        for name, path in dbsnp_input_paths(study_dbsnp(genome)).items()
+    }
+    assert [row["source_assembly"] for row in inputs["source_assembly"]] == ["hg38", "hg19"]
+    assert set(inputs["build_rules"]) == {"admission", "effect_consistency"}
+    older = build_study(tmp_path / "older", None, _HG19_ROWS[1:])
+    provenance = json.loads((older / "manifest.json").read_text(encoding="utf-8"))["provenance"]
+    assert "build_inputs" not in provenance
+
+
 def test_a_0_4_0_dense_vcf_build_records_each_analysis_s_observed_maf_floor(
     dense_vcf: Path, tmp_path: Path
 ) -> None:

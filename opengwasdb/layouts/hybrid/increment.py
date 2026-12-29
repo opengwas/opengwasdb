@@ -31,7 +31,6 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -39,10 +38,22 @@ from typing import Any
 
 import numpy as np
 
-from opengwasdb.admission.record import ADMISSION_RULES, reason_mismatch
-from opengwasdb.build.eaf_orientation import EafReference
+from opengwasdb.admission.record import ADMISSION_RULES
 from opengwasdb.build.effect_consistency import EFFECT_CONSISTENCY_RULES
 from opengwasdb.layouts.hybrid.unassociated import UNASSOCIATED_RULES
+from opengwasdb.layouts.increment import (
+    BUILD_INPUTS,
+    INCREMENT_OF,
+    INCREMENT_SOURCE,
+    IncrementSource,
+    PinError,
+    SourcePins,
+    attestation_identity,
+    attested_facts,
+    cpra_reference_pins,
+    require_attested_mirrors,
+    require_cpra_dbsnp_inputs,
+)
 from opengwasdb.model.record_values import is_sha256
 from opengwasdb.store.collisions import COLLISIONS, CollisionRecordError, entry_fault, recorded
 from opengwasdb.store.fingerprint import release_fingerprint
@@ -54,7 +65,6 @@ from opengwasdb.store.open import (
     open_store,
 )
 from opengwasdb.store_reader.assembly import normalise_build
-from opengwasdb.store_reader.encoding.plan import EafEncoding, SeEncoding, StoreEncoding
 from opengwasdb.store_reader.format import (
     ALID_SIDECAR_FORMAT_VERSION,
     CPRA_FORMAT_VERSION,
@@ -62,13 +72,13 @@ from opengwasdb.store_reader.format import (
 )
 from opengwasdb.store_reader.hybrid import dense_to_shared_path
 from opengwasdb.store_reader.release import StoreRelease, release_arrays
-from opengwasdb.variants.dbsnp_build import cpra_dbsnp_identity, dbsnp_input_paths
 
 __all__ = [
     "ATTESTABLE",
     "BUILD_INPUTS",
     "BUILD_RULES",
     "INCREMENT_OF",
+    "INCREMENT_SOURCE",
     "PINNED",
     "IncrementTarget",
     "PinError",
@@ -77,15 +87,6 @@ __all__ = [
     "pin_mismatches",
     "source_pins",
 ]
-
-#: The provenance block every Hybrid build writes (module docstring).
-BUILD_INPUTS = "build_inputs"
-
-#: The provenance block an Increment build writes: the release it was built for.
-INCREMENT_OF = "increment_of"
-
-#: Native pin and attestation record carried from Increment build through Completion.
-INCREMENT_SOURCE = "increment_source"
 
 CPRA_FILE_PINS = ("variant_reference_sha256", "reference_panel_sha256", "dbsnp_inputs")
 CPRA_BUILD_PINS = (*CPRA_FILE_PINS, "cpra_normal_form", "dbsnp", "byte_genome_sha256")
@@ -107,10 +108,6 @@ PINNED = (
 
 #: The facts an attestation may give for a SOURCE that did not record them (§9).
 ATTESTABLE = (*PINNED, "source_assembly", "ld_panel_digest")
-
-
-class PinError(ValueError):
-    """A pin no record anchors, or an attestation that contradicts SOURCE's record."""
 
 
 def collided_rows(alids: Sequence[str], source_of: Mapping[str, str | None]) -> np.ndarray:
@@ -148,19 +145,6 @@ def build_inputs_record(
     }
 
 
-@dataclass(frozen=True)
-class SourcePins:
-    """SOURCE's value for each `ATTESTABLE` key, and the attested facts that gave one:
-    a lineage entry records exactly those (§9)."""
-
-    values: Mapping[str, Any]
-    attested: Mapping[str, Any]
-
-    def lineage_record(self) -> dict[str, Any] | None:
-        """The lineage entry's `source_record`: the attested facts used, or None."""
-        return dict(self.attested) if self.attested else None
-
-
 def source_pins(
     provenance: Mapping[str, Any],
     record: Mapping[str, Any] | None,
@@ -180,7 +164,7 @@ def source_pins(
         if attested:
             used[key] = values[key]
     if used:
-        used.update(_attestation_identity(record or {}))
+        used.update(attestation_identity(record or {}))
     return SourcePins(values, used)
 
 
@@ -239,16 +223,6 @@ def _anchored(key: str, recorded: Mapping[str, Any], record: Mapping[str, Any]) 
 
 def _comparable(key: str, value: Any) -> Any:
     return normalise_build(str(value)) if key == "source_assembly" else value
-
-
-def _attestation_identity(record: Mapping[str, Any]) -> dict[str, Any]:
-    """Who accepted the attestation and from what: refused where it does not say."""
-    if not record.get("attested_by"):
-        raise PinError(
-            "the --source-record names no attested_by: an attestation records who "
-            "accepted it (ADR 0112 §3, §9)"
-        )
-    return {"attested_by": record["attested_by"], "evidence": record.get("evidence")}
 
 
 #: Every key an Increment's `build_inputs` must hold (§3, §7): absent is not null.
@@ -328,22 +302,10 @@ def _cpra_source_pins(
     manifest = root.manifest
     provenance = manifest.provenance
     digest, ancestry = _cpra_completion_pins(root)
-    byte_sha = _cpra_reference_pins(provenance)
-    mirrors = {
-        "format_version": CPRA_FORMAT_VERSION,
-        "store_id": manifest.store_id,
-        "release_id": manifest.release_id,
-        "source_fingerprint": dict(fingerprint),
-        "cpra_normal_form": manifest.cpra_normal_form_entry,
-        "dbsnp": cpra_dbsnp_identity(provenance["dbsnp"]),
-        "ld_panel_digest": digest,
-    }
-    for key, value in mirrors.items():
-        if record.get(key) != value:
-            raise PinError(f"CPRA --source-record {key} differs from SOURCE")
-    if not record.get("evidence"):
-        raise PinError("CPRA --source-record must name the accepted evidence")
-    attribution = _attestation_identity(record)
+    byte_sha = cpra_reference_pins(provenance)
+    mirrors = attested_facts(manifest, fingerprint, digest)
+    require_attested_mirrors(record, mirrors)
+    attribution = attestation_identity(record)
     _require_cpra_record_inputs(record, manifest.reference_assembly, provenance)
     attested = {key: record[key] for key in (*CPRA_FILE_PINS, "source_assembly")}
     return SourcePins({
@@ -364,37 +326,6 @@ def _cpra_completion_pins(root: StoreRelease) -> tuple[str, str]:
     return digest, ancestry
 
 
-def _cpra_reference_pins(provenance: Mapping[str, Any]) -> str:
-    """SOURCE's Byte Genome SHA-256, after its Admission rules are found to be this
-    writer's."""
-    byte_sha = provenance.get("reference_sequence", {}).get("sha256")
-    if not is_sha256(byte_sha):
-        raise PinError("SOURCE's Reference Sequence must pin its Byte Genome SHA-256")
-    admission = provenance.get("admission", {})
-    if admission.get("rules") != ADMISSION_RULES:
-        raise PinError("SOURCE's CPRA Admission rules differ from this writer's rules")
-    _require_rule_set_reasons(admission.get("dropped"))
-    return str(byte_sha)
-
-
-def _require_rule_set_reasons(dropped: object) -> None:
-    """SOURCE's Admission declaration counts this writer's reasons exactly: an
-    `admission/18` one written before #543 has no `lift_rsid_disagrees`, and admitted
-    lifted rows this writer drops, so it is refused before ingest (ADR 0112 §§3, 12)."""
-    mismatch = reason_mismatch(
-        ADMISSION_RULES, dropped if isinstance(dropped, Mapping) else ()
-    )
-    if mismatch:
-        named = "; ".join(part for part in (
-            f"lacks {', '.join(mismatch.missing)}" if mismatch.missing else "",
-            f"has {', '.join(mismatch.extra)}" if mismatch.extra else "",
-        ) if part)
-        raise PinError(
-            f"SOURCE's {ADMISSION_RULES} Admission declaration {named}: it was built under "
-            "other rules than this writer's; rebuild SOURCE"
-        )
-
-
 def _require_cpra_record_inputs(
     record: Mapping[str, Any], assembly: str, provenance: Mapping[str, Any],
 ) -> None:
@@ -404,17 +335,11 @@ def _require_cpra_record_inputs(
         raise PinError("CPRA --source-record source_assembly differs from SOURCE assembly")
     for name in ("variant_reference", "reference_panel"):
         _require_cpra_input_digest(record, name, provenance)
-    _require_cpra_dbsnp_inputs(record.get("dbsnp_inputs"))
+    require_cpra_dbsnp_inputs(record.get("dbsnp_inputs"))
     recorded = provenance.get(BUILD_INPUTS, {})
     for key in CPRA_FILE_PINS:
         if key in recorded and recorded[key] != record[key]:
             raise PinError(f"CPRA --source-record {key} differs from SOURCE's build_inputs")
-
-
-def _require_cpra_dbsnp_inputs(files: object) -> None:
-    if (not isinstance(files, Mapping) or files.keys() != dbsnp_input_paths(Path(".")).keys()
-            or not all(is_sha256(value) for value in files.values())):
-        raise PinError("CPRA --source-record dbsnp_inputs must pin every consumed dbSNP file")
 
 
 def _require_cpra_input_digest(
@@ -457,25 +382,10 @@ def require_splice_formats(root: StoreRelease, *, cpra_drop_plan: bool = False) 
 
 
 @dataclass(frozen=True)
-class IncrementTarget:
-    """The release an Increment is built for (`build-hybrid --increment-of SOURCE`), as
-    its build reads it: SOURCE's identity, its pins (`source_pins`, the attestation
-    given for what it did not record), its Store Encoding and the records the build's
-    own settings must equal."""
+class IncrementTarget(IncrementSource):
+    """The Hybrid release an Increment is built for (`build-hybrid --increment-of SOURCE`),
+    as its build reads it (`IncrementSource`)."""
 
-    path: Path
-    store_id: str
-    release_id: str
-    pins: SourcePins
-    encoding: StoreEncoding
-    provenance: Mapping[str, Any]
-    reference_assembly: str
-    association_coverage: str
-    #: The attestation, as given: a resumed build reopens SOURCE with it.
-    record: Mapping[str, Any] | None = None
-    #: SOURCE's content fingerprint when the build opened it (`release_fingerprint`): a
-    #: checkpoint records it, so a resume refuses another release at the same path.
-    fingerprint: Mapping[str, Any] | None = None
     format_version: str = ALID_SIDECAR_FORMAT_VERSION
 
     @classmethod
@@ -535,10 +445,6 @@ class IncrementTarget:
             fingerprint=fingerprint, format_version=manifest.format_version,
         )
 
-    def as_record(self) -> dict[str, Any]:
-        """The Increment's `provenance.increment_of` block."""
-        return {"store_id": self.store_id, "release_id": self.release_id}
-
     def identity(self) -> dict[str, Any]:
         """What a checkpoint pins SOURCE by: the release, never the path to it."""
         return {**self.as_record(), "fingerprint": dict(self.fingerprint or {})}
@@ -573,67 +479,11 @@ class IncrementTarget:
         found = pin_mismatches(
             self.pins, inputs, reference_assembly=self.reference_assembly, keys=keys,
         )
-        held = {
-            "chain_file": self.provenance.get("chain_file"),
-            "association_coverage": self.association_coverage,
-            "reference_assembly": self.reference_assembly,
-            **_orientation_settings(self.provenance.get("eaf_orientation", {})),
-        }
-        found.extend(
-            f"{key}: the Increment's {settings.get(key)!r}, SOURCE's {value!r}"
-            for key, value in held.items() if settings.get(key) != value
-        )
-        if not self.encoding.eaf.is_residual:
-            found.append(
-                f"eaf: SOURCE's plan is {self.encoding.eaf.kind}, which keeps no EAF Baselines, "
-                "so an added Analysis's orientation cannot be verified against the "
-                "release's (ADR 0112 §3, D1)"
-            )
-        return found
-
-    @property
-    def owes_exact_se(self) -> bool:
-        """Whether an Increment of this release must carry its exact SEs (`se_exact`)
-        beside its `float16` plane: for a release whose `se` is `int8_residual`, whose
-        splice codes each added SE from the value a union build codes from, never a
-        `float16` rounding (ADR 0112 §3, #355). Whether one does is
-        `splice.add.carries_exact_se`."""
-        return bool(self.encoding.se.is_residual)
-
-    def encoding_for(self, has_eaf: bool) -> StoreEncoding:
-        """The Increment's plan: SOURCE's `z`, `se` `float16` and `eaf` exact (`float32`),
-        or `absent` where no added Analysis has one, so splice codes each new cell once,
-        under SOURCE's plan. A `float16` SOURCE stores the `se` plane as it is; for an
-        `int8_residual` one the Increment also carries its exact SEs (`se_exact`,
-        `owes_exact_se`), which splice codes against the EAF the spliced release stores,
-        with each added Analysis's own fit (§3, §5, ruling 10, #355)."""
-        eaf = EafEncoding(kind="float32" if has_eaf else "absent")
-        return StoreEncoding(z=self.encoding.z, se=SeEncoding("float16"), eaf=eaf,
-                             n=self.encoding.n)
-
-    def eaf_reference(self, alids: Sequence[str]) -> EafReference:
-        """SOURCE's EAF Baselines as the reference D1 verifies each added Analysis
-        against (§3): each sampled ALID's baseline, a Dense row's from the Dense
-        Component and an off-panel one's from the Overflow, `reference_id`
-        `release:<SOURCE release_id>`. A SOURCE with no baselines is refused: its
-        `eaf` is not residual-coded, and nothing else is the release's consensus."""
-        if not self.encoding.eaf.is_residual:
-            raise PinError(
-                f"--increment-of {self.path}: its eaf plan is {self.encoding.eaf.kind}, "
-                "which keeps no EAF Baselines, so an added Analysis's orientation cannot "
-                "be verified against the release's (ADR 0112 §3, D1)"
-            )
-        baselines, checksum = self._baselines()
-        with closing(open_store(self.path).variant_axis(aliases=False)) as axis:
-            rows = axis.alid_index.search(list(alids)) if alids else np.empty(0, np.int64)
-        held = np.isfinite(baselines)
-        return EafReference(
-            reference_id=f"release:{self.release_id}", checksum=checksum,
-            n_variants=int(held.sum()),
-            fraction_above_half=float((baselines[held] > 0.5).mean()) if held.any() else 0.0,
-            eaf={alid: float(baselines[row]) for alid, row in zip(alids, rows, strict=True)
-                 if row >= 0 and held[row]},
-        )
+        chain = self.provenance.get("chain_file")
+        if settings.get("chain_file") != chain:
+            found.append(f"chain_file: the Increment's {settings.get('chain_file')!r}, "
+                         f"SOURCE's {chain!r}")
+        return [*found, *self.setting_faults(settings)]
 
     def _baselines(self) -> tuple[np.ndarray, str]:
         """SOURCE's baseline per shared row (the Dense one at a Dense row), and the
@@ -651,8 +501,3 @@ def _ids(root: Any) -> list[str]:
     from opengwasdb.store_reader.analyses import read_analyses
 
     return [row["analysis_id"] for row in read_analyses(root.analyses_path).rows]
-
-
-def _orientation_settings(block: Mapping[str, Any]) -> dict[str, Any]:
-    """The orientation check's settings, which an Increment's must equal (§3)."""
-    return {key: block.get(key) for key in ("min_overlap", "min_variance", "allow_unverified")}

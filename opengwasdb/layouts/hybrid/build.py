@@ -55,8 +55,6 @@ from opengwasdb.build.eaf_orientation import (
     EafOrientationOutcome,
     EafOrientationReport,
     OrientationEvidence,
-    check_eaf_orientation,
-    enforce_eaf_orientation,
     panel_frequency_ids,
     site_hashes,
     verify_eaf_orientation,
@@ -219,6 +217,7 @@ from opengwasdb.layouts.hybrid.unknown_keys import (
     placed_hashed_values,
     validated_hashed_values,
 )
+from opengwasdb.layouts.increment import orientation_against, require_outside_source
 from opengwasdb.layouts.ragged.by_variant import build_variant_index, recorded_provenance
 from opengwasdb.layouts.ragged.top_hits import build_ragged_top_hit_indexes
 from opengwasdb.layouts.ragged.zarr_csr import RaggedCSRWriter
@@ -2504,16 +2503,10 @@ def _orientation_report(
             keys_are_cpras=options.cpra is not None,
             panel_frequencies=panel_frequencies,
         )
-    sites = sorted({
-        alid for analysis_id, observed in observations.items()
-        if analysis_id not in panel_frequencies for alid in observed
-    })
-    report = check_eaf_orientation(
-        observations, reference=target.eaf_reference(sites), n_sites=len(sites),
+    return orientation_against(
+        target, observations, allow_unverified=options.allow_unverified_eaf,
         panel_frequencies=panel_frequencies,
     )
-    enforce_eaf_orientation(report, allow_unverified=options.allow_unverified_eaf)
-    return report
 
 
 def _verify_effect_consistency(
@@ -3737,9 +3730,7 @@ def _refuse_increment_pins(options: _BuildOptions, manifest_rows: Sequence[Manif
     target = options.increment_of
     if target is None:
         return
-    for written in (options.out.resolve(), options.admission_record.resolve()):
-        if written.is_relative_to(target.path) or target.path.is_relative_to(written):
-            raise PinError("Increment output and Admission Record must be outside its SOURCE")
+    require_outside_source(target.path, options.out, options.admission_record)
     if options.cpra is not None and options.store_id != target.store_id:
         raise PinError("a CPRA Increment must use its SOURCE's Store ID")
     settings = {
