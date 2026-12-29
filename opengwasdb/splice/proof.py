@@ -14,7 +14,7 @@ import threading
 import time
 from collections.abc import Callable, Generator, Iterator, Mapping
 from collections.abc import Set as AbstractSet
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -174,7 +174,14 @@ def _failed_beside(beside: Beside | None) -> Iterator[None]:
 class _Walks:
     """The answer proof (`_answer_proof`) on a thread of its own (`_walks_begun`): begun at
     once, or when first waited on; the question sets it has judged, counted as each is;
-    and its verdict, raised as the walks raised it."""
+    and its verdict, raised as the walks raised it.
+
+    While it walks, this process's BLAS runs on one thread (`single_threaded_blas`), held
+    from just before the thread starts until it has ended. Its walks fork pools beside the
+    rest of the proof, and a fork while another thread runs a multi-threaded DGEMM -- Rho's
+    sums (`rho._NullSums`) -- stops both for good in OpenBLAS's fork handler (28 Dec 2026).
+    On OGS-00011 Rho's sums then take about 147 s on one thread, against 34 s on eight;
+    begun after the cells, the walks cost Rho nothing."""
 
     def __init__(self, plan: SplicePlan, staged: Path, identity: ReleaseIdentity,
                  n_workers: int, beside: int) -> None:
@@ -185,10 +192,18 @@ class _Walks:
         self._ended = False
         self._verdict: list[tuple[Judged | None, BaseException | None]] = []
         self._thread = threading.Thread(target=self._run, name="answer proof", daemon=True)
+        self._one_blas_thread = ExitStack()
 
     def begin(self) -> None:
         if not self._thread.is_alive() and not self._verdict:
-            self._thread.start()
+            from opengwasdb.build.ordered_pool import single_threaded_blas
+
+            self._one_blas_thread.enter_context(single_threaded_blas())
+            try:
+                self._thread.start()
+            except BaseException:
+                self._one_blas_thread.close()
+                raise
 
     def _run(self) -> None:
         try:
@@ -231,6 +246,7 @@ class _Walks:
     def join(self) -> None:
         if self._thread.is_alive():
             self._thread.join()
+        self._one_blas_thread.close()
 
 
 @contextmanager

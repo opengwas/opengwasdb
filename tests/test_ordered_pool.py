@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import multiprocessing
 import os
 import select
@@ -404,13 +405,15 @@ class _Lines:
         return self.seen
 
 
-def _settling(report: int, go: int, start: str, monkeypatch: pytest.MonkeyPatch) -> None:
+def _settling(
+    report: int, go: int, fail: int, start: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """In a process of its own, as the CLI runs: two workers held mid-item, by ``go``, while
     the pool settles -- its map abandoned by a consumer interrupted (``interrupted``) or
-    failed (``failed``) inside `owned_pools`, or a ``with`` block's pool simply leaving it
-    (``exit``, under a SIGINT handler of the caller's own). Says ``joining`` as the join
-    begins, ``deferred`` for an interrupt the settling holds back, and, as the error leaves
-    the scope, ``exited`` and its type."""
+    failed (``failed``, once told on ``fail``) inside `owned_pools`, or a ``with`` block's
+    pool simply leaving it (``exit``, under a SIGINT handler of the caller's own). Says
+    ``joining`` as the join begins, ``deferred`` for an interrupt the settling holds back,
+    and, as the error leaves the scope, ``exited`` and its type."""
     import concurrent.futures
     import logging
 
@@ -457,6 +460,11 @@ def _settling(report: int, go: int, start: str, monkeypatch: pytest.MonkeyPatch)
                     os.set_blocking(wake_w, False)
                     signal.set_wakeup_fd(wake_w)
                     select.select([wake_r], [], [])
+                else:
+                    # Failed only once both workers are held: a map closed earlier cancels
+                    # every item the pool's manager has not yet queued, and could leave one
+                    # worker idle (CI, 29 Dec 2026).
+                    select.select([fail], [], [])
                 raise RuntimeError("consumer failed")
     except BaseException as exc:
         say(f"exited {type(exc).__name__}")
@@ -478,7 +486,8 @@ def test_an_interrupt_as_a_pool_settles_waits_for_its_workers(
     handed back, its lock, is let go of with a worker still writing to it."""
     report_r, report_w = os.pipe()
     go_r, go_w = os.pipe()
-    child = _fork.Process(target=_settling, args=(report_w, go_r, start, monkeypatch))
+    fail_r, fail_w = os.pipe()
+    child = _fork.Process(target=_settling, args=(report_w, go_r, fail_r, start, monkeypatch))
     child.start()
     assert child.pid is not None
     os.close(report_w)
@@ -489,13 +498,14 @@ def test_an_interrupt_as_a_pool_settles_waits_for_its_workers(
         return sorted({int(line) for line in seen if line.isdigit()})
 
     try:
-        lines.until(lambda seen: len(pids(seen)) == 2 and "joining" in seen
-                    or "taking" in seen and start == "interrupted" and len(pids(seen)) == 2,
-                    within=30)
+        begun = "joining" if start == "exit" else "taking"
+        lines.until(lambda seen: len(pids(seen)) == 2 and begun in seen, within=30)
         workers = pids(lines.seen)
         if start == "interrupted":
             os.kill(child.pid, signal.SIGINT)
-            lines.until(lambda seen: "joining" in seen, within=30)
+        elif start == "failed":
+            os.write(fail_w, b"fail")
+        lines.until(lambda seen: "joining" in seen, within=30)
         assert all(_alive(pid) for pid in workers), "fixture: both workers mid-item"
         os.kill(child.pid, signal.SIGINT)
         lines.until(lambda seen: any(line.startswith(("exited", "deferred")) for line in seen),
@@ -513,7 +523,7 @@ def test_an_interrupt_as_a_pool_settles_waits_for_its_workers(
         child.join(30)
         assert child.exitcode == 0
     finally:
-        stopped(child, workers, (report_r, go_r, go_w))
+        stopped(child, workers, (report_r, go_r, go_w, fail_r, fail_w))
 
 
 #: The size every worker's exit message is made in the test below, a frame of the kernel's
@@ -565,3 +575,309 @@ def test_a_pool_with_more_workers_than_its_result_pipe_holds_exit_messages_close
         child.join()
     assert child.exitcode == 0, f"closing the pool hung or failed ({child.exitcode})"
     assert started.value == 2
+
+
+def _square_and_pid(i: int) -> tuple[int, int]:
+    return i * i, os.getpid()
+
+
+def _square_band(band: tuple[int, int]) -> int:
+    return band[0] * band[0]
+
+
+def _fork_beside_another_threads_submit(which: str, done: Any) -> None:
+    """In a child: a fork pool open, another thread inside its submit -- holding its wakeup's
+    lock, as the splice proof's main thread did beside the answer walks (28 Dec 2026) -- and
+    then, on this thread, a pool of ``which`` forked, run and closed. ``done``: 1 where the
+    lock was held as it forked and every result came back, the pool closed."""
+    import threading
+    from concurrent.futures import process as futures_process
+
+    from ogquery.banded import bands_of, pooled
+
+    from opengwasdb.build import ordered_pool
+
+    ordered_pool.EXIT_GRACE_SECONDS = 3600.0  # no bounded wait: the fork's own fix alone
+    with ordered_pool.fork_pool(2) as beside:
+        wakeup = futures_process._threads_wakeups[beside._executor_manager_thread]
+        held, release = threading.Event(), threading.Event()
+
+        def submitting() -> None:
+            with wakeup._lock:
+                held.set()
+                release.wait()
+
+        threading.Thread(target=submitting, daemon=True).start()
+        held.wait()
+        try:
+            held_as_it_forked = wakeup._lock.locked()
+            if which == "ordered_map":
+                got = [square for square, _ in ordered_pool.ordered_map(
+                    _square_and_pid, range(8), 2)]
+            else:
+                got = [square for _, square in pooled(_square_band, bands_of(8, 1), 2)]
+        finally:
+            release.set()
+    done.value = int(held_as_it_forked and got == [i * i for i in range(8)])
+
+
+def _descendants(pid: int) -> list[int]:
+    """Every process under ``pid``, from /proc."""
+    found: list[int] = []
+    for task in Path(f"/proc/{pid}/task").glob("*"):
+        with contextlib.suppress(OSError):
+            for child in (task / "children").read_text().split():
+                found += [int(child), *_descendants(int(child))]
+    return found
+
+
+def _ran_within(target: Callable[..., None], args: tuple[Any, ...], within: float) -> Any:
+    """``target(*args)`` run in a forked child; the child, ended with everything under it
+    where it has not finished ``within`` seconds."""
+    child = _fork.Process(target=target, args=args)
+    child.start()
+    child.join(within)
+    if child.is_alive():
+        for pid in _descendants(child.pid):  # an ogquery pool's workers outlive it
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+        child.kill()
+        child.join()
+    return child
+
+
+@pytest.mark.parametrize("which", ["ordered_map", "pooled"])
+def test_a_pool_forked_as_another_thread_submits_to_a_fork_pool_closes(which: str) -> None:
+    """A worker forked while another thread of its parent held a process pool's wakeup lock
+    waited on its copy for good as it exited, and its pool's close with it: the splice
+    proof's answer walk, 1 h 56 min (28 Dec 2026). Every child forked in an engine process
+    now forgets the parent's pools (`opengwasdb.forked_exit`): the engine's pools and
+    ogquery's `pooled` alike."""
+    done = _fork.Value("i", -1)
+    child = _ran_within(_fork_beside_another_threads_submit, (which, done), 30)
+    assert child.exitcode == 0, f"the {which} pool's close hung or failed ({child.exitcode})"
+    assert done.value == 1, "fixture: the lock was held as the pool forked, every result back"
+
+
+class _Counted(logging.Handler):
+    """Counts the warnings that name a worker its exit timer ended."""
+
+    def __init__(self, warned: Any) -> None:
+        super().__init__(logging.WARNING)
+        self.warned = warned
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if "did not exit" in record.getMessage():
+            self.warned.value += 1
+
+
+def _square_never_exiting(i: int) -> tuple[int, int]:
+    """``i * i`` from a worker that, done, never exits: its interpreter's exit joins a thread
+    that never ends, as it would wait on a held lock's copy."""
+    import threading
+
+    threading.Thread(target=threading.Event().wait).start()
+    return i * i, os.getpid()
+
+
+#: Set in `_close_a_pool_whose_workers_never_exit` before its pool forks; its workers inherit it.
+_told: Any = None
+
+
+def _square_once_told(i: int) -> int:
+    assert _told.wait(30)
+    return i * i
+
+
+def _close_a_pool_whose_workers_never_exit(done: Any, warned: Any) -> None:
+    import threading
+
+    from opengwasdb.build import ordered_pool
+
+    ordered_pool.EXIT_GRACE_SECONDS = 1.0
+    logging.getLogger(ordered_pool.__name__).addHandler(_Counted(warned))
+    got = list(ordered_pool.ordered_map(_square_never_exiting, range(8), 2))
+    # A worker still at work is waited for, however far past the grace its work runs: told
+    # to finish three graces after its pool began to close.
+    global _told
+    _told = _fork.Event()
+    with ordered_pool.fork_pool(2) as pool:
+        slow = pool.submit(_square_once_told, 3)
+        threading.Timer(3 * ordered_pool.EXIT_GRACE_SECONDS, _told.set).start()
+    ended = len({pid for _, pid in got})
+    done.value = ended if [square for square, _ in got] == [i * i for i in range(8)] and (
+        slow.result() == 9) else 0
+
+
+def test_a_finished_worker_that_does_not_exit_is_ended_with_a_warning() -> None:
+    """Whatever holds a finished worker's exit -- the lock above, or another a fork inherits
+    held -- its pool's close no longer waits on it for good: past `EXIT_GRACE_SECONDS` it is
+    ended and named. It has returned every result and its exit message; one at work is not
+    touched."""
+    done, warned = _fork.Value("i", -1), _fork.Value("i", 0)
+    child = _ran_within(_close_a_pool_whose_workers_never_exit, (done, warned), 30)
+    assert child.exitcode == 0, f"the pool's close hung or failed ({child.exitcode})"
+    assert done.value >= 1, "fixture: every result back, from at least one worker"
+    assert warned.value == done.value, (done.value, warned.value)
+
+
+@pytest.mark.parametrize("why", ["hooks_refused", "no_private_hook"])
+def test_a_worker_that_cannot_bound_its_exit_works_without_the_timer(
+    why: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A worker that cannot register its exit timer -- forked from a process whose threading
+    module refuses new exit hooks, as one whose main thread has finished does, or on a
+    Python without the private hook -- failed in its initializer, and the map with it
+    (review of 19f0885b). It works, and exits, without the timer, as it did before there
+    was one. (A process pool refuses work itself once its interpreter is past its exit
+    hooks, so here the refusal alone is inherited.)"""
+    import threading
+
+    from opengwasdb.build import ordered_pool
+
+    if why == "hooks_refused":
+        monkeypatch.setattr(threading, "_SHUTTING_DOWN", True)
+    else:
+        monkeypatch.delattr(threading, "_register_atexit")
+    assert list(ordered_pool.ordered_map(abs, range(-3, 3), 2)) == [3, 2, 1, 0, 1, 2]
+
+
+def test_the_fork_hook_needs_no_process_pool_table(monkeypatch: pytest.MonkeyPatch) -> None:
+    """On a Python whose process pools keep no exit table, the fork hook has nothing to
+    empty and forks on: it raised in every child (review of 19f0885b)."""
+    import concurrent.futures.process
+
+    from opengwasdb import forked_exit
+
+    monkeypatch.delattr(concurrent.futures.process, "_threads_wakeups")
+    vars(forked_exit)["_forget_the_parents_pools"]()
+
+
+def _close_a_pool_that_cannot_start_a_thread(done: Any) -> None:
+    """A pool closed when no new thread can start (a task quota spent): ``done`` 1 where the
+    close ran all the same and every worker had exited when it returned."""
+    import threading
+
+    from opengwasdb.build import ordered_pool
+
+    pool = ordered_pool.fork_pool(2)
+    assert pool.submit(int).result() == 0
+    workers = list(pool._processes.values())
+    with mock.patch.object(threading.Thread, "start",
+                           side_effect=RuntimeError("can't start new thread")):
+        pool.shutdown()
+    done.value = int(all(worker.exitcode is not None for worker in workers))
+
+
+def test_a_pool_closes_its_workers_when_no_thread_can_start() -> None:
+    """A close that needed a thread of its own raised before it joined a worker, where the
+    task quota was spent (review of 12c3f8d8): a caller let go of a staged release while a
+    worker still wrote to it. The close starts nothing."""
+    done = _fork.Value("i", -1)
+    child = _ran_within(_close_a_pool_that_cannot_start_a_thread, (done,), 30)
+    assert child.exitcode == 0, f"the close raised or hung ({child.exitcode})"
+    assert done.value == 1, "a worker outlived the pool's close"
+
+
+#: Set by `_square_never_exiting_once_told` as it starts; inherited as `_told` is.
+_started: Any = None
+
+
+def _square_never_exiting_once_told(i: int) -> int:
+    """`_square_never_exiting`, once `_told` is set."""
+    _started.set()
+    assert _told.wait(30)
+    return _square_never_exiting(i)[0]
+
+
+def _cancel_beside_a_worker_that_never_exits(done: Any, warned: Any) -> None:
+    from opengwasdb.build import ordered_pool
+
+    ordered_pool.EXIT_GRACE_SECONDS = 1.0
+    logging.getLogger(ordered_pool.__name__).addHandler(_Counted(warned))
+    global _told, _started
+    _told, _started = _fork.Event(), _fork.Event()
+    pool = ordered_pool.fork_pool(1)
+    futures = [pool.submit(_square_never_exiting_once_told, i) for i in range(6)]
+    assert _started.wait(30), "fixture: the first task reached the worker"
+    # The worker goes on only once the close has cancelled what it could: then some work is
+    # cancelled and the rest returns, however slow the host.
+    for future in futures:
+        future.add_done_callback(lambda f: f.cancelled() and _told.set())
+    # Ctrl-C as a pool warms up: its work cancelled, the work at a worker finished.
+    pool.shutdown(wait=True, cancel_futures=True)
+    finished = [f.result() for f in futures if not f.cancelled()]
+    done.value = int(finished == [i * i for i in range(len(finished))]
+                     and 0 < len(finished) < len(futures))
+
+
+def test_a_cancelled_pool_ends_a_finished_worker_that_does_not_exit() -> None:
+    """Cancelled as it closed, a pool's manager replaced the table of work it had pending:
+    a watcher reading the table it began with never saw the work end, and waited on a
+    worker that would not exit for good (review of 12c3f8d8). Each worker now ends its own
+    exit past the grace, whatever the pool's tables say."""
+    done, warned = _fork.Value("i", -1), _fork.Value("i", 0)
+    child = _ran_within(_cancel_beside_a_worker_that_never_exits, (done, warned), 30)
+    assert child.exitcode == 0, f"the cancelled pool's close hung ({child.exitcode})"
+    assert done.value == 1, "fixture: some work cancelled, the rest returned"
+    assert warned.value == 1
+
+
+def test_a_cap_inside_a_cap_walks_no_loader(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only the outermost `single_threaded_blas` asks threadpoolctl, which walks the dynamic
+    loader; one opened inside it, on any thread, is already capped. A walk while another
+    thread forks would hand the child the loader's lock held: Rho's own pool inside the
+    splice proof's walks (review of 12c3f8d8)."""
+    import threading
+
+    from threadpoolctl import threadpool_info
+
+    from opengwasdb.build import ordered_pool
+
+    def blas_threads() -> set[int]:
+        return {i["num_threads"] for i in threadpool_info() if i["user_api"] == "blas"}
+
+    asked: list[int] = []
+    real = ordered_pool.threadpool_limits
+
+    def counted(*args: Any, **kwargs: Any) -> Any:
+        asked.append(1)
+        return real(*args, **kwargs)
+
+    with real(limits=4, user_api="blas"):
+        assert blas_threads() == {4}, "fixture: BLAS on four threads"
+        monkeypatch.setattr(ordered_pool, "threadpool_limits", counted)
+        with ordered_pool.single_threaded_blas():
+            def capped_again() -> None:
+                with ordered_pool.single_threaded_blas():
+                    assert blas_threads() == {1}
+
+            inner = threading.Thread(target=capped_again)
+            with ordered_pool.single_threaded_blas():
+                assert blas_threads() == {1}
+            inner.start()
+            inner.join()
+            assert blas_threads() == {1}
+            # A child forked as another thread holds the cap's lock opens a scope all the same.
+            held, release = threading.Event(), threading.Event()
+
+            def holding() -> None:
+                with ordered_pool._blas_lock:
+                    held.set()
+                    release.wait()
+
+            threading.Thread(target=holding, daemon=True).start()
+            assert held.wait(30), "fixture: another thread holds the cap's lock"
+            try:
+                child = _ran_within(_open_a_cap, (), 20)
+            finally:
+                release.set()
+            assert child.exitcode == 0, f"the forked child's cap hung ({child.exitcode})"
+        assert asked == [1]
+
+
+def _open_a_cap() -> None:
+    from opengwasdb.build import ordered_pool
+
+    with ordered_pool.single_threaded_blas():
+        pass

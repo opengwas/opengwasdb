@@ -157,14 +157,68 @@ def _fit_workers_to_exit_pipe(pool: ProcessPoolExecutor) -> None:
 class _SettlingPool(ProcessPoolExecutor):
     """A pool whose join of its workers Ctrl-C does not cut short (`interrupts_held`): it
     returns, however it was reached -- a ``with`` block left, a map's generator closed --
-    only once every worker has finished the work it is at and exited (#594 review)."""
+    only once every worker has finished the work it is at and exited (#594 review). A
+    worker whose exit hung was ended by its own timer (`_bounded_exit`), and is named."""
 
     def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
         if not wait:
             super().shutdown(wait=False, cancel_futures=cancel_futures)
             return
+        workers = list((getattr(self, "_processes", None) or {}).values())
         with interrupts_held():
             super().shutdown(wait=True, cancel_futures=cancel_futures)
+        _name_hung_exits(workers)
+
+
+#: How long a worker's exit may take, from its first exit hook on, before the kernel ends it
+#: (`_bounded_exit`). A worker exits in well under a second, freeing tens of GiB included;
+#: one past this waits on something that will never come.
+EXIT_GRACE_SECONDS = 60.0
+
+
+def _bounded_exit() -> None:
+    """A worker's first exit hook: SIGALRM, at its default action, `EXIT_GRACE_SECONDS` from
+    now, so an exit that hangs ends rather than holding its pool's close, and the run, for
+    good (28 Dec 2026: 1 h 56 min of a splice, on a worker's copy of a lock another thread
+    of its parent held as it forked; `forked_exit`).
+
+    It runs once the worker has left its work loop: every result it was given returned,
+    its exit message sent, nothing left to run, no task and no queue lock held. What a
+    timer ends is the interpreter's exit -- exit hooks, the flush of stdio -- which no
+    process reads, unless a task left a thread of its own at work (`ordered_map` forbids
+    it). The worker ends itself: no other process signals a pid that could have
+    been reaped and reused, and no thread of the parent has to start or watch."""
+    signal.signal(signal.SIGALRM, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
+    signal.setitimer(signal.ITIMER_REAL, EXIT_GRACE_SECONDS)
+
+
+def _arm_bounded_exit() -> None:
+    """Register `_bounded_exit` as this worker's first exit hook, if it can be: after every
+    hook the parent's imports made, so it runs first, as the threading module calls them
+    newest first, before it joins the worker's threads. A worker forked after its parent's
+    main thread finished inherits a threading module that refuses new hooks (RuntimeError),
+    and a Python without the private hook has none to register: the worker then works, and
+    exits, without the timer, as it did before there was one."""
+    register = getattr(threading, "_register_atexit", None)
+    if register is None:
+        return
+    try:
+        register(_bounded_exit)
+    except RuntimeError:
+        pass
+
+
+def _name_hung_exits(workers: Iterable[Any]) -> None:
+    """A warning for each of a closed pool's ``workers`` its exit timer ended."""
+    for worker in workers:
+        if worker.exitcode == -signal.SIGALRM:
+            log.warning(
+                "Worker %d of this pool returned all its work but did not exit within %.0f "
+                "s: its exit timer ended it, and any thread a task of it left running. A "
+                "forked child's exit waiting on a lock another thread of its parent held as "
+                "it forked is the known cause (opengwasdb.forked_exit)", worker.pid,
+                EXIT_GRACE_SECONDS)
 
 
 #: Whether this process's main thread holds Ctrl-C back now (`interrupts_held`).
@@ -225,9 +279,11 @@ def _prctl() -> Any:
 
 
 def _start_worker(parent: int, keep_freed: bool) -> None:
-    """A forked worker's first acts: die with ``parent`` (`_exit_with_parent`), and, with
-    ``keep_freed``, keep the memory it frees (`_keep_freed_memory`)."""
+    """A forked worker's first acts: die with ``parent`` (`_exit_with_parent`), bound its
+    exit (`_bounded_exit`), and, with ``keep_freed``, keep the memory it frees
+    (`_keep_freed_memory`)."""
     _exit_with_parent(parent)
+    _arm_bounded_exit()
     if keep_freed:
         _keep_freed_memory()
 
@@ -280,16 +336,50 @@ def _exit_with_parent(parent: int) -> None:
         os.kill(os.getpid(), signal.SIGKILL)
 
 
+#: The scopes of `single_threaded_blas` open in this process, and the limit the outermost set.
+_blas_lock = threading.Lock()
+_blas_scopes = 0
+_blas_limit: Any = None
+
+
+def _new_blas_lock() -> None:
+    """In a forked child: a lock of its own, as the copy of one another thread of its parent
+    held as it forked would stay held. Its count it keeps: forked inside a scope, the child
+    is capped, and must never walk the loader."""
+    global _blas_lock
+    _blas_lock = threading.Lock()
+
+
+os.register_at_fork(after_in_child=_new_blas_lock)
+
+
 @contextmanager
 def single_threaded_blas() -> Iterator[None]:
-    """Cap BLAS and OpenMP in the current process, restoring its limits on exit.
+    """Cap BLAS and OpenMP in the current process, restoring its limits as the outermost
+    scope exits, whichever thread that is on.
 
     Set this in the parent before forking, never inside a forked worker: the
     library discovery walks the dynamic loader (see `single_threaded_fork_pool`).
     A serial block profiler uses the same cap to measure what a worker runs.
+
+    Only the outermost scope walks the loader. A scope opened inside it, on any thread, is
+    already capped and walks nothing: a walk while another thread forks would hand the
+    child the loader's lock held. So a process whose threads may fork holds one scope
+    from before the first of them starts until the last has ended (`splice_proof._Walks`).
     """
-    with threadpool_limits(limits=1):
+    global _blas_scopes, _blas_limit
+    with _blas_lock:
+        if _blas_scopes == 0:
+            _blas_limit = threadpool_limits(limits=1)
+        _blas_scopes += 1
+    try:
         yield
+    finally:
+        with _blas_lock:
+            _blas_scopes -= 1
+            if _blas_scopes == 0:
+                _blas_limit.restore_original_limits()
+                _blas_limit = None
 
 
 @contextmanager
@@ -449,6 +539,10 @@ def ordered_map(
     ``fn`` propagates from the iteration at that item's position; remaining
     submitted work is cancelled. Inside `owned_pools`, the scope owns the map.
     ``keep_freed``: `fork_pool`'s.
+
+    ``fn`` must not return while a thread it started is still at work, writing above all:
+    once a worker has returned all its work it exits, and an exit not done within
+    `EXIT_GRACE_SECONDS` is ended, with whatever such a thread was doing.
     """
     return _owned(_ordered_map(fn, items, n_workers, shared, keep_freed))
 
