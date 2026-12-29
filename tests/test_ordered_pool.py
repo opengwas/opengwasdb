@@ -405,13 +405,15 @@ class _Lines:
         return self.seen
 
 
-def _settling(report: int, go: int, start: str, monkeypatch: pytest.MonkeyPatch) -> None:
+def _settling(
+    report: int, go: int, fail: int, start: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """In a process of its own, as the CLI runs: two workers held mid-item, by ``go``, while
     the pool settles -- its map abandoned by a consumer interrupted (``interrupted``) or
-    failed (``failed``) inside `owned_pools`, or a ``with`` block's pool simply leaving it
-    (``exit``, under a SIGINT handler of the caller's own). Says ``joining`` as the join
-    begins, ``deferred`` for an interrupt the settling holds back, and, as the error leaves
-    the scope, ``exited`` and its type."""
+    failed (``failed``, once told on ``fail``) inside `owned_pools`, or a ``with`` block's
+    pool simply leaving it (``exit``, under a SIGINT handler of the caller's own). Says
+    ``joining`` as the join begins, ``deferred`` for an interrupt the settling holds back,
+    and, as the error leaves the scope, ``exited`` and its type."""
     import concurrent.futures
     import logging
 
@@ -458,6 +460,11 @@ def _settling(report: int, go: int, start: str, monkeypatch: pytest.MonkeyPatch)
                     os.set_blocking(wake_w, False)
                     signal.set_wakeup_fd(wake_w)
                     select.select([wake_r], [], [])
+                else:
+                    # Failed only once both workers are held: a map closed earlier cancels
+                    # every item the pool's manager has not yet queued, and could leave one
+                    # worker idle (CI, 29 Dec 2026).
+                    select.select([fail], [], [])
                 raise RuntimeError("consumer failed")
     except BaseException as exc:
         say(f"exited {type(exc).__name__}")
@@ -479,7 +486,8 @@ def test_an_interrupt_as_a_pool_settles_waits_for_its_workers(
     handed back, its lock, is let go of with a worker still writing to it."""
     report_r, report_w = os.pipe()
     go_r, go_w = os.pipe()
-    child = _fork.Process(target=_settling, args=(report_w, go_r, start, monkeypatch))
+    fail_r, fail_w = os.pipe()
+    child = _fork.Process(target=_settling, args=(report_w, go_r, fail_r, start, monkeypatch))
     child.start()
     assert child.pid is not None
     os.close(report_w)
@@ -490,13 +498,14 @@ def test_an_interrupt_as_a_pool_settles_waits_for_its_workers(
         return sorted({int(line) for line in seen if line.isdigit()})
 
     try:
-        lines.until(lambda seen: len(pids(seen)) == 2 and "joining" in seen
-                    or "taking" in seen and start == "interrupted" and len(pids(seen)) == 2,
-                    within=30)
+        begun = "joining" if start == "exit" else "taking"
+        lines.until(lambda seen: len(pids(seen)) == 2 and begun in seen, within=30)
         workers = pids(lines.seen)
         if start == "interrupted":
             os.kill(child.pid, signal.SIGINT)
-            lines.until(lambda seen: "joining" in seen, within=30)
+        elif start == "failed":
+            os.write(fail_w, b"fail")
+        lines.until(lambda seen: "joining" in seen, within=30)
         assert all(_alive(pid) for pid in workers), "fixture: both workers mid-item"
         os.kill(child.pid, signal.SIGINT)
         lines.until(lambda seen: any(line.startswith(("exited", "deferred")) for line in seen),
@@ -514,7 +523,7 @@ def test_an_interrupt_as_a_pool_settles_waits_for_its_workers(
         child.join(30)
         assert child.exitcode == 0
     finally:
-        stopped(child, workers, (report_r, go_r, go_w))
+        stopped(child, workers, (report_r, go_r, go_w, fail_r, fail_w))
 
 
 #: The size every worker's exit message is made in the test below, a frame of the kernel's
