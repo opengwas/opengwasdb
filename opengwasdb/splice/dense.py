@@ -43,7 +43,7 @@ from opengwasdb.splice.sample_size import _band as grid_band
 from opengwasdb.store import arrays as store_arrays
 from opengwasdb.store.banded_pass import OpensOnce, banded_pass
 from opengwasdb.store.open import open_store
-from opengwasdb.store.streamed_table import StreamedTable
+from opengwasdb.store.streamed_table import StreamedTable, streamed_tables
 from opengwasdb.store_reader.encoding.codec import SparseExactTable
 from opengwasdb.store_reader.encoding.plan import N_GRID_ARRAY
 from opengwasdb.store_reader.layout import ArrayRole, shard_layout
@@ -141,19 +141,8 @@ def _written(bands: Iterable[_Band], path: Path, tables: Mapping[str, type[Spars
     """The pass's bands folded (`_folded`), each table's runs written into its shard as they
     come and the tables finished; the stored cells returned. A failure leaves no partial
     shard behind."""
-    written = {name: StreamedTable(path, kind, store_arrays.role_for_array_path(name)
-                                   or ArrayRole.EXCEPTION_TABLE)
-               for name, kind in tables.items()}
-    try:
-        stored = _folded(bands, written, share)
-        group = store_arrays.open_group_for_write(path, "a")
-        for table in written.values():
-            table.finish(group)
-    except BaseException:
-        for table in written.values():
-            table.discard()
-        raise
-    return stored
+    with streamed_tables(path, tables) as written:
+        return _folded(bands, written, share)
 
 
 def _planes(src: Any, dst: Any, maps: DenseMaps, recorded: Mapping[str, Any]) -> list[_Plane]:
