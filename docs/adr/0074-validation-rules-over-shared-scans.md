@@ -167,8 +167,10 @@ recorded in these places:
     A release on another readable assembly is declined by its `when`: GRCh38 is
     the only assembly with a table. No rule runs after it.
   - `completion.recorded_total`, "not run": no `records/complete.json` sits beside
-    the Store, which the pipeline writes and a standalone Store may lack (#545). No
-    rule runs after it.
+    the Store, which the pipeline writes and a standalone Store may lack (#545); or
+    a splice has added or dropped Analyses since the completion it records, whose
+    totals are then another release's (#508). `completion.imputed_total` judges
+    each Analysis's count either way. No rule runs after it.
   - `variant_table.ref_alt`, "not run": `validate` was given no Byte Genome
     (`--byte-genome`), which spec §20.0a records as not run, never a pass (#517).
     `variant_table.indel_left_aligned` runs exactly when it does, so it is skipped

@@ -198,9 +198,14 @@ def _has_proven_membership(lineage: Any) -> bool:
     dropped nothing (`rescale-effects`, `repair-sample-sizes`) left them as they were."""
     if not isinstance(lineage, list) or not all(isinstance(entry, dict) for entry in lineage):
         return False
-    changed = [entry for entry in lineage
-               if entry.get("added") != [] or entry.get("dropped") != []]
+    changed = membership_changes(lineage)
     return not changed or changed[-1].get(ADMISSION_MEMBERSHIP_PROVEN) is True
+
+
+def membership_changes(lineage: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """The entries of a `provenance.lineage` that added or dropped an Analysis, or do not say."""
+    return [entry for entry in lineage
+            if entry.get("added") != [] or entry.get("dropped") != []]
 
 
 def _read_verified_counts(

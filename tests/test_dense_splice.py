@@ -22,6 +22,8 @@ from opengwasdb.store.open import open_store
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.store_reader.encoding.plan import EAF_ABSENT, EAF_EXCEPTION
 from opengwasdb.store_reader.guard import ReleaseIdentity
+from opengwasdb.validation import validate_store
+from opengwasdb.validation.rule import Severity
 from opengwasdb.variants.reference import CPRA_MARKER
 from tests.cpra_stores import axis_cpras, set_analyses_cells, source_cpras, zarr_values
 from tests.dense_increments import (
@@ -183,6 +185,33 @@ def test_the_lineage_says_how_many_rows_had_no_place_on_the_axis(
     planned = _splice(built, built.root / "unwritten", "--add", str(built.increment), "--plan")
     assert planned["increment_rows"] == rows and planned["eaf_baselines_filled"] == 1
     assert not (built.root / "unwritten").exists()
+
+
+def test_the_completion_record_beside_the_store_is_the_spliced_release_s_no_longer(
+    world: World,
+) -> None:
+    """The registry keeps `records/complete.json` beside a Store and splices into the same
+    directory: its total is SOURCE's, never the spliced release's. While no Analysis has come
+    or gone it is still SOURCE's to be held to."""
+    rule, marked = "completion.recorded_total", _planes(world.source)["r2_pred"] != R2_NONE
+    record = world.root / "records" / "complete.json"
+    record.parent.mkdir()
+
+    def judged(store: Path, n_imputed: int) -> list[Severity]:
+        record.write_text(json.dumps({"stdout": json.dumps({"n_imputed": n_imputed})}), "utf-8")
+        return [finding.severity for finding in validate_store(store).of(rule)]
+
+    held, out = int(marked.sum()), world.root / "spliced"
+    assert judged(world.source, held) == [] and judged(world.source, held + 1) == [Severity.ERROR]
+    unchanged = {"added": [], "dropped": []}
+    set_provenance(world.source, lineage=[unchanged])
+    assert Severity.ERROR in judged(world.source, held + 1)
+    set_provenance(world.source, lineage=None)
+    record.write_text(json.dumps({"stdout": json.dumps({"n_imputed": held})}), "utf-8")
+    report = _splice(world, out, "--drop", DROPPED, *_record(world))
+    assert report["validate"]["ok"]
+    assert int((_planes(out)["r2_pred"] != R2_NONE).sum()) != held, "fixture: the totals differ"
+    assert judged(out, held) == [Severity.SKIP]
 
 
 def test_a_drop_removes_columns_and_never_a_row(

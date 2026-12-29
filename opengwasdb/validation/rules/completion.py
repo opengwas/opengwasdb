@@ -20,6 +20,7 @@ from typing import Any
 
 import numpy as np
 
+from opengwasdb.admission.membership import membership_changes
 from opengwasdb.completion.ancestry_filter import derive_impute_analysis_ids
 from opengwasdb.completion.checkpoint import SCORING_METHODS
 from opengwasdb.completion.manifest import PANEL_FIELDS, PANEL_FIELDS_SINCE_327
@@ -451,12 +452,22 @@ def _recorded_imputed(record: Path) -> list[int] | str:
 
 
 def _completion_record(target: Target) -> Path:
-    """The pipeline's `records/complete.json` beside the Store; a Skip when there is none."""
-    record = target.outer_release().store.path.parent / "records" / "complete.json"
+    """The pipeline's `records/complete.json` beside the Store; a Skip when there is none, or
+    when a splice has changed the release's Analyses since: the record is of the completion of
+    the release spliced, and its totals are that one's (#508). `completion.imputed_total` still
+    holds each Analysis's own count to the mask."""
+    outer = target.outer_release().store
+    record = outer.path.parent / "records" / "complete.json"
     # Only nothing at the path is a Skip: a directory or a broken link there is a record
     # that cannot be read, which `_recorded_imputed` reports.
     if not record.exists() and not record.is_symlink():
         raise Skip(f"not run: no {record.parent.name}/{record.name} beside the Store to judge")
+    # A malformed lineage is `release.lineage`'s to report, and excuses no record here.
+    lineage = outer.manifest.provenance.get("lineage")
+    if isinstance(lineage, list) and all(isinstance(entry, dict) for entry in lineage) and (
+            membership_changes(lineage)):
+        raise Skip(f"not run: a splice added or dropped Analyses since the completion "
+                   f"{record.parent.name}/{record.name} records")
     return record
 
 
