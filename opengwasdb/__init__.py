@@ -19,8 +19,8 @@ if TYPE_CHECKING:
     from opengwasdb.store_reader.manifest import StoreManifest as StoreManifest
     from opengwasdb.version import __version__ as __version__
 
-# Before any process of the engine can fork: a child's exit never waits on its parent's
-# process pools (`forked_exit`).
+# Before any process of the engine can fork: a child never waits on a lock of its
+# parent's process pools or log streams (`forked_exit`).
 forked_exit.install()
 
 _EXPORTS = {
