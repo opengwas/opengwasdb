@@ -23,6 +23,7 @@ import pytest
 
 import opengwasdb.readers.ssf_strand as ssf_strand
 import opengwasdb.variants.strand_turns as strand_turns
+import opengwasdb.variants.turned_frequencies as turned_frequencies
 from opengwasdb.readers.gwas_ssf import GwasSsfReader
 from opengwasdb.readers.interface import StreamTally
 from tests.ssf_cases import MAIN, row, text
@@ -121,6 +122,50 @@ def test_a_palindromic_snv_is_read_on_the_strand_its_neighbours_say(
     assert turned == (place == TURNED), "fixture: the place is not what it is named for"
     path = _write(tmp_path, header, [*_ordinary(place, near), _palindrome(place, code), *far])
     assert _effect_at(path, place + 450) == effect
+
+
+def _judged(code: str, ordinary_code: str, *, reverse: int, wrong_column: bool) -> Rows:
+    """Sixty SNVs whose frequency tells their allele, half of them A/T and C/G, whose first
+    ``reverse`` have the other allele's; with ``wrong_column`` every frequency is of the
+    allele the file does not name."""
+    table = turned_frequencies.turned_frequencies()
+    lines = [x.split("\t") for x in turned_frequencies.TABLE.read_text().splitlines()[7:]]
+    assert len(lines) == len(table.places), "fixture: the table's header moved"
+    palindromes = [x for x in lines if x[2] + x[3] in ("AT", "TA", "CG", "GC")][:30]
+    others = [x for x in lines if x[2] + x[3] not in ("AT", "TA", "CG", "GC")][:30]
+    rows = []
+    for i, (contig, position, ref, alt, lowest, _) in enumerate([*palindromes, *others]):
+        other_s = (i < reverse) != wrong_column
+        eaf = 0.2 if (float(lowest) < 0.5) != other_s else 0.8
+        rows.append(row(chrom=contig, pos=position, effect=alt, other=ref, af=str(eaf),
+                        hm=code if i < 30 else ordinary_code))
+    return rows
+
+
+@pytest.mark.parametrize(
+    ("near", "reverse", "wrong_column", "effect"),
+    [
+        pytest.param(["12"] * 10, 0, False, KEPT, id="fit the forward strand"),
+        pytest.param(["10"] * 10, 30, False, SWAPPED, id="fit the reverse strand"),
+        pytest.param([], 30, False, SWAPPED, id="fit the reverse strand, no neighbour"),
+        pytest.param(["12"] * 10, 15, False, DROPPED, id="fit neither"),
+        pytest.param(["10"] * 10, 1, False, DROPPED, id="nearly all fit the forward strand"),
+        pytest.param(["12"] * 10, 1, True, SWAPPED, id="are of the other allele"),
+    ],
+)
+def test_a_file_s_own_frequencies_overrule_its_neighbours(
+    tmp_path: Path, near: list[str], reverse: int, wrong_column: bool, effect: str | None
+) -> None:
+    """A submitter may have complemented the ordinary SNVs alone, or joined studies lifted
+    differently. Frequencies say so, where they fit the ordinary SNVs' alleles. Whatever the
+    rest are given, an SNV its own frequency tells takes that."""
+    judged = _judged("5", near[0] if near else "10", reverse=reverse, wrong_column=wrong_column)
+    path = _write(tmp_path, MAIN, [*_ordinary(TURNED, near), _palindrome(TURNED, "5"), *judged])
+    assert _effect_at(path, TURNED + 450) == effect
+    if not wrong_column:
+        read = {(v.chromosome, v.position): v.alt for v in GwasSsfReader(path).stream_variants()}
+        given = [(x[0], int(x[1]), x[2]) for x in judged[:30]]
+        assert [read[c, p] != alt for c, p, alt in given] == [i < reverse for i in range(30)]
 
 
 def test_the_statistics_stay_with_the_effect_the_file_gives(tmp_path: Path) -> None:
@@ -250,3 +295,36 @@ def test_the_table_is_packaged_beside_its_module() -> None:
         capture_output=True, text=True, check=True, cwd=Path(strand_turns.__file__).parents[2],
     )
     assert ran.stdout.split() == ["grch38-strand-turns.tsv", "879"]
+
+
+def test_an_snv_tells_its_allele_where_one_is_the_rarer_in_every_group() -> None:
+    at = strand_turns.grch38().starts[0]
+    places = at + np.arange(6)
+    alleles = ["AT", "CG", "AT", "AT", "AT", "A" * 3]
+    low, high = np.full(6, 0.1), np.array([0.3, 0.6, 0.45, 0.3, 0.3, 0.3])
+    second = np.array([at, at + 1, at + 2, at + 3, at - 10_000_000, at + 5])
+    groups = [(places, alleles, low), (second, [*alleles[:3], "TA", *alleles[4:]], high)]
+    assert turned_frequencies.select(groups) == [(int(at), "AT", 0.1, 0.3)]
+
+
+def test_a_frequency_fits_the_allele_it_can_be_of() -> None:
+    table = turned_frequencies.TurnedFrequencies(
+        np.array([10, 20]), np.frombuffer(b"TG", dtype=np.uint8), np.array([True, False]))
+    places = np.array([10, 10, 20, 20, 10, 10, 11])
+    effect = np.frombuffer(b"TAGCTTT", dtype=np.uint8)
+    eaf = np.array([0.1, 0.1, 0.9, 0.9, 0.45, np.nan, 0.1])
+    assert table.fits(places, effect, eaf).tolist() == [1, 0, 1, 0, -1, -1, -1]
+
+
+def test_a_frequency_table_that_changed_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    table = turned_frequencies.turned_frequencies()
+    assert len(table.places) == 1315 and (np.diff(table.places) > 0).all()
+    assert strand_turns.grch38().hold(table.places).all()
+    damaged = tmp_path / "frequencies.tsv"
+    damaged.write_text(turned_frequencies.TABLE.read_text().replace("\t0.", "\t0.9", 1))
+    turned_frequencies.turned_frequencies.cache_clear()
+    monkeypatch.setattr(turned_frequencies, "TABLE", damaged)
+    with pytest.raises(ValueError, match="but the table recorded is"):
+        turned_frequencies.turned_frequencies()

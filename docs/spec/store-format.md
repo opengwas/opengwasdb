@@ -1233,7 +1233,9 @@ A file with `hm_code` is read with every SNV on GRCh38's forward strand (ADR 012
 from GRCh37 discards the strand, and where GRCh38 runs against GRCh37 (879 stretches,
 `opengwasdb/variants/grch38-strand-turns.tsv`) it leaves an A/T or C/G SNV's effect on the
 other allele. There the reader takes such an SNV's strand from the ordinary SNVs beside it,
-which codes 10 to 13 say were or were not complemented. One whose strand nothing tells is
+which codes 10 to 13 say were or were not complemented, unless the file's own frequencies
+contradict them at SNVs whose rarer allele is the same in every ancestry group
+(`opengwasdb/variants/grch38-turned-frequencies.tsv`). One whose strand nothing tells is
 dropped, logged and counted as `hm_unplaced`, and so is one of code 9, 17 or 18 elsewhere. In
 the `hm_*` layout, whose main columns hold the study's own alleles, an ordinary SNV of code 12
 or 13 is complemented.

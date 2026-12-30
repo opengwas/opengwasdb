@@ -13,6 +13,7 @@ orient a row differently. Only allele cells and harmoniser codes change, each to
 its own length:
 
 - an A/T or C/G SNV in a turned stretch is put on the strand its neighbours say;
+- where the file's own frequencies contradict that, they decide instead (`_Found._by_frequency`);
 - one whose strand cannot be told is given code 9, the harmoniser's own "strand unknown",
   which a reader drops (`DeclaredReference.unstranded`); one the harmoniser gave that code
   and whose neighbours do say is given code 5;
@@ -41,6 +42,7 @@ import numpy as np
 from opengwasdb.readers.interface import ReferenceAllele
 from opengwasdb.store_reader.identity import VariantNormalisationError, normalise_chromosome
 from opengwasdb.variants.strand_turns import CHROMOSOMES, SPAN, StrandTurns, grch38
+from opengwasdb.variants.turned_frequencies import turned_frequencies
 
 __all__ = ["StrandedSource", "open_file", "stranded"]
 
@@ -56,10 +58,20 @@ FORWARD, REVERSE = 0.1, 0.9
 FILE_LIFTED = 0.65
 #: In a file lifted so, the share that puts a row's own neighbourhood on the reverse strand.
 REVERSE_IN_LIFTED = 0.5
+#: How many of a file's SNVs its frequencies must judge to be heard, and the share of its
+#: ordinary ones they must fit.
+MIN_JUDGED, HEARD = 20, 0.9
+#: The share of the judged A/T and C/G SNVs an answer must fit to stand for the rest: one
+#: that puts most on the forward strand, or on the reverse. In a file that nothing turned,
+#: any that are turned show a study mixed of several (GCST90704631: 2.5% of the judged, 9%
+#: of the rest). In a turned one a few sites are out in every file, at the stretches' edges.
+FITS_FORWARD, FITS_REVERSE = 0.98, 0.95
 
 #: How much of a file is parsed at once: small enough to stay in cache.
 _BLOCK = 1 << 22
 _TAB, _LF, _QUOTE, _BLANK = 9, 10, 34, 32
+#: Clears the bit that makes an ASCII letter lower case.
+_UPPER = np.uint8(0xDF)
 #: Per byte: the base's number in either case, or 4; and its complement, its case kept.
 _BASE = np.full(256, 4, dtype=np.uint8)
 _COMPLEMENT = np.arange(256, dtype=np.uint8)
@@ -74,6 +86,7 @@ _ORDINARY[[10, 11, 12, 13]] = True
 _REVERSE[[3, 4, 7, 8, 12, 13]] = True
 _UNKNOWN[[9, 17, 18]] = True
 _COLUMNS = ("chromosome", "base_pair_location", "other_allele", "effect_allele", "hm_code")
+_FREQUENCY = "effect_allele_frequency"
 
 
 def open_file(path: str | Path) -> IO[bytes]:
@@ -213,21 +226,43 @@ class _Rows:
     #: SNVs of two bases, and the A/T and C/G ones among them.
     snv: np.ndarray
     palindrome: np.ndarray
+    #: Where the effect allele's frequency starts and ends, in a file that gives one.
+    frequency: _Cells | None
 
     @classmethod
     def read(cls, text: np.ndarray, source: StrandedSource) -> _Rows:
         # The last of a repeated name, as `csv.DictReader` holds it.
         at = {name: i for i, name in enumerate(source.names)}
-        cells = _columns(text, [at[name] for name in _COLUMNS], source)
-        chromosome, position, (other, other_end), (effect, effect_end), hm = cells
+        wanted = [*_COLUMNS, *([_FREQUENCY] if _FREQUENCY in at else [])]
+        cells = _columns(text, [at[name] for name in wanted], source)
+        for name, (start, _) in zip(_COLUMNS, cells, strict=False):
+            _refuse_quoted(text[start], source, name)
+        chromosome, position, (other, other_end), (effect, effect_end), hm, *frequency = cells
         first, second = _BASE[text[other]], _BASE[text[effect]]
         snv = (other_end - other == 1) & (effect_end - effect == 1) & (first != second)
         snv &= (first < 4) & (second < 4)
         code = _number(text, *hm, digits=2)
         return cls(
             text, _places(text, chromosome, position), code, hm, (other, effect), snv,
-            snv & (first + second == 3),
+            snv & (first + second == 3), frequency[0] if frequency else None,
         )
+
+    def fits(self, at: np.ndarray, turned: np.ndarray) -> np.ndarray:
+        """Rows ``at``: whether each one's frequency is its effect allele's, once those
+        ``turned`` are complemented (`TurnedFrequencies.fits`)."""
+        if self.frequency is None:
+            return np.full(len(at), -1, dtype=np.int8)
+        table = turned_frequencies()
+        found = np.full(len(at), -1, dtype=np.int8)
+        held = np.flatnonzero(np.isin(self.place[at], table.places))
+        rows = at[held]
+        effect = self.text[self.alleles[1][rows]]
+        effect = np.where(turned[held], _COMPLEMENT[effect], effect) & _UPPER
+        start, end = self.frequency
+        cells = [self.text[a:b].tobytes() for a, b in zip(start[rows], end[rows], strict=True)]
+        eaf = np.array([_float(cell) for cell in cells], dtype=np.float64)
+        found[held] = table.fits(self.place[rows], effect, eaf)
+        return found
 
 
 @dataclass
@@ -241,9 +276,12 @@ class _Found:
     )
     #: Bytes to change whatever the neighbours say: ``(offset, value)`` pairs of arrays.
     settled: list[tuple[np.ndarray, np.ndarray]] = field(default_factory=list)
-    #: The A/T and C/G SNVs in turned stretches, one row each: bin, code, the offsets of
-    #: its two alleles and of its code's cell, that cell's width, and the alleles' complements.
+    #: The A/T and C/G SNVs in turned stretches, one row each: bin, code, whether its
+    #: frequency fits the forward strand (`_Rows.fits`), the offsets of its two alleles and
+    #: of its code's cell, that cell's width, and the alleles' complements.
     waiting: list[np.ndarray] = field(default_factory=list)
+    #: The ordinary SNVs there whose frequency is not their effect allele's, and is.
+    ordinary_fits: np.ndarray = field(default_factory=lambda: np.zeros(2, dtype=np.int64))
 
     def add(self, offset: int, rows: _Rows) -> None:
         turned = _turned().hold(rows.place)
@@ -252,11 +290,14 @@ class _Found:
         bins = rows.place[ordinary] // BIN
         np.add.at(self.counts[0], bins[_REVERSE[rows.code[ordinary]]], 1)
         np.add.at(self.counts[1], bins, 1)
+        fits = rows.fits(ordinary, _REVERSE[rows.code[ordinary]] & self.own_alleles)
+        self.ordinary_fits += np.bincount(fits[fits >= 0], minlength=2)
         waiting = turned[rows.palindrome[turned] & (rows.code[turned] > 0)]
         start, end = rows.hm
         other, effect = rows.alleles
         self.waiting.append(np.stack([
             rows.place[waiting] // BIN, rows.code[waiting],
+            rows.fits(waiting, _REVERSE[rows.code[waiting]] & (not self.own_alleles)),
             offset + other[waiting], offset + effect[waiting],
             offset + start[waiting], (end - start)[waiting],
             _COMPLEMENT[rows.text[other[waiting]]], _COMPLEMENT[rows.text[effect[waiting]]],
@@ -269,11 +310,13 @@ class _Found:
                 self.settled.append((offset + at, _COMPLEMENT[rows.text[at]]))
 
     def changes(self) -> _Changes:
-        bins, code, other, effect, cell, width, *turned_to = np.concatenate(
-            [*self.waiting, np.empty((8, 0), dtype=np.int64)], axis=1
+        bins, code, fits, other, effect, cell, width, *turned_to = np.concatenate(
+            [*self.waiting, np.empty((9, 0), dtype=np.int64)], axis=1
         )
         given = _REVERSE[code]
-        reverse, told = self._strands(bins, given & ~_UNKNOWN[code])
+        reverse, told = self._by_frequency(
+            fits, *self._strands(bins, given & ~_UNKNOWN[code])
+        )
         # The older layout's main columns are the study's; the other's were already turned
         # where the harmoniser put the row on the reverse strand.
         turn = told & (reverse if self.own_alleles else reverse != given)
@@ -305,6 +348,34 @@ class _Found:
         strand = on_reverse | (few & (lifted | given))
         told = on_reverse | on_forward | (few & (lifted | forward))
         return strand, told
+
+
+    def _by_frequency(
+        self, fits: np.ndarray, reverse: np.ndarray, told: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """`_strands`' answer, held to the file's own frequencies. ``fits`` is per waiting
+        row whether its frequency fits the forward strand, or -1.
+
+        They are heard where they are of the alleles the file says: at its ordinary SNVs,
+        whose alleles are sure. Each row they judge takes its own; the rest keep the
+        neighbours' answer where the judged ones bear it out, or else take the one strand
+        that fits the judged, or are not told."""
+        judged = fits >= 0
+        heard = self.ordinary_fits
+        if min(judged.sum(), heard.sum()) < MIN_JUDGED or heard[1] < HEARD * heard.sum():
+            return reverse, told
+        own = fits == 0
+        both = judged & told
+        if both.sum() < MIN_JUDGED or not _stands(reverse[both], own[both]):
+            most = np.full(len(fits), own[judged].mean() > 0.5)
+            reverse, told = most, np.full(len(fits), _stands(most[judged], own[judged]))
+        return np.where(judged, own, reverse), told | judged
+
+
+def _stands(answer: np.ndarray, own: np.ndarray) -> bool:
+    """Whether an ``answer`` of who is on the reverse strand fits the judged rows' ``own``."""
+    least = FITS_REVERSE if answer.mean() > 0.5 else FITS_FORWARD
+    return bool((answer == own).mean() >= least)
 
 
 def _with_neighbours(counts: np.ndarray) -> np.ndarray:
@@ -341,17 +412,24 @@ def _columns(text: np.ndarray, wanted: Sequence[int], source: StrandedSource) ->
             start[0] = 0
         start = start if held is True else np.where(held, start, end)
         cells.append(_trimmed(text, start, end))
-        _refuse_quoted(text[cells[-1][0]], source, column)
     return cells
 
 
-def _refuse_quoted(first: np.ndarray, source: StrandedSource, column: int) -> None:
+def _refuse_quoted(first: np.ndarray, source: StrandedSource, column: str) -> None:
     """Refuse a cell whose ``first`` byte is a quote."""
     if (first == _QUOTE).any():
         raise ValueError(
-            f"{source}: a quoted {source.names[column]} cell: the strand of a harmonised "
+            f"{source}: a quoted {column} cell: the strand of a harmonised "
             "GWAS-SSF file's rows is settled on plain cells (ADR 0127)"
         )
+
+
+def _float(cell: bytes) -> float:
+    """A cell's number, or NaN for one that holds none."""
+    try:
+        return float(cell)
+    except ValueError:
+        return float("nan")
 
 
 def _trimmed(text: np.ndarray, start: np.ndarray, end: np.ndarray) -> _Cells:

@@ -36,31 +36,40 @@ reversed A/T and C/G SNVs inside the turned stretches and almost none outside th
 3. **A file whose turned stretches are at least 65% reverse was lifted without its strand.**
    In such a file half is enough, and an SNV with no neighbours is on the reverse strand. In a
    file at 10% or less, one with no neighbours keeps the harmoniser's strand.
-4. **An SNV whose strand none of this tells is dropped**, and so is one of code 9, 17 or 18
+4. **The file's own frequencies overrule the neighbours.** The package holds 1,315 SNVs of
+   the turned stretches with one allele the rarer in all five ancestry groups of HGDP and 1000
+   Genomes. 725 are A/T or C/G, and a study's frequency says which allele each is of. Where at
+   least 20 are judged, and the file's frequencies fit its ordinary SNVs, whose alleles are
+   sure:
+   - each judged SNV takes the strand its own frequency fits;
+   - the others keep the neighbours' answer if it fits 95% of the judged ones, or 98% where it
+     puts most on the forward strand;
+   - else they take the one strand that fits as many, and with none they are not told.
+5. **An SNV whose strand none of this tells is dropped**, and so is one of code 9, 17 or 18
    outside the turned stretches. Its effect may be of either allele. It is logged and counted
    as `hm_unplaced`, which is now a row the harmoniser could not place *or orient*. No reason
    is added and the Admission rule set does not move, so a release without such a source can
    still be spliced.
-5. **An ordinary SNV on the reverse strand in the `hm_*` layout is complemented**, not dropped.
-6. **The stretches are package data**, derived from UCSC's hg19ToHg38 chain and checked by
-   sha256, as the assembly gaps are.
-7. **`associations.palindrome_strand` checks the result** by frequency, which the reader does
-   not see. It flags an Analysis with more than 5% of its judged SNVs on the other allele.
+6. **An ordinary SNV on the reverse strand in the `hm_*` layout is complemented**, not dropped.
+7. **The stretches and the frequencies are package data**, derived from UCSC's hg19ToHg38
+   chain and from the groups' LD Stores, and checked by sha256, as the assembly gaps are.
+8. **`associations.palindrome_strand` checks the result** against the release's panel. It
+   flags an Analysis with more than 5% of its judged SNVs on the other allele.
 
 ## Consequences
 
-- On 77 real files, the A/T and C/G SNVs a panel frequency can judge went from 27,661 wrong of
-  33,488 to 661, with 188 dropped. A file already on GRCh38 is unchanged.
-- **Some files mislead their neighbours**, and the rule cannot see it. In GCST90654627 the
-  ordinary SNVs are reversed and the A/T and C/G ones are not, so the reader makes 203 of its
-  SNVs wrong. In GCST90483488 the submitter had complemented the ordinary ones alone, so its
-  reversed SNVs stay reversed. The validation rule names both kinds. They need a decision for
-  the study, by its frequencies.
-- An Analysis whose source gives no frequency is settled by the reader but cannot be checked
-  by the rule, since its stored frequency is the panel's.
+- On 53 real files, 14,240 of 16,599 A/T and C/G SNVs were on the wrong allele and 225 of
+  15,766 are now, with 893 dropped. These are judged by the release's panel, and leave out the
+  SNVs the package holds. A file already on GRCh38 is unchanged.
+- **About 5% of OGS-00011's studies needed the frequencies.** In GCST90841465
+  the ordinary SNVs are reversed and the A/T and C/G ones are not. In GCST90483488 half of
+  them are, as if it joined studies lifted differently: those no frequency judges are dropped,
+  right ones with wrong.
+- An Analysis whose source gives no frequency is settled by its neighbours alone. It cannot be
+  checked by the rule either, since its stored frequency is the panel's.
 - A study first reported on GRCh36 is judged on GRCh37's stretches. Eight reversed SNVs were
   seen outside them.
-- Each process parses a harmonised file once more. For 3.5 million rows that is 3.5 s, half of
-  it decompression, beside 10 s for the quickest projection.
+- Each process parses a harmonised file once more. For 8.8 million rows that is 6.7 s, more
+  than half of it decompression.
 - A release built before this holds what the old reader gave it. It must be built again from
   its sources, or repaired.

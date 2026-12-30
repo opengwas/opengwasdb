@@ -68,7 +68,7 @@ These are the studies with their own frequencies and at least 20 such variants. 
 
 **When the frequencies are borrowed.** A panel's frequency is right for its allele whatever the effect says, so this check always passes. Use the signs of linked variants instead: pair each A/T or C/G variant with a nearby variant of another kind. That found 471 more studies in OGS-00011. As a test of the method, it was run on 2,059 studies already flagged by their frequencies, and it agreed on 2,015.
 
-**How to correct it.** Reverse the effect, and the frequency too if it is the study's own. Judge each variant, not each study: some variants in these stretches are right in nearly every file, and in 79 studies between 10% and 50% are reversed. The reader now does this from the variants nearby as it reads a file ([ADR 0127](./adr/0127-a-harmonised-file-is-read-on-the-forward-strand.md)), and `validate` runs the frequency check. The published Stores have not been corrected yet ([issue 367](https://github.com/opengwas/opengwasdb/issues/367)).
+**How to correct it.** Reverse the effect, and the frequency too if it is the study's own. Judge each variant, not each study: some variants in these stretches are right in nearly every file, and in 79 studies between 10% and 50% are reversed. The reader now does this from the variants nearby and the study's own frequencies as it reads a file ([ADR 0127](./adr/0127-a-harmonised-file-is-read-on-the-forward-strand.md)), and `validate` runs the frequency check. The published Stores have not been corrected yet ([issue 367](https://github.com/opengwas/opengwasdb/issues/367)).
 
 ### Share of minor alleles with a positive effect
 
