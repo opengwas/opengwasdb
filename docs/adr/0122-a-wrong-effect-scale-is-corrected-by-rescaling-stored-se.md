@@ -21,6 +21,11 @@ Amended on 28 December 2026 (decisions 21 to 27, below): an SD a build estimated
 of OGS-00011's published quantitative Analyses are corrected in place by the sample size the Store
 holds for each variant (opengwasdb-stores#647); the limits are this change's.
 
+Amended on 29 December 2026 (decisions 29 to 34, below): an estimated SD undone, a recorded N
+corrected, and a second rescale of one Analysis. The owner approved 129 OGS-00011 studies for it
+on 29 December 2026, and the final table of 367, those 129 among them, on 30 December 2026.
+Publishing the corrected release needs the owner's separate approval.
+
 ## Context
 
 An Analysis's Stored Effect Scale is declared in its build manifest, and nothing tests it
@@ -506,9 +511,15 @@ and divided by it, so each is stored per SD of an SD. Nineteen
 by `correct_sd`, whose listed SD of 1.24335 the correction of the 114 moved to 1.10438), and
 the command refused a second line for any Analysis. The fixed table headers could not hold
 the new columns. ieu-a-29 (above) has the same fault, but is not among the 129. The
-orchestrator's rulings of 29 December 2026 settle what follows; a new
-scale for effects in units as reported, and the interaction studies that need it, wait for
-the owner and are not part of this amendment.
+orchestrator's rulings of 29 December 2026 settle what follows. Effects in their source's own
+units, and the interaction studies that need them, are not part of this amendment.
+
+Since then the owner approved 238 more on the same evidence (30 December 2026), 367 in all. The
+counts of the 129 below are those the limits were set from. Over the 367, 294 imply an SD within
+15% of 1, and 73 rest on an argument from the numbers. Rehearsed on a private copy of OGS-00011
+(16 workers, 299 s, 3.9 GB peak), all 4,251,427,747 finite SE cells of the 367 are the old value
+times the factor in the stored type, the other 94,881,458,851 are unchanged, and the effects
+agree with the published files of all 367.
 
 ### Decision
 
