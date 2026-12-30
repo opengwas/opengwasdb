@@ -3368,19 +3368,23 @@ def rescale_effects_command(
     plan: _RESCALE_PLAN = False,
     n_workers: _RESCALE_WORKERS = 1,
 ) -> None:
-    """Put the Analyses TABLE names on their true Stored Effect Scale without a rebuild
-    (ADR 0122, spec §21.4): multiply each one's stored SE, wherever the release holds it, by
-    the factor its basis gives, correct its scale columns, and swap the staged copy in.
-    Beta follows, being z times SE; Z, P, EAF and N do not change. A `divide_sd` row, and a
-    `linear_0_1` row declared standardised, are measured first: the SD the Analysis's own
-    observed cells imply. A `correct_sd` row is measured at each cell's own stored N, over
-    cells of a minor allele frequency of at least 10%, for an
-    SD a build estimated at a sample_size those N contradict, and states its
-    `stored_n_evidence`; or, where the release keeps no per-variant N, at the `n` it
-    types; an SD estimated from a panel's frequencies only where the panel is of the
-    study's ancestry, the evidence names it, and the SD is flat across frequency bands
-    (ADR 0122 decision 28). Prints, as JSON, each Analysis's factor and implied SD, and
-    the cells rescaled per array."""
+    """Put the Analyses TABLE names on their true Stored Effect Scale without a rebuild (ADR 0122,
+    spec §21.4): multiply each one's stored SE, wherever the release holds it, by the factor its
+    basis gives, correct its scale columns, and swap the staged copy in. Beta follows, being z
+    times SE; Z, P, EAF and stored N do not change. Any row of an `analysis_level` Analysis may
+    record its `sample_size` (and `completion_reference_n`) with evidence that states it, and
+    `sample_size_only` does nothing else. A `divide_sd` row, and a `linear_0_1` row declared
+    standardised, are measured first: the SD the Analysis's own observed cells imply. An
+    `undo_estimate` row multiplies by the SD a build estimated and divided an Analysis per SD
+    by, on the source's wording or a numeric argument, its undone cells implying an SD within
+    15% of 1 or a stated reason. A row of an Analysis rescaled already names, in `follows`, the
+    `at` of its last line. A `correct_sd` row is measured at each cell's own stored N, over
+    cells of a minor allele frequency of at least 10%, for an SD a build estimated at a
+    sample_size those N contradict, and states its `stored_n_evidence`; or, where the release
+    keeps no per-variant N, at the `n` it types; an SD estimated from a panel's frequencies only
+    where the panel is of the study's ancestry, the evidence names it, and the SD is flat across
+    frequency bands (ADR 0122 decision 28). Prints, as JSON, each Analysis's factor and implied
+    SD, and the cells rescaled per array."""
     from opengwasdb.store.effect_rescale import EffectRescaleRefusal, rescale_effects
 
     try:

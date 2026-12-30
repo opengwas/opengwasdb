@@ -27,7 +27,14 @@ constant times the median of the Analysis's observed SEs (`completion.block`, AD
   the release: a copy missed would answer one question on the old scale and another on the
   new.
 - **Refused before anything is written**: an Analysis the release does not hold, one already
-  rescaled (a second run would apply the factor twice), and a basis its metadata contradicts.
+  rescaled (a second run would apply the factor twice) unless its row names the line it
+  follows (`FOLLOWS`), and a basis its metadata contradicts.
+- **The recorded N** of an `analysis_level` Analysis may be corrected on any row
+  (`NEW_SAMPLE_SIZE`), or alone (`sample_size_only`): its imputed cells do not depend on it
+  (the reference N cancels from their beta and SE, `completion.block`), so only
+  `sample_size` moves, with the `completion_reference_n` a reader states an imputed row's
+  `effective_n` from. It is applied before a row's factor is judged, so an SD is measured
+  at the N the row ends with.
 - **Judged as it is written**: a rescaled SE that overflows the plane, becomes 0, or falls
   below its normal range where the stored one did not, refuses the run. Each shard is
   written whole and read back against what was meant, cells of other Analyses included.
@@ -50,7 +57,7 @@ import re
 import shutil
 import time
 from collections import Counter
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -67,13 +74,18 @@ from opengwasdb.layouts.dense.indexed_subsets import (
     restamp_indexed_subsets,
     subset_identity_mismatches,
 )
-from opengwasdb.model.analyses import write_analysis_columns
+from opengwasdb.model.analyses import (
+    COMPLETION_REFERENCE_N,
+    spell_reference_n,
+    write_analysis_columns,
+)
 from opengwasdb.model.enums import (
     EAF_SOURCE,
     SD_RESCALING_METHODS,
     EafSource,
     OriginalSdMethod,
     SampleSizeKind,
+    SampleSizeScope,
     StoredEffectScale,
     parse_eaf_source,
 )
@@ -146,6 +158,15 @@ class Basis(StrEnum):
     #: `original_sd` times ``s``. The table's `stored_n_evidence` says why the stored N, not
     #: the recorded total, is the study's (opengwasdb-stores#647).
     CORRECT_SD = "correct_sd"
+    #: Per SD of the trait at its source, and divided again by an SD a build estimated: times
+    #: that SD, the release's own `original_sd` (the table's `sd_to_undo` must equal it), and
+    #: labelled as a build of a source per SD writes it (`declared_standardised`). The source's
+    #: wording (`source_unit`) or an argument from its numbers (`numeric_argument`) says it
+    #: was per SD; its undone cells, at the N the row ends with, imply an SD within
+    #: `UNDONE_WITHIN` of 1, or the row says why not (`beyond_tolerance`).
+    UNDO_ESTIMATE = "undo_estimate"
+    #: Only the recorded sample size is wrong: no cell moves (1), and the scale stands.
+    SAMPLE_SIZE_ONLY = "sample_size_only"
 
 
 _BASES = frozenset(basis.value for basis in Basis)
@@ -182,38 +203,67 @@ CORRECT_SD_MAF_MIN = 0.1
 #: 2% (at most 4.9%); ieu-a-1006 and ieu-a-29 read from their files are within 0.3% (ADR
 #: 0122 decision 28, the orchestrator's ruling of 28 December 2026).
 PANEL_FLAT_WITHIN = 0.02
+#: How near 1 an `undo_estimate` row's undone cells imply their SD, at the N the row ends
+#: with, unless it states why not: 102 of the 129 OGS-00011 studies the owner approved
+#: undoing are within it, 66 within 5% (opengwasdb-stores#643; the orchestrator's ruling of
+#: 29 December 2026). Conditioning, as in a trio model, raises an SE, and with it the SD it
+#: implies, without the effect being on another scale (GCST90275192, 2.14).
+UNDONE_WITHIN = 0.15
 _LOG_SCALES = (StoredEffectScale.LOG_OR.value, StoredEffectScale.LOG_HAZARD.value)
+#: The methods by which a build estimated the SD it divided by: what `undo_estimate` undoes.
+#: An SD the source gave (`source_provided`) is the study's own, not an estimate.
+_ESTIMATED = frozenset(
+    m.value for m in SD_RESCALING_METHODS if m is not OriginalSdMethod.SOURCE_PROVIDED)
 
 #: The `analyses.tsv` columns a rescale may set.
 SCALE_COLUMNS = (
     "stored_effect_scale", "original_effect_scale", "original_sd", "original_sd_method",
     "original_sd_dispersion", "sample_size_kind", "n_cases", "n_controls",
 )  # fmt: skip
+#: The columns a row that corrects the recorded N sets beside them: its `sample_size`, and
+#: in a Reference-Completed release the `completion_reference_n` that was the same N.
+N_COLUMNS = ("sample_size", COMPLETION_REFERENCE_N)
 
 #: The table's columns; the counts may be blank where the release already holds them, and
 #: must equal them where it does.
 TABLE_COLUMNS = (
     "analysis_id", "basis", "stored_effect_scale", "n_cases", "n_controls", "source", "reason",
 )  # fmt: skip
-#: The column a table with a `divide_sd` row adds after them: the unit the source measured
-#: the trait in ("ordered category code", "count of days per week"). The numbers cannot tell
-#: a trait in raw units from one rank-normalised before its model, which `divide_sd` would
-#: shrink (standing height, by 1.586); so a reviewer states it, and it is recorded.
+#: A table's optional columns are named, not placed: any of them, in any order, each once.
+#: Each is stated on the rows whose basis reads it, and refused on any other.
+#:
+#: The unit the source measured the trait in: on a `divide_sd` row, a raw unit ("ordered
+#: category code", "count of days per week"). The numbers cannot tell a trait in raw units
+#: from one rank-normalised before its model, which `divide_sd` would shrink (standing
+#: height, by 1.586); so a reviewer states it, and it is recorded. On an `undo_estimate` row,
+#: the source's own words that the trait was standardised, where it has them.
 SOURCE_UNIT = "source_unit"
 UNIT_TABLE_COLUMNS = (*TABLE_COLUMNS, SOURCE_UNIT)
-#: The column a table with a `correct_sd` row adds, after `source_unit` where it has one:
-#: why the N the release stores for each variant, not the recorded `sample_size`, is the
-#: study's. The numbers cannot always tell: a BOLT-LMM file's `n` can be the effective N,
-#: and then the stored N is the wrong one (opengwasdb-stores#647). It is recorded.
+#: On a `correct_sd` row: why the N the release stores for each variant, not the recorded
+#: `sample_size`, is the study's. The numbers cannot always tell: a BOLT-LMM file's `n` can
+#: be the effective N, and then the stored N is the wrong one (opengwasdb-stores#647).
 STORED_N_EVIDENCE = "stored_n_evidence"
-#: The column after it: the one N a `correct_sd` row measures by where the release keeps no
-#: per-variant N for its Analysis (one N on every row of its file, or a column opted out),
-#: as the reviewer typed it, a whole number. It is recorded so, on the line's `n`.
+#: On a `correct_sd` row: the one N it measures by where the release keeps no per-variant N
+#: for its Analysis (one N on every row of its file, or a column opted out), as the reviewer
+#: typed it, a whole number. It is recorded so, on the line's `n`.
 TYPED_N = "n"
-_TABLE_HEADERS = (
-    TABLE_COLUMNS, UNIT_TABLE_COLUMNS, (*TABLE_COLUMNS, STORED_N_EVIDENCE),
-    (*UNIT_TABLE_COLUMNS, STORED_N_EVIDENCE), (*TABLE_COLUMNS, STORED_N_EVIDENCE, TYPED_N),
-    (*UNIT_TABLE_COLUMNS, STORED_N_EVIDENCE, TYPED_N),
+#: On an `undo_estimate` row: the SD it undoes, which must be the release's `original_sd`.
+SD_TO_UNDO = "sd_to_undo"
+#: On an `undo_estimate` row whose source has no words for its scale: the argument from its
+#: numbers that it was per SD, stating at least one. Recorded as such, not as wording.
+NUMERIC_ARGUMENT = "numeric_argument"
+#: On an `undo_estimate` row whose undone cells imply an SD beyond `UNDONE_WITHIN` of 1: why.
+BEYOND_TOLERANCE = "beyond_tolerance"
+#: On any row of an `analysis_level` Analysis: the study's sample size, whole, and the
+#: evidence for it, which states it; and, with it, its kind where that changes too.
+NEW_SAMPLE_SIZE = "sample_size"
+SAMPLE_SIZE_EVIDENCE = "sample_size_evidence"
+NEW_SAMPLE_SIZE_KIND = "sample_size_kind"
+#: On a row of an Analysis rescaled already: the `at` of its last line, which it follows.
+FOLLOWS = "follows"
+OPTIONAL_COLUMNS = (
+    SOURCE_UNIT, STORED_N_EVIDENCE, TYPED_N, SD_TO_UNDO, NUMERIC_ARGUMENT, BEYOND_TOLERANCE,
+    NEW_SAMPLE_SIZE, SAMPLE_SIZE_EVIDENCE, NEW_SAMPLE_SIZE_KIND, FOLLOWS,
 )  # fmt: skip
 _WHOLE = re.compile(r"[1-9][0-9]*")
 #: A whole number as evidence states one: with or without thousands separators, never a
@@ -291,6 +341,14 @@ class Rescale:
     typed_n: str = ""
     #: The release's panel whose frequencies its cells hold, for a `correct_sd` row of one.
     panel: Mapping[str, str] | None = None
+    #: For an `undo_estimate` row: its argument from the source's numbers, where it has no
+    #: wording, and why its undone cells imply an SD beyond `UNDONE_WITHIN`, where they do.
+    numeric_argument: str = ""
+    beyond_tolerance: str = ""
+    #: The evidence for the sample size it records, where its row corrects that.
+    sample_size_evidence: str = ""
+    #: The `at` of the line it follows, for a second rescale of its Analysis.
+    follows: str = ""
 
     def record(self, at: str) -> dict[str, Any]:
         """Its line of `provenance.effect_rescale.analyses`."""
@@ -307,8 +365,10 @@ class Rescale:
         }
         if self.implied is not None:
             line[IMPLIED_KEY] = self.implied.as_dict()
-        if self.basis is Basis.DIVIDE_SD:
-            line[SOURCE_UNIT] = self.source_unit
+        stated = {SOURCE_UNIT: self.source_unit, NUMERIC_ARGUMENT: self.numeric_argument,
+                  BEYOND_TOLERANCE: self.beyond_tolerance,
+                  SAMPLE_SIZE_EVIDENCE: self.sample_size_evidence, FOLLOWS: self.follows}
+        line.update({key: value for key, value in stated.items() if value})
         if self.basis is Basis.CORRECT_SD:
             assert self.implied is not None and self.implied.at_sample_size is not None
             assert self.implied.all_frequencies is not None
@@ -331,18 +391,28 @@ def _bands_record(implied: ImpliedSd) -> dict[str, Any]:
 
 
 def read_table(path: Path) -> list[dict[str, str]]:
-    """The reviewed table's rows, its columns and ids checked."""
+    """The reviewed table's rows, its columns and ids checked: every one of
+    `TABLE_COLUMNS`, and any of `OPTIONAL_COLUMNS`, in any order, each once."""
     with path.open(newline="", encoding="utf-8") as handle:
         reader = csv.DictReader(handle, delimiter="\t")
-        if tuple(reader.fieldnames or ()) not in _TABLE_HEADERS:
+        wrong = _wrong_columns(list(reader.fieldnames or ()))
+        if wrong:
             raise EffectRescaleRefusal(
-                f"{path}: its columns are not {', '.join(TABLE_COLUMNS)}, then optionally "
-                f"{SOURCE_UNIT}, then optionally {STORED_N_EVIDENCE} and after it {TYPED_N}"
+                f"{path}: its columns are not {', '.join(TABLE_COLUMNS)} and any of "
+                f"{', '.join(OPTIONAL_COLUMNS)}, each once: {', '.join(wrong)}"
             )
-        rows = [{SOURCE_UNIT: "", STORED_N_EVIDENCE: "", TYPED_N: "", **_stripped(row)}
-                for row in reader]
+        rows = [{**dict.fromkeys(OPTIONAL_COLUMNS, ""), **_stripped(row)} for row in reader]
     _require_one_row_each(path, rows)
     return rows
+
+
+def _wrong_columns(names: Sequence[str]) -> list[str]:
+    """A header's faults: each required column it lacks, each it names that is not one, and each
+    it names twice."""
+    known = (*TABLE_COLUMNS, *OPTIONAL_COLUMNS)
+    return [*(f"no {name}" for name in TABLE_COLUMNS if name not in names),
+            *(name for name in names if name not in known),
+            *(name for name, times in Counter(names).items() if times > 1)]
 
 
 def _require_one_row_each(path: Path, rows: Sequence[Mapping[str, str]]) -> None:
@@ -359,22 +429,24 @@ def _stripped(row: Mapping[str, str | None]) -> dict[str, str]:
 
 
 def plan_rescales(
-    rows: Sequence[Mapping[str, str]], held: Sequence[Mapping[str, str]], done: set[str],
+    rows: Sequence[Mapping[str, str]], held: Sequence[Mapping[str, str]],
+    history: Mapping[str, Sequence[Mapping[str, Any]]],
     measured: Mapping[str, ImpliedSd] | None = None,
     unmeasured: Mapping[str, str] | None = None,
     panel: Mapping[str, str] | None = None,
 ) -> tuple[list[Rescale], list[str]]:
     """Each table row judged against the release's `analyses.tsv` rows (``held``), the
-    Analyses it records as already rescaled (``done``) and, for those `to_measure` names,
-    what their cells imply (``measured``) or why they were not measured (``unmeasured``),
-    and the panel the release was completed on (``panel``), whose frequencies an Analysis
-    that reported none holds: the plans, and every fault, each naming its Analysis."""
+    lines it records of each Analysis rescaled already (``history``, in order) and, for
+    those `to_measure` names, what their cells imply (``measured``) or why they were not
+    measured (``unmeasured``), and the panel the release was completed on (``panel``),
+    whose frequencies an Analysis that reported none holds: the plans, and every fault,
+    each naming its Analysis."""
     measured, unmeasured = measured or {}, unmeasured or {}
     by_id = {row["analysis_id"]: (index, row) for index, row in enumerate(held)}
     plans, faults = [], []
     for row in rows:
         aid = row["analysis_id"]
-        fault = _unplannable(aid, row, by_id, done, unmeasured)
+        fault = _unplannable(aid, row, by_id, history, unmeasured)
         if fault is None:
             try:
                 plans.append(_judged(row, *by_id[aid], measured.get(aid), panel))
@@ -385,27 +457,98 @@ def plan_rescales(
 
 
 def _unplannable(
-    aid: str, row: Mapping[str, str], by_id: Mapping[str, Any], done: set[str],
-    unmeasured: Mapping[str, str],
+    aid: str, row: Mapping[str, str], by_id: Mapping[str, Any],
+    history: Mapping[str, Sequence[Mapping[str, Any]]], unmeasured: Mapping[str, str],
 ) -> str | None:
     """Why a row is refused before its basis is judged, or None."""
     if aid not in by_id:
         return f"{aid!r} is not in the release"
-    if aid in done:
-        return f"{aid!r} was rescaled already ({RECORD}); its factor is applied once"
+    fault = _history_fault(aid, row, by_id[aid][1], history.get(aid, ()))
+    if fault is not None:
+        return fault
     if aid in unmeasured:
         return f"{aid!r}: {row['basis']}: {unmeasured[aid]}"
     return None
 
 
+def _history(lines: Sequence[Mapping[str, Any]]) -> dict[str, list[Mapping[str, Any]]]:
+    """The release's lines by Analysis, each Analysis's in the order they were written."""
+    found: dict[str, list[Mapping[str, Any]]] = {}
+    for line in lines:
+        found.setdefault(line["analysis_id"], []).append(line)
+    return found
+
+
+def _history_fault(
+    aid: str, row: Mapping[str, str], held: Mapping[str, str],
+    lines: Sequence[Mapping[str, Any]],
+) -> str | None:
+    """Why a row cannot follow what the release records of its Analysis, or None.
+
+    A factor is applied once: an Analysis whose cells a line rescaled is refused, unless the
+    row names the line it follows (`FOLLOWS`), still its last, so the same table run twice is
+    refused as before. A row that moves no cell (`sample_size_only`) is never a second
+    rescale. Either way the release's row must be what its last line wrote: the factor
+    follows from it, and one edited since would be undone by an SD nothing records."""
+    return _follow_fault(aid, row, lines) or _drift_fault(aid, held, lines)
+
+
+def _follow_fault(
+    aid: str, row: Mapping[str, str], lines: Sequence[Mapping[str, Any]]
+) -> str | None:
+    """Why a row's `FOLLOWS` does not make it the next line of its Analysis, or None."""
+    follows, rescaled = row.get(FOLLOWS, ""), _rescaled(lines)
+    if follows and not rescaled:
+        return f"{aid!r}: follows {follows!r}, but no line records its cells rescaled"
+    if follows and follows != lines[-1]["at"]:
+        return (
+            f"{aid!r}: follows {follows!r}, not the at of its last line ({lines[-1]['at']!r}): "
+            "its factor is applied once"
+        )
+    if rescaled and not follows and row["basis"] != Basis.SAMPLE_SIZE_ONLY.value:
+        return (
+            f"{aid!r} was rescaled already ({RECORD}); its factor is applied once, unless the "
+            f"table's {FOLLOWS} names its last line"
+        )
+    return None
+
+
+def _rescaled(lines: Iterable[Mapping[str, Any]]) -> bool:
+    """Whether a line of an Analysis multiplied its cells."""
+    return any(line["factor"] != 1.0 for line in lines)
+
+
+def _plain(text: str) -> bool:
+    """Whether text holds no control character: one line of a table cell."""
+    return all(ord(char) >= 32 for char in text)
+
+
+def _drift_fault(
+    aid: str, held: Mapping[str, str], lines: Sequence[Mapping[str, Any]]
+) -> str | None:
+    """Where the release's row is not what its Analysis's last line wrote, or None."""
+    wrote = lines[-1]["to"] if lines else {}
+    drifted = [column for column in (*SCALE_COLUMNS, *N_COLUMNS)
+               if column in wrote and held.get(column, "") != wrote[column]]
+    if not drifted:
+        return None
+    column = drifted[0]
+    return (
+        f"{aid!r}: its {column} {held.get(column, '')!r} is not what the line it follows wrote "
+        f"({wrote[column]!r})"
+    )
+
+
 def to_measure(
     rows: Sequence[Mapping[str, str]], held: Sequence[Mapping[str, str]]
 ) -> list[str]:
-    """The Analyses whose basis reads their cells: every `divide_sd` and `correct_sd`, and a
-    `linear_0_1` of an Analysis declared standardised that no build divided."""
+    """The Analyses whose basis reads their cells: every `divide_sd`, `correct_sd` and
+    `undo_estimate`, and a `linear_0_1` of an Analysis declared standardised that no build
+    divided."""
     by_id = {row["analysis_id"]: row for row in held}
     return [row["analysis_id"] for row in rows if row["analysis_id"] in by_id and (
-        row["basis"] in (Basis.DIVIDE_SD.value, Basis.CORRECT_SD.value)
+        row["basis"] in (Basis.DIVIDE_SD.value, Basis.CORRECT_SD.value,
+                         Basis.UNDO_ESTIMATE.value)
         or (row["basis"] == Basis.LINEAR_0_1.value and _undivided(by_id[row["analysis_id"]])))]
 
 
@@ -422,21 +565,154 @@ def _judged(
 ) -> Rescale:
     _require_vocabulary(row)
     basis, target = Basis(row["basis"]), row["stored_effect_scale"]
+    _require_undo_estimate_columns(row, basis)
     unit = _source_unit(row, basis)
     evidence = _stored_n_evidence(row, basis)
+    resized = _resized(row, basis, held)
     _require_counts_agree(row, held)
     counts = {key: row[key] or held.get(key, "") for key in ("n_cases", "n_controls")}
     if target in _LOG_SCALES:
         _require_counts(counts, target)
     factor = _FACTOR[basis](target, held, counts, implied)
+    _require_undo(basis, row, held, implied, factor)
     panel = _flat_panel(basis, held, implied, panel)
-    before = {key: held.get(key, "") for key in SCALE_COLUMNS}
-    after = {**before, **counts, **_after(basis, target, factor, held, implied, unit)}
+    before = {key: held.get(key, "") for key in (*SCALE_COLUMNS, *resized)}
+    after = {**before, **counts, **_after(basis, target, factor, held, implied, unit), **resized}
     if after == before and factor == 1.0:
         raise ValueError("nothing to correct: neither its values nor its label would change")
     return Rescale(row["analysis_id"], index, basis, factor, before, after,
                    row["source"], row["reason"], implied, unit, evidence, row.get(TYPED_N, ""),
-                   panel)
+                   panel, row.get(NUMERIC_ARGUMENT, ""), row.get(BEYOND_TOLERANCE, ""),
+                   row.get(SAMPLE_SIZE_EVIDENCE, ""), row.get(FOLLOWS, ""))
+
+
+def _require_undo(
+    basis: Basis, row: Mapping[str, str], held: Mapping[str, str], implied: ImpliedSd | None,
+    factor: float,
+) -> None:
+    """An `undo_estimate` row's SD to undo, and its undone cells, judged (`_require_sd_to_undo`,
+    `_require_undone`); nothing for any other basis."""
+    if basis is Basis.UNDO_ESTIMATE:
+        _require_sd_to_undo(row, held)
+        _require_undone(row, implied, factor)
+
+
+def _require_undo_estimate_columns(row: Mapping[str, str], basis: Basis) -> None:
+    """The columns only an `undo_estimate` row states, refused on any other."""
+    if basis is Basis.UNDO_ESTIMATE:
+        return
+    for column in (SD_TO_UNDO, NUMERIC_ARGUMENT, BEYOND_TOLERANCE):
+        if row.get(column, ""):
+            raise ValueError(f"{column} is stated for undo_estimate only, not {basis.value}")
+
+
+def _resized(row: Mapping[str, str], basis: Basis, held: Mapping[str, str]) -> dict[str, str]:
+    """The N columns a row sets: its `sample_size`, the `completion_reference_n` that was the
+    same N where the release was completed, and its `sample_size_kind` where it states one;
+    none where it states no sample size. Refused for an Analysis whose N its cells keep, for
+    an N that is no whole number or that its evidence does not state, and for a `correct_sd`
+    row whose typed N is another: its SD is measured at the N it records."""
+    new, kind = row.get(NEW_SAMPLE_SIZE, ""), row.get(NEW_SAMPLE_SIZE_KIND, "")
+    if not new:
+        _require_no_n(row, basis)
+        return {}
+    _require_n_not_kept(held)
+    _require_stated_n(new, row.get(SAMPLE_SIZE_EVIDENCE, ""))
+    _require_kind(kind)
+    _require_typed_n_agrees(row, basis, new)
+    columns = {NEW_SAMPLE_SIZE: new, "sample_size_kind": kind}
+    if held.get(COMPLETION_REFERENCE_N, ""):
+        columns[COMPLETION_REFERENCE_N] = spell_reference_n(float(new))
+    return {key: value for key, value in columns.items() if value}
+
+
+def _require_no_n(row: Mapping[str, str], basis: Basis) -> None:
+    """A row that records no sample size states neither its evidence nor its kind, and is no
+    `sample_size_only` row, which records nothing else."""
+    for column in (SAMPLE_SIZE_EVIDENCE, NEW_SAMPLE_SIZE_KIND):
+        if row.get(column, ""):
+            raise ValueError(f"{column} is stated with a {NEW_SAMPLE_SIZE} only")
+    if basis is Basis.SAMPLE_SIZE_ONLY:
+        raise ValueError(f"sample_size_only needs the {NEW_SAMPLE_SIZE} to record")
+
+
+def _require_n_not_kept(held: Mapping[str, str]) -> None:
+    """An Analysis whose N its cells keep (`variant_level`) has no one N to record."""
+    scope = held.get("sample_size_scope", "")
+    if scope == SampleSizeScope.VARIANT_LEVEL.value:
+        raise ValueError(
+            f"its N is kept per variant (sample_size_scope {scope!r}): its cells hold it, and "
+            "the recorded total is not the N anything was measured or completed at"
+        )
+
+
+def _require_stated_n(new: str, evidence: str) -> None:
+    """A recorded N is a whole number of people that its evidence states as a number."""
+    if not _WHOLE.fullmatch(new):
+        raise ValueError(f"its {NEW_SAMPLE_SIZE} {new!r} is no whole number of people")
+    if not (evidence and _plain(evidence)):
+        raise ValueError(f"a {NEW_SAMPLE_SIZE} needs the {SAMPLE_SIZE_EVIDENCE}")
+    stated = sorted({int(found.replace(",", "")) for found in _STATED_NUMBER.findall(evidence)})
+    if int(new) not in stated:
+        raise ValueError(
+            f"its {NEW_SAMPLE_SIZE} {int(new):,} is not a number its {SAMPLE_SIZE_EVIDENCE} "
+            f"states ({', '.join(f'{n:,}' for n in stated) or 'none'})"
+        )
+
+
+def _require_kind(kind: str) -> None:
+    """A `sample_size_kind` a row states is one of the vocabulary's."""
+    kinds = sorted(member.value for member in SampleSizeKind)
+    if kind and kind not in kinds:
+        raise ValueError(f"its {NEW_SAMPLE_SIZE_KIND} {kind!r} is not one of {kinds}")
+
+
+def _require_typed_n_agrees(row: Mapping[str, str], basis: Basis, new: str) -> None:
+    """A `correct_sd` row's typed N is the N it records: its SD is measured at it."""
+    typed = row.get(TYPED_N, "")
+    if basis is Basis.CORRECT_SD and typed and typed != new:
+        raise ValueError(
+            f"correct_sd: its {TYPED_N} {typed} and its {NEW_SAMPLE_SIZE} {new} disagree: its SD "
+            "is measured at the N it records"
+        )
+
+
+def _require_sd_to_undo(row: Mapping[str, str], held: Mapping[str, str]) -> None:
+    """An `undo_estimate` row's `sd_to_undo` is the SD the release records dividing by: the
+    table states it, so a list kept from before a correction is refused rather than undone
+    by an SD the cells no longer carry (GCST90239655's 1.24335, which the correction of the
+    114 moved to 1.10438)."""
+    given = row.get(SD_TO_UNDO, "")
+    if not given:
+        raise ValueError(
+            f"undo_estimate needs the {SD_TO_UNDO}: the SD it undoes, as the release records it")
+    if _count(given) != _count(held.get("original_sd", "")):
+        raise ValueError(
+            f"undo_estimate: its {SD_TO_UNDO} {given} is not the release's original_sd "
+            f"{held.get('original_sd', '')}: the SD undone is the one its cells were divided by"
+        )
+
+
+def _require_undone(row: Mapping[str, str], implied: ImpliedSd | None, factor: float) -> None:
+    """An `undo_estimate` row's undone cells imply an SD within `UNDONE_WITHIN` of 1, at the
+    N the row ends with, or the row says why not (`beyond_tolerance`); a reason where none is
+    needed is refused too, so that the line records only what the cells call for."""
+    sd = _measured(implied, "undo_estimate") * factor
+    assert implied is not None
+    at = "at its recorded sample_size" if implied.n is None else (
+        f"at N {implied.n.min:,}" if implied.n.min == implied.n.max
+        else f"at N {implied.n.min:,} to {implied.n.max:,}")
+    off, beyond = abs(sd - 1.0), row.get(BEYOND_TOLERANCE, "")
+    if not off <= UNDONE_WITHIN and not beyond:
+        raise ValueError(
+            f"undo_estimate: undone, its cells imply an SD of {sd:.4g} {at}, {off:.0%} from 1 "
+            f"(more than {UNDONE_WITHIN:.0%}): {BEYOND_TOLERANCE} must say why"
+        )
+    if off <= UNDONE_WITHIN and beyond:
+        raise ValueError(
+            f"undo_estimate: undone, its cells imply an SD of {sd:.4g} {at}, within "
+            f"{UNDONE_WITHIN:.0%} of 1: {BEYOND_TOLERANCE} has nothing to explain"
+        )
 
 
 def _flat_panel(
@@ -478,11 +754,15 @@ def _require_flat(implied: ImpliedSd | None, panel: Mapping[str, str] | None) ->
 
 def _source_unit(row: Mapping[str, str], basis: Basis) -> str:
     """The unit a `divide_sd` row states its source measured the trait in; refused where it
-    is missing or says the trait was standardised, and on any other basis."""
+    is missing or says the trait was standardised, and on any basis but `undo_estimate`,
+    whose source's wording says the opposite (`_standardised_wording`)."""
     unit = row.get(SOURCE_UNIT, "")
+    if basis is Basis.UNDO_ESTIMATE:
+        return _standardised_wording(row, unit)
     if basis is not Basis.DIVIDE_SD:
         if unit:
-            raise ValueError(f"{SOURCE_UNIT} is stated for divide_sd only, not {basis.value}")
+            raise ValueError(
+                f"{SOURCE_UNIT} is stated for divide_sd or undo_estimate only, not {basis.value}")
         return ""
     if not unit:
         raise ValueError(
@@ -497,14 +777,50 @@ def _source_unit(row: Mapping[str, str], basis: Basis) -> str:
     return unit
 
 
+def _standardised_wording(row: Mapping[str, str], unit: str) -> str:
+    """What says an `undo_estimate` row's source was per SD: its own words (`source_unit`),
+    which must say so, or, where it has none, an argument from its numbers
+    (`numeric_argument`), which must state one (thirty of OGS-00011's rest on numbers alone:
+    the orchestrator's ruling of 29 December 2026). One or the other, recorded as given."""
+    argument = row.get(NUMERIC_ARGUMENT, "")
+    _require_one_way_in(unit, argument)
+    if unit and not _SAYS_STANDARDISED.search(unit):
+        raise ValueError(
+            f"undo_estimate: {SOURCE_UNIT} {unit!r} does not say the trait was standardised: "
+            "a trait in raw units is divided by its SD rightly")
+    if argument and not re.search(r"\d", argument):
+        raise ValueError(
+            f"undo_estimate: its {NUMERIC_ARGUMENT} {argument!r} states no number: an argument "
+            "from the source's numbers names them")
+    return unit
+
+
+def _require_one_way_in(unit: str, argument: str) -> None:
+    """An `undo_estimate` row states the source's words or an argument from its numbers: one
+    of them, in plain text."""
+    if unit and argument:
+        raise ValueError(
+            f"undo_estimate states one of {SOURCE_UNIT} and {NUMERIC_ARGUMENT}, not both: the "
+            "source's words, or an argument from its numbers where it has none")
+    if not (unit or argument):
+        raise ValueError(
+            f"undo_estimate needs the source's wording ({SOURCE_UNIT}) or a {NUMERIC_ARGUMENT} "
+            "that its effects were per SD: a build's estimate is undone on evidence only")
+    if not _plain(unit + argument):
+        raise ValueError("undo_estimate: its evidence holds a control character")
+
+
 def _after(
     basis: Basis, target: str, factor: float, held: Mapping[str, str],
     implied: ImpliedSd | None, unit: str,
 ) -> dict[str, str]:
-    """The scale columns a basis sets: a `correct_sd` row's SD and dispersion alone; any
-    other's what a build on ``target`` writes, a `divide_sd` row's estimate and unit too."""
+    """The scale columns a basis sets: a `correct_sd` row's SD and dispersion alone, and a
+    `sample_size_only` row's none; any other's what a build on ``target`` writes, a
+    `divide_sd` row's estimate and unit too."""
     if basis is Basis.CORRECT_SD:
         return _corrected_columns(factor, held, implied)
+    if basis is Basis.SAMPLE_SIZE_ONLY:
+        return {}
     columns = _scale_columns(target, held)
     if basis is Basis.DIVIDE_SD:
         columns.update(_estimated_columns(factor, implied), original_effect_scale=unit)
@@ -729,6 +1045,39 @@ def _label_only(
     return 1.0
 
 
+def _undo_estimate(
+    target: str, held: Mapping[str, str], _counts: Mapping[str, str], _implied: ImpliedSd | None
+) -> float:
+    """The SD a build estimated and divided an Analysis stored per SD by, undone: times it.
+    Refused for an Analysis no build divided by an estimate (one the source gave its SD for
+    is the study's own), and for a target other than `sd`: units as reported are another
+    scale, which this basis does not write."""
+    if target != StoredEffectScale.SD.value:
+        raise ValueError(f"undo_estimate gives sd only, not {target!r}")
+    method = held.get("original_sd_method", "")
+    scale = held.get("stored_effect_scale", "")
+    if scale != StoredEffectScale.SD.value or method not in _ESTIMATED:
+        raise ValueError(
+            f"undo_estimate: a {scale!r} Analysis with "
+            f"original_sd_method {method!r} was not divided by an estimated SD"
+        )
+    divided_by = _divided_by(held)
+    assert divided_by is not None
+    return divided_by
+
+
+def _sample_size_only(
+    target: str, held: Mapping[str, str], _counts: Mapping[str, str], _implied: ImpliedSd | None
+) -> float:
+    """1: no cell moves, and the scale stands, which the row's target must restate."""
+    scale = held.get("stored_effect_scale", "")
+    if target != scale:
+        raise ValueError(
+            f"sample_size_only keeps the scale: its stored_effect_scale is {scale!r}, not "
+            f"{target!r}")
+    return 1.0
+
+
 #: What the stored SE is multiplied by, for each basis, from the target scale, the release's
 #: own row, the counts and what its cells imply; ValueError where they contradict the basis.
 _FACTOR: Mapping[
@@ -739,6 +1088,8 @@ _FACTOR: Mapping[
     Basis.LABEL_ONLY: _label_only,
     Basis.DIVIDE_SD: _divide_sd,
     Basis.CORRECT_SD: _correct_sd,
+    Basis.UNDO_ESTIMATE: _undo_estimate,
+    Basis.SAMPLE_SIZE_ONLY: _sample_size_only,
 }
 
 
@@ -1197,8 +1548,11 @@ class RescaleRun:
             {"analysis_id": a.analysis_id, "basis": a.basis.value, "factor": a.factor,
              "from": dict(a.before), "to": dict(a.after),
              **_measurements(a.implied),
-             SOURCE_UNIT: a.source_unit or None,
-             STORED_N_EVIDENCE: a.stored_n_evidence or None, TYPED_N: a.typed_n or None}
+             **{key: value or None for key, value in (
+                 (SOURCE_UNIT, a.source_unit), (STORED_N_EVIDENCE, a.stored_n_evidence),
+                 (TYPED_N, a.typed_n), (NUMERIC_ARGUMENT, a.numeric_argument),
+                 (BEYOND_TOLERANCE, a.beyond_tolerance),
+                 (SAMPLE_SIZE_EVIDENCE, a.sample_size_evidence), (FOLLOWS, a.follows))}}
             for a in self.analyses
         ]
         return {**vars(self), "seconds": round(self.seconds, 3), "analyses": analyses}
@@ -1301,11 +1655,12 @@ def _planned(source: Path, target: Path, table: Path, n_workers: int = 1) -> _Pl
     release = open_store(source)
     lines = _recorded_lines(source, release.manifest.provenance.get(RECORD))
     held = read_analyses(release.analyses_path).rows
-    rows, done = read_table(table), {line["analysis_id"] for line in lines}
+    rows, history = read_table(table), _history(lines)
+    blocked = _blocked(rows, held, history)
     arrays = se_arrays(source)
     plans, faults = plan_rescales(
-        rows, held, done, *_measure(source, release.manifest.provenance, held, rows, done,
-                                    n_workers))
+        rows, held, history, *_measure(source, release.manifest.provenance, held, rows,
+                                       blocked, n_workers))
     faults += _beyond_the_bound(source, arrays, plans, n_workers)
     if faults:
         raise EffectRescaleRefusal("; ".join(faults))
@@ -1317,51 +1672,47 @@ def _planned(source: Path, target: Path, table: Path, n_workers: int = 1) -> _Pl
     return _Planned(RescaleRun(str(source), str(target), plans, arrays=listed), arrays, lines)
 
 
+def _blocked(
+    rows: Sequence[Mapping[str, str]], held: Sequence[Mapping[str, str]],
+    history: Mapping[str, Sequence[Mapping[str, Any]]],
+) -> set[str]:
+    """The Analyses whose row is refused before it is judged (`_unplannable`): not measured."""
+    by_id = {row["analysis_id"]: row for row in held}
+    return {row["analysis_id"] for row in rows if row["analysis_id"] not in by_id
+            or _history_fault(row["analysis_id"], row, by_id[row["analysis_id"]],
+                              history.get(row["analysis_id"], ())) is not None}
+
+
 def _measure(
     source: Path, provenance: Mapping[str, Any], held: Sequence[Mapping[str, str]],
-    rows: Sequence[Mapping[str, str]], done: set[str], n_workers: int,
+    rows: Sequence[Mapping[str, str]], blocked: set[str], n_workers: int,
 ) -> tuple[dict[str, ImpliedSd], dict[str, str], Mapping[str, str] | None]:
-    """The implied SD of each Analysis whose basis reads it (`to_measure`) and that was not
-    rescaled already, by its `sample_size`, or a `correct_sd` row's at each cell's own stored
-    N, in one read of a sample of the grid (`store.implied_sd`); for each that cannot be
-    measured, why (`_unmeasurable`), which is judged with every other row; and the panel
-    the release was completed on, whose frequencies an Analysis that reported none holds."""
-    correcting = _correcting(rows)
+    """The implied SD of each Analysis whose basis reads it (`to_measure`) and whose row its
+    history does not refuse (``blocked``), at the N it ends with, or a `correct_sd` or
+    `undo_estimate` row's at each cell's own stored N or one N typed, in one read of a
+    sample of the grid (`store.implied_sd`); for each that cannot be measured, why
+    (`_unmeasurable`), which is judged with every other row; and the panel the release was
+    completed on, whose frequencies an Analysis that reported none holds."""
     stored = _StoredN(grid_n_analyses(source), _opted_out(provenance), _panel(provenance))
-    sizes, unmeasured = _measurable([aid for aid in to_measure(rows, held) if aid not in done],
-                                    held, correcting, stored)
+    measuring = _measurable([aid for aid in to_measure(rows, held) if aid not in blocked],
+                            held, {row["analysis_id"]: row for row in rows}, stored)
+    sizes, unmeasured, own_n, typed = measuring
     if not sizes:
         return {}, unmeasured, stored.panel
-    own_n, typed = _by_n(sizes, held, correcting)
     try:
         found = measure_implied_sds(source, sizes, n_workers, own_n=own_n, typed_n=typed,
                                     maf_min=CORRECT_SD_MAF_MIN)
     except NoGrid as exc:  # each Analysis it would measure, named with the other faults
-        return {}, {**unmeasured, **{held[index]["analysis_id"]: exc.reason
-                                     for index in sizes}}, stored.panel
+        return {}, {**unmeasured, **_named(held, sizes, exc.reason)}, stored.panel
     except ImpliedSdRefusal as exc:
         raise EffectRescaleRefusal(str(exc)) from exc
     return ({held[index]["analysis_id"]: implied for index, implied in found.items()},
             unmeasured, stored.panel)
 
 
-def _correcting(rows: Sequence[Mapping[str, str]]) -> dict[str, Mapping[str, str]]:
-    """The Analyses a `correct_sd` row names, each with its row, which may type an N: each is
-    measured at its own stored N, or at the N typed for it."""
-    return {row["analysis_id"]: row for row in rows if row["basis"] == Basis.CORRECT_SD.value}
-
-
-def _by_n(
-    sizes: Mapping[int, float], held: Sequence[Mapping[str, str]],
-    correcting: Mapping[str, Mapping[str, str]],
-) -> tuple[list[int], dict[int, int]]:
-    """Of the Analyses measured, by `analysis_index`, those measured at their own stored N,
-    and those at the N typed for them, with it."""
-    given = {index: correcting.get(held[index]["analysis_id"], {}).get(TYPED_N, "")
-             for index in sizes}
-    typed = {index: int(n) for index, n in given.items() if n}
-    return [index for index in sizes
-            if held[index]["analysis_id"] in correcting and index not in typed], typed
+def _named(held: Sequence[Mapping[str, str]], indices: Iterable[int], why: str) -> dict[str, str]:
+    """One reason, by the id of each Analysis ``indices`` names."""
+    return {held[index]["analysis_id"]: why for index in indices}
 
 
 @dataclass(frozen=True)
@@ -1396,24 +1747,85 @@ def _opted_out(provenance: Mapping[str, Any]) -> dict[str, str]:
 
 def _measurable(
     ids: Sequence[str], held: Sequence[Mapping[str, str]],
-    correcting: Mapping[str, Mapping[str, str]] | None = None, stored: _StoredN | None = None,
-) -> tuple[dict[int, float], dict[str, str]]:
-    """The N of each of ``ids`` that can be measured, by `analysis_index`, and why each other
-    cannot; each of ``correcting`` (`correct_sd`, by its table row) at its own stored N, which
-    ``stored`` says whether the release keeps, or at the N its row types where it keeps none."""
+    given: Mapping[str, Mapping[str, str]], stored: _StoredN,
+) -> tuple[dict[int, float], dict[str, str], list[int], dict[int, int]]:
+    """Of ``ids``, by `analysis_index`: the N each that can be measured is measured at (the
+    N its table row, ``given``, ends with: a `correct_sd` row's recorded one), and why each
+    other cannot; those measured at each cell's own stored N, which ``stored`` says whether
+    the release keeps; and those at one N, with it. A `correct_sd` row is measured at its
+    own stored N, or at the N its row types where the release keeps none; an `undo_estimate`
+    row at its own stored N where the release keeps one, else at the N it ends with, each
+    above `CORRECT_SD_MAF_MIN` as the build's estimate at the right N would be."""
     by_id = {row["analysis_id"]: (index, row) for index, row in enumerate(held)}
-    correcting = correcting or {}
-    sizes, unmeasured = {}, {}
+    sizes, unmeasured, own, typed = {}, {}, [], {}
     for aid in ids:
-        index, row = by_id[aid]
-        why = _unmeasurable(row, panels_allowed=aid in correcting)
-        if why is None and aid in correcting:
-            why = _no_stored_n(index, row, stored or _StoredN(None, {}), correcting[aid])
-        if why is None:
-            sizes[index] = _sample_size(row)
-        else:
+        (index, row), mine = by_id[aid], given[aid]
+        correcting = mine["basis"] == Basis.CORRECT_SD.value
+        n = _sample_size(row) if correcting else _measuring_n(mine, row)
+        why = _why_unmeasurable(index, row, mine, stored, n)
+        if why is not None:
             unmeasured[aid] = why
-    return sizes, unmeasured
+            continue
+        sizes[index] = n
+        at = _measured_at(index, row, mine, stored, n)
+        if at is None:
+            own.append(index)
+        elif at:
+            typed[index] = at
+    return sizes, unmeasured, own, typed
+
+
+def _why_unmeasurable(
+    index: int, row: Mapping[str, str], given: Mapping[str, str], stored: _StoredN, n: float
+) -> str | None:
+    """Why an Analysis cannot be measured for its row (``given``) at ``n``, or None."""
+    basis = given["basis"]
+    why = _unmeasurable(row, n, panels_allowed=basis in (
+        Basis.CORRECT_SD.value, Basis.UNDO_ESTIMATE.value))
+    if why is None and basis == Basis.CORRECT_SD.value:
+        why = _no_stored_n(index, row, stored, given)
+    if why is None and basis == Basis.UNDO_ESTIMATE.value:
+        why = _interaction(row)
+    return why
+
+
+def _measured_at(
+    index: int, row: Mapping[str, str], given: Mapping[str, str], stored: _StoredN, n: float
+) -> int | None:
+    """How a measurable Analysis is measured: None at each cell's own stored N, a whole N at
+    that one N, or 0 at ``n`` with no frequency floor (a `divide_sd` or `linear_0_1` row's)."""
+    if given["basis"] == Basis.CORRECT_SD.value:
+        return int(given[TYPED_N]) if given.get(TYPED_N, "") else None
+    if given["basis"] != Basis.UNDO_ESTIMATE.value:
+        return 0
+    if _keeps_n(index, row, stored):
+        return None
+    return int(n) if float(n).is_integer() else 0
+
+
+def _measuring_n(given: Mapping[str, str], row: Mapping[str, str]) -> float:
+    """The N a row ends with: the whole `sample_size` it records, else the release's."""
+    new = given.get(NEW_SAMPLE_SIZE, "")
+    return float(new) if _WHOLE.fullmatch(new) else _sample_size(row)
+
+
+def _keeps_n(index: int, row: Mapping[str, str], stored: _StoredN) -> bool:
+    """Whether the release keeps an Analysis's N per variant: a column of its grid, not
+    opted out (ADR 0117 decision 6)."""
+    return row["analysis_id"] not in stored.opted_out and (
+        stored.grid is None or index in stored.grid)
+
+
+def _interaction(row: Mapping[str, str]) -> str | None:
+    """Why an Analysis's cells are no evidence of its trait's SD, or None: an interaction or
+    joint test, whose SE depends on how common the exposure is too."""
+    if _SAYS_INTERACTION.search(row.get("analysis_label", "")):
+        return (
+            f"its analysis_label {row.get('analysis_label', '')!r} names an interaction or "
+            "joint test: its SE depends on how common the exposure is too, so the SD its cells "
+            "imply is no evidence of the trait's"
+        )
+    return None
 
 
 def _no_stored_n(
@@ -1438,13 +1850,7 @@ def _no_stored_n(
             f"its {EAF_SOURCE} is {EafSource.REFERENCE_PANEL.value} and its original_sd_method "
             f"{method!r}: the release says its SD came from frequencies its cells do not hold"
         )
-    if _SAYS_INTERACTION.search(row.get("analysis_label", "")):
-        return (
-            f"its analysis_label {row.get('analysis_label', '')!r} names an interaction or "
-            "joint test: its SE depends on how common the exposure is too, so the SD its cells "
-            "imply is no evidence of the trait's"
-        )
-    return _no_n_to_measure_by(index, row, stored, given)
+    return _interaction(row) or _no_n_to_measure_by(index, row, stored, given)
 
 
 def _no_n_to_measure_by(
@@ -1568,17 +1974,20 @@ def _recorded_totals(row: Mapping[str, str]) -> list[tuple[str, float]]:
     return totals
 
 
-def _unmeasurable(row: Mapping[str, str], *, panels_allowed: bool = False) -> str | None:
-    """Why an Analysis's SD cannot be measured from its cells, or None: no usable N, or
-    frequencies that are a reference panel's, from which the build would estimate by
-    another tier (`estimated_from_reference_maf`) than the source-MAF one this records;
-    a `correct_sd` row's (``panels_allowed``) are judged by `_no_panel` instead."""
+def _unmeasurable(
+    row: Mapping[str, str], n: float | None = None, *, panels_allowed: bool = False
+) -> str | None:
+    """Why an Analysis's SD cannot be measured from its cells at ``n`` (its `sample_size`
+    by default), or None: no usable N, or frequencies that are a reference panel's, from
+    which the build would estimate by another tier (`estimated_from_reference_maf`) than
+    the source-MAF one this records; a `correct_sd` row's are judged by `_no_panel`
+    instead, and an `undo_estimate` row's undo the panel's estimate (``panels_allowed``)."""
     if not panels_allowed and _is_panels(row):
         return (
             f"its {EAF_SOURCE} is {EafSource.REFERENCE_PANEL.value}: its frequencies are a "
             "panel's, and an implied SD is measured from the source's own"
         )
-    if math.isnan(_sample_size(row)):
+    if math.isnan(_sample_size(row) if n is None else n):
         return (
             f"sample_size {row.get('sample_size', '')!r} gives no N to measure its implied SD by"
         )
@@ -1788,6 +2197,27 @@ def _unit_bytes(work: _Work, unit: Unit) -> int:
     return cells * (2 * array.itemsize + 32)
 
 
+def _write_rows(staged: Path, plans: Sequence[Rescale]) -> None:
+    """Each `analyses.tsv` of the staged copy given each planned Analysis's columns: the scale
+    columns, and an N column where a plan sets it and the table holds it
+    (`completion_reference_n` only in a completed release's, which every table carries)."""
+    by_id = {plan.analysis_id: plan.after for plan in plans}
+    resized = [column for column in N_COLUMNS if any(column in plan.after for plan in plans)]
+    for table in sorted(staged.rglob("analyses.tsv")):
+        rows = read_analyses(table).rows
+        held = [column for column in resized if column in rows[0]]
+        write_analysis_columns(table, _columns(rows, by_id, (*SCALE_COLUMNS, *held)))
+
+
+def _columns(
+    rows: Sequence[Mapping[str, str]], by_id: Mapping[str, Mapping[str, str]],
+    columns: Sequence[str],
+) -> dict[str, list[str]]:
+    """Each of ``columns`` down a table's rows: a planned Analysis's value, else the row's."""
+    return {column: [by_id.get(row["analysis_id"], row).get(column, row.get(column, ""))
+                     for row in rows] for column in columns}
+
+
 def _stamp(
     source: Path, staged: Path, plans: Sequence[Rescale], lines: Sequence[Mapping[str, Any]]
 ) -> str:
@@ -1796,13 +2226,7 @@ def _stamp(
     from opengwasdb.overview import refresh_overview_html
     from opengwasdb.store.fingerprint import release_fingerprint
 
-    by_id = {plan.analysis_id: plan.after for plan in plans}
-    for table in sorted(staged.rglob("analyses.tsv")):
-        rows = read_analyses(table).rows
-        write_analysis_columns(table, {
-            column: [by_id.get(row["analysis_id"], row).get(column, "") for row in rows]
-            for column in SCALE_COLUMNS
-        })
+    _write_rows(staged, plans)
     rows = read_analyses(staged / "analyses.tsv").rows
     now = datetime.now(UTC)
     store_id = json.loads((source / "manifest.json").read_text(encoding="utf-8"))["store_id"]
@@ -1860,7 +2284,35 @@ def record_faults(record: Any) -> list[str]:
     for i, line in enumerate(record["analyses"]):
         if not _is_line(line):
             faults.append(f"analyses[{i}] is {line!r:.160}, not a line {COMMAND} writes")
-    return faults
+    return faults or _chain_faults(record["analyses"])
+
+
+def _chain_faults(lines: Sequence[Mapping[str, Any]]) -> list[str]:
+    """Where an Analysis's lines do not chain: each later line must start from what the one
+    before it wrote, and one that rescaled its cells again must follow (`FOLLOWS`) the `at`
+    of the line before it, as the command allows a second factor only so; the first line,
+    and any line no factor of the Analysis's preceded, follows none."""
+    return [fault for aid, mine in _history(lines).items() for fault in _one_chain(aid, mine)]
+
+
+def _starts_from(line: Mapping[str, Any], before: Mapping[str, Any]) -> bool:
+    """Whether a line's `from` is what the line before it wrote, on the columns both hold."""
+    return all(line["from"][key] == before["to"][key]
+               for key in line["from"] if key in before["to"])
+
+
+def _one_chain(aid: str, mine: Sequence[Mapping[str, Any]]) -> Iterator[str]:
+    """Where one Analysis's lines, in order, do not chain (`_chain_faults`)."""
+    rescaled = False
+    for i, line in enumerate(mine):
+        before = mine[i - 1] if i else {"to": {}, "at": None}
+        wanted = before["at"] if rescaled and line["factor"] != 1.0 else None
+        if not _starts_from(line, before):
+            yield (f"{aid!r}: a line at {line['at']} does not start from what the line before "
+                   "it wrote")
+        if line.get(FOLLOWS) != wanted:
+            yield f"{aid!r}: a line at {line['at']} follows {line.get(FOLLOWS)!r}, not {wanted!r}"
+        rescaled = rescaled or line["factor"] != 1.0
 
 
 #: The keys a line holds beyond `LINE_KEYS`, by its basis: a `linear_0_1` line whose guard read
@@ -1875,7 +2327,15 @@ _EXTRA_KEYS: Mapping[str, frozenset[frozenset[str]]] = {
         frozenset({IMPLIED_KEY, IMPLIED_AT_KEY, IMPLIED_ALL_KEY, STORED_N_EVIDENCE}) | typed | panel
         for typed in (frozenset(), frozenset({TYPED_N}))
         for panel in (frozenset(), frozenset({PANEL_KEY, BANDS_KEY}))),
+    Basis.UNDO_ESTIMATE.value: frozenset(
+        frozenset({IMPLIED_KEY, said}) | beyond
+        for said in (SOURCE_UNIT, NUMERIC_ARGUMENT)
+        for beyond in (frozenset(), frozenset({BEYOND_TOLERANCE}))),
+    Basis.SAMPLE_SIZE_ONLY.value: frozenset({frozenset()}),
 }
+#: The keys any line may hold beside its basis's: the evidence for the N it records, and the
+#: line it follows (`_chain_faults` judges which).
+_ANY_LINE_KEYS = frozenset({SAMPLE_SIZE_EVIDENCE, FOLLOWS})
 
 
 def _is_line(line: Any) -> bool:
@@ -1890,16 +2350,57 @@ def _is_line(line: Any) -> bool:
     extra = frozenset(line) - LINE_KEYS
     if not _is_bare_line({key: value for key, value in line.items() if key not in extra}):
         return False
+    return _is_shaped(line, extra) and _measurements_agree(line) and _basis_agrees(line)
+
+
+def _is_shaped(line: Mapping[str, Any], extra: frozenset[str]) -> bool:
+    """A line's keys beyond `LINE_KEYS` are its basis's, each holding what it must, and it
+    carries its N's evidence exactly where its sides hold the N."""
     holds = _holds(line["basis"])
-    shaped = extra in _EXTRA_KEYS.get(line["basis"], frozenset({frozenset()})) and all(
-        holds[key](line[key]) for key in extra)
-    return shaped and _measurements_agree(line)
+    shaped = extra - _ANY_LINE_KEYS in _EXTRA_KEYS.get(line["basis"], frozenset({frozenset()}))
+    return (shaped and all(holds[key](line[key]) for key in extra)
+            and (SAMPLE_SIZE_EVIDENCE in line) == (NEW_SAMPLE_SIZE in line["to"]))
+
+
+def _basis_agrees(line: Mapping[str, Any]) -> bool:
+    """What a line's basis says of its factor and columns: an `undo_estimate` line multiplies
+    by the SD a build estimated, as it recorded it, and labels the Analysis declared
+    standardised; a `sample_size_only` line moves no cell and no scale column."""
+    agrees = _BASIS_AGREES.get(line["basis"])
+    return agrees is None or agrees(line)
+
+
+def _undo_agrees(line: Mapping[str, Any]) -> bool:
+    """An `undo_estimate` line's factor is the estimated SD its `from` records, and its `to`
+    what a build of a source per SD writes."""
+    was, now = line["from"], line["to"]
+    try:
+        divided_by = float(was["original_sd"])
+    except ValueError:
+        return False
+    return (line["factor"] == divided_by and was["original_sd_method"] in _ESTIMATED
+            and now["stored_effect_scale"] == StoredEffectScale.SD.value
+            and now["original_sd_method"] == OriginalSdMethod.DECLARED_STANDARDISED.value
+            and now["original_sd"] == "")
+
+
+def _sample_size_only_agrees(line: Mapping[str, Any]) -> bool:
+    """A `sample_size_only` line moves no cell and no scale column but the N's kind."""
+    was, now = line["from"], line["to"]
+    return line["factor"] == 1.0 and all(
+        now[key] == was[key] for key in SCALE_COLUMNS if key != "sample_size_kind")
+
+
+_BASIS_AGREES: Mapping[str, Callable[[Mapping[str, Any]], bool]] = {
+    Basis.UNDO_ESTIMATE.value: _undo_agrees,
+    Basis.SAMPLE_SIZE_ONLY.value: _sample_size_only_agrees,
+}
 
 
 def _holds(basis: str) -> Mapping[str, Callable[[Any], bool]]:
-    """What each extra key of a line of ``basis`` must hold: a `correct_sd` line's
-    `implied_sd` carries the N it was measured by."""
-    if basis == Basis.CORRECT_SD.value:
+    """What each extra key of a line of ``basis`` must hold: a `correct_sd` or
+    `undo_estimate` line's `implied_sd` carries the N it was measured by."""
+    if basis in (Basis.CORRECT_SD.value, Basis.UNDO_ESTIMATE.value):
         return {**_EXTRA_HOLDS, IMPLIED_KEY: _is_implied_at_own_n}
     return _EXTRA_HOLDS
 
@@ -1930,10 +2431,15 @@ def _is_bare_line(line: Any) -> bool:
     return isinstance(line, Mapping) and set(line) == LINE_KEYS and all((
         line["basis"] in _BASES,
         type(line["factor"]) is float and 0 < line["factor"] < math.inf,
-        *(isinstance(line[side], Mapping) and set(line[side]) == set(SCALE_COLUMNS)
-          for side in ("from", "to")),
+        _is_sides(line["from"], line["to"]),
         *(isinstance(line[key], str) and bool(line[key]) for key in _LINE_TEXT),
     ))
+
+
+def _is_sides(was: Any, now: Any) -> bool:
+    """A line's `from` and `to`: mappings of the same columns, one of `_SIDE_KEYS`."""
+    return (isinstance(was, Mapping) and isinstance(now, Mapping) and set(was) == set(now)
+            and set(was) in _SIDE_KEYS)
 
 
 def _is_implied(value: Any) -> bool:
@@ -2004,6 +2510,23 @@ def _flat(bands: Mapping[str, Any], implied: Mapping[str, Any]) -> bool:
         abs(band["sd"] / sd - 1.0) <= within for band in bands["bands"]))
 
 
+#: The columns a line's `from` and `to` hold, the same on both: the scale columns, and the N
+#: columns where its row recorded a sample size (`completion_reference_n` in a completed
+#: release's).
+_SIDE_KEYS = (set(SCALE_COLUMNS), {*SCALE_COLUMNS, NEW_SAMPLE_SIZE}, {*SCALE_COLUMNS, *N_COLUMNS})
+
+
+def _is_at(value: Any) -> bool:
+    """An `at` a line follows: a time as the command writes one."""
+    if not isinstance(value, str):
+        return False
+    try:
+        datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
 _EXTRA_HOLDS: Mapping[str, Callable[[Any], bool]] = {
     IMPLIED_KEY: _is_implied,
     IMPLIED_AT_KEY: _is_implied,
@@ -2013,6 +2536,10 @@ _EXTRA_HOLDS: Mapping[str, Callable[[Any], bool]] = {
     TYPED_N: lambda value: isinstance(value, str) and bool(_WHOLE.fullmatch(value)),
     PANEL_KEY: _is_panel,
     BANDS_KEY: _is_bands,
+    NUMERIC_ARGUMENT: lambda value: _is_unit(value) and bool(re.search(r"\d", value)),
+    BEYOND_TOLERANCE: _is_unit,
+    SAMPLE_SIZE_EVIDENCE: _is_unit,
+    FOLLOWS: _is_at,
 }
 
 

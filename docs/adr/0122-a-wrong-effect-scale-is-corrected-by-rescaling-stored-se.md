@@ -493,3 +493,76 @@ those of the 37 found sound, so `correct_sd` must work on a spliced Store.
 - An Analysis a splice added, its index after SOURCE's, is measured by its own column of the
   spliced Dense grid, and every SE it has, Dense, imputed and Overflow alike, takes the
   factor (`tests/test_effect_rescale.py`).
+
+## Amendment, 29 December 2026: an estimated SD undone, the recorded N, a second rescale
+
+### Context
+
+The owner approved undoing the build's division for 129 OGS-00011 studies whose effects
+were per SD at their source (opengwasdb-stores#643): a build had estimated an SD for each
+and divided by it, so each is stored per SD of an SD. Nineteen
+`analysis_level` studies record a sample size their papers contradict, and six of the
+129 (ieu-a-792 to 797) are among them. Some of the 129 were rescaled already (GCST90239655
+by `correct_sd`, whose listed SD of 1.24335 the correction of the 114 moved to 1.10438), and
+the command refused a second line for any Analysis. The fixed table headers could not hold
+the new columns. ieu-a-29 (above) has the same fault, but is not among the 129. The orchestrator's rulings of 29 December 2026 settle what follows; a new
+scale for effects in units as reported, and the interaction studies that need it, wait for
+the owner and are not part of this amendment.
+
+### Decision
+
+29. **`undo_estimate`**, a new basis, to `sd` only: the factor is the release's own
+    `original_sd`, for an Analysis labelled `sd` whose `original_sd_method` says a build
+    estimated it (`estimated_from_source_maf`, `estimated_from_reference_maf`,
+    `estimated_from_beta_distribution`); an SD the source gave is the study's, and is
+    refused. The row states the SD it undoes (`sd_to_undo`), refused unless it is the
+    release's, so a list kept from before a correction cannot undo an SD the cells no longer
+    carry. The columns become what a build of a source per SD writes: `declared_standardised`,
+    `original_sd` and its dispersion blank, `original_effect_scale` `sd`.
+30. **Evidence that it was per SD**: the source's wording (`source_unit`, which must say SD,
+    standardised, z-score, rank or normalised), or, where the paper has none, an argument from
+    its numbers (`numeric_argument`, which must state one), never both; thirty of the 129 rest
+    on numbers alone. The line records which.
+31. **A guard of 15%, with a stated reason beyond it.** The undone cells, measured above 10%
+    frequency at each cell's own N or at the one N the row ends with, must imply an SD within
+    `UNDONE_WITHIN` (0.15) of 1, or the row says why not (`beyond_tolerance`), which the line
+    records; a reason where none is needed is refused. 102 of the 129 are within it, 66
+    within 5%; a trio model's conditioning raises an SE without the effect being on another
+    scale (GCST90275192 implies 2.14). An interaction or joint test is refused, as decision
+    24 refuses it for `correct_sd`.
+32. **The recorded N on any row, and `sample_size_only`.** A row of an Analysis whose
+    `sample_size_scope` is not `variant_level` may record its `sample_size`, whole, stated in
+    its `sample_size_evidence`, and its `sample_size_kind`; `completion_reference_n` moves
+    with it where the release holds it. An `analysis_level` Analysis's imputed beta and SE
+    do not depend on its N, which cancels from both (`completion.precision`), so no cell
+    moves. The N is applied before the factor is judged: a row is measured at it, and a
+    `correct_sd` row's typed `n` must equal it. `sample_size_only`, factor 1, does only this,
+    and keeps the scale. One table carries both kinds of row, in one step.
+33. **A second rescale follows the line it names.** An Analysis whose cells a line rescaled
+    is refused, as before, unless its row names in `follows` the `at` of its last line; the
+    same table run again then names a line that is no longer last, and is refused as the
+    guard against a factor applied twice always refused it. The release's row must be what
+    that line wrote. A `sample_size_only` row moves no cell, so it is never a second
+    rescale. In the record each later line starts from the one before it, and carries
+    `follows` exactly where it rescales again; a splice keeps such a chain (`CHAINED_RECORDS`)
+    and refuses a broken one, by the record's own check.
+34. **A table's optional columns are named, not placed**: any of them, in any order, each
+    once; an unknown or repeated column is refused, naming it, and each is refused on a row
+    whose basis does not read it.
+
+### Considered options
+
+- **Leave the Stored Effect Scale blank beside a blank method** (spec §7: not standardised,
+  scale unknown). Rejected: the unit is known, a blank fails the registry contract
+  (`REQUIRED_COLUMNS`), and a rebuild's resolver takes a blank as `sd` and would divide again
+  (`resolve_manifest.py`).
+- **`label_only` to `sd`** after a manual SE edit. Rejected: it writes no factor, so the
+  record would not say what was multiplied.
+- **Rebuild the 129 and the 19 from their sources.** Rejected: OGS-00011 is repaired in place
+  (expensive Stores are repaired, not rebuilt), and the factor is exact.
+
+### Consequences
+
+- ieu-a-29 now has a basis that undoes its estimated SD; it is not among the 129 the owner
+  approved, so it stays uncorrected until a reviewed table lists it.
+- A record may name an Analysis more than once; every reader of it goes by `record_faults`.

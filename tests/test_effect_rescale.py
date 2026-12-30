@@ -126,6 +126,22 @@ def write_table(path: Path, rows: list[tuple[str, ...]]) -> Path:
     return path
 
 
+def write_named(path: Path, rows: list[dict[str, str]]) -> Path:
+    """The table with the columns its rows name, each once, in the order they first appear:
+    any of the optional columns, in any order (a table's columns are named, not placed)."""
+    columns = list(dict.fromkeys(key for row in rows for key in row))
+    lines = [columns, *([row.get(column, "") for column in columns] for row in rows)]
+    path.write_text("\n".join("\t".join(line) for line in lines) + "\n")
+    return path
+
+
+def named_row(analysis_id: str, basis: str, **columns: str) -> dict[str, str]:
+    """A row of the table by its columns' names: the core ones, then any optional one."""
+    return {"analysis_id": analysis_id, "basis": basis, "stored_effect_scale": "sd",
+            "n_cases": "", "n_controls": "", "source": "PMID 8", "reason": "reviewed",
+            **columns}
+
+
 @pytest.fixture(scope="module")
 def corrected(mistaken: Path, tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     root = tmp_path_factory.mktemp("corrected")
@@ -312,12 +328,27 @@ def test_an_analysis_is_rescaled_once(corrected: dict[str, Any], tmp_path: Path)
     (("b", "linear_0_1", "log_or", "100", "880", "s", "r"),
      "'b': n_controls 880 contradicts the release's 900"),
     (("a", "undo_sd", "log_or", "250", "750", "s", "r", "metres"),
-     "source_unit is stated for divide_sd only, not undo_sd"),
+     "source_unit is stated for divide_sd or undo_estimate only, not undo_sd"),
+    # `undo_estimate` undoes an SD a build estimated, of an Analysis stored per SD: `a`'s 4
+    # was the source's own, and `b` is log odds that nothing divided.
+    (named_row("a", "undo_estimate", sd_to_undo="4", source_unit="z-scores"),
+     "'a': undo_estimate: a 'sd' Analysis with original_sd_method 'source_provided' was not "
+     "divided by an estimated SD"),
+    (named_row("b", "undo_estimate", sd_to_undo="4", source_unit="z-scores"),
+     "'b': undo_estimate: a 'log_or' Analysis"),
+    (named_row("d", "undo_estimate", stored_effect_scale="log_or", n_cases="200",
+               n_controls="800", sd_to_undo="0.4", source_unit="z-scores"),
+     "'d': undo_estimate gives sd only"),
+    # `sample_size_only` records a sample size and moves no cell, so it keeps the scale.
+    (named_row("a", "sample_size_only"), "'a': sample_size_only needs the sample_size"),
+    (named_row("b", "sample_size_only", sample_size="900", sample_size_evidence="900 people"),
+     "'b': sample_size_only keeps the scale: its stored_effect_scale is 'log_or', not 'sd'"),
 ])  # fmt: skip
 def test_a_row_the_release_contradicts_is_refused_by_name(
-    mistaken: Path, tmp_path: Path, row: tuple[str, ...], message: str
+    mistaken: Path, tmp_path: Path, row: tuple[str, ...] | dict[str, str], message: str
 ) -> None:
-    table = write_table(tmp_path / "bad.tsv", [row])
+    table = (write_named(tmp_path / "bad.tsv", [row]) if isinstance(row, dict)
+             else write_table(tmp_path / "bad.tsv", [row]))
     with pytest.raises(EffectRescaleRefusal, match=message):
         rescale_effects(mistaken, table, into=tmp_path / "out")
     assert not (tmp_path / "out").exists()
@@ -328,6 +359,17 @@ def test_a_malformed_table_is_refused(mistaken: Path, tmp_path: Path) -> None:
     path.write_text("analysis_id\tfactor\na\t4\n")
     with pytest.raises(EffectRescaleRefusal, match="its columns are not"):
         rescale_effects(mistaken, path, plan_only=True)
+    # The optional columns are named, not placed: any of them, in any order, each once; a
+    # column the command does not know, or one named twice, is refused.
+    core = "\t".join(TABLE_COLUMNS)
+    for header, refused in ((f"{core}\tguess", "guess"), (f"{core}\tsource", "source")):
+        path.write_text(f"{header}\n" + "\t".join([*TABLE[0], ""]) + "\n")
+        with pytest.raises(EffectRescaleRefusal, match=rf"its columns are not .*: {refused}"):
+            rescale_effects(mistaken, path, plan_only=True)
+    reordered = write_named(path, [{"stored_n_evidence": "", "source_unit": "", "n": "",
+                                    **dict(zip(TABLE_COLUMNS, TABLE[0], strict=True))}])
+    (plan,) = rescale_effects(mistaken, reordered, plan_only=True).analyses
+    assert plan.factor == FACTORS["a"]
     with pytest.raises(EffectRescaleRefusal, match="names a more than once"):
         rescale_effects(mistaken, write_table(path, [TABLE[0], TABLE[0]]), plan_only=True)
     with pytest.raises(EffectRescaleRefusal, match="names no Analysis"):
@@ -1436,7 +1478,7 @@ def test_a_corrected_line_is_read_back_and_told_from_the_other_three(
      r"'p': correct_sd: stored_n_evidence 'n is the effective N' says"),
     ([("p", "correct_sd", "sd", "", "", "s", "r", "", "BOLT-LMM Neff")], "says"),
     ([("p", "correct_sd", "sd", "", "", "s", "r", "metres", EVIDENCE)],
-     "source_unit is stated for divide_sd only, not correct_sd"),
+     "source_unit is stated for divide_sd or undo_estimate only, not correct_sd"),
     ([("q", "undo_sd", "log_or", "1", "1", "s", "r", "", EVIDENCE)],
      "stored_n_evidence is stated for correct_sd only, not undo_sd"),
     ([("q", "correct_sd", "sd", "", "", "s", "r", "", EVIDENCE),
@@ -1866,3 +1908,346 @@ def test_the_stored_n_estimate_reads_each_window_once_with_its_n(
     assert implied["p"] is not None and implied["p"].n is not None
     assert implied["w"] is not None and implied["w"].n is None
     assert [a.implied for a in run.analyses] == [a.implied for a in unread.analyses]
+
+
+# ── undo_estimate: an effect per SD at its source, divided again by an estimate ──────────
+#
+# `stored_n` with `p` and `r` given an `original_sd` of 1.05, as a build that estimated it
+# wrote, though their effects were per SD at source (opengwasdb-stores#643, the 129):
+# - `r` holds one N of 5,000 throughout and records 20,000: at the recorded 20,000 its
+#   stored cells imply 1.0 above the frequency floor, so undone they imply 1.05, within 15%;
+# - `p` keeps its N per variant, 4,000 to 6,000: at its own N its cells imply 0.5, so undone
+#   they imply 0.525, which a row may undo only with a stated reason.
+
+UNDONE_SD = "1.05"
+PER_SD_UNIT = "residuals inverse-normal transformed before the model"
+NUMERIC_ARGUMENT = ("its file cannot be in mg/dL, with an SD of 1.05, and its effects match "
+                    "ieu-a-835's per SD to 2%")
+
+
+def undo_row(analysis_id: str, **columns: str) -> dict[str, str]:
+    return named_row(analysis_id, "undo_estimate", **{
+        "sd_to_undo": UNDONE_SD, "source_unit": PER_SD_UNIT, **columns})
+
+
+@pytest.fixture(scope="module")
+def per_sd(stored_n: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    release = copied(stored_n, tmp_path_factory.mktemp("per-sd"))
+    rows = read_analyses(release / "analyses.tsv").rows
+    write_analysis_columns(release / "analyses.tsv", {
+        "original_sd": [UNDONE_SD if r["analysis_id"] in "pr" else r["original_sd"]
+                        for r in rows]})
+    return release
+
+
+def test_undo_estimate_multiplies_by_the_releases_own_sd_and_declares_it_standardised(
+    per_sd: Path, tmp_path: Path
+) -> None:
+    """`r`'s SE is multiplied by the SD the release says it was divided by, exactly, and it
+    is labelled as a build of a source per SD writes it; its undone cells, measured at the
+    N it ends with (its recorded 20,000, typed), imply 1.05."""
+    run = rescale_effects(per_sd, write_named(tmp_path / "t.tsv", [undo_row("r")]),
+                          into=tmp_path / "fixed")
+    (plan,) = run.analyses
+    assert plan.factor == float(UNDONE_SD)
+    assert plan.implied is not None and plan.implied.n is not None
+    assert plan.implied.sd == pytest.approx(1.0, rel=3e-3)
+    assert plan.implied.n.as_dict() == {"min": 20000, "median": 20000.0, "max": 20000}
+    rows, was = _rows(tmp_path / "fixed"), _rows(per_sd)
+    assert rows["r"] == {**was["r"], "original_sd": "", "original_sd_dispersion": "",
+                         "original_sd_method": "declared_standardised",
+                         "original_effect_scale": "sd"}
+    for aid in N_SD:
+        old, new = query_store(per_sd).analysis(aid), query_store(tmp_path / "fixed").analysis(aid)
+        np.testing.assert_array_equal(new["z"], old["z"])
+        np.testing.assert_allclose(new["se"], old["se"] * (plan.factor if aid == "r" else 1.0),
+                                   rtol=2**-11 if aid == "r" else 0)
+        assert aid == "r" or rows[aid] == was[aid]
+    assert validate_store(tmp_path / "fixed").ok
+    record = _manifest(tmp_path / "fixed")["provenance"]["effect_rescale"]
+    assert effect_rescale.record_faults(record) == []
+    (line,) = record["analyses"]
+    assert set(line) - effect_rescale.LINE_KEYS == {"implied_sd", "source_unit"}
+    assert (line["from"]["original_sd"], line["source_unit"]) == (UNDONE_SD, PER_SD_UNIT)
+    unsaid = {k: v for k, v in line.items() if k != "source_unit"}
+    for broken in (unsaid, {**line, "numeric_argument": NUMERIC_ARGUMENT},
+                   {**line, "factor": 1.5}, {**line, "beyond_tolerance": ""},
+                   {**line, "implied_sd": {"sd": 1.0}},
+                   {**line, "to": {**line["to"], "original_sd_method": "binary_trait"}}):
+        assert effect_rescale.record_faults({**record, "analyses": [broken]}), broken
+
+
+def test_undo_estimate_takes_a_numeric_argument_or_a_reason_beyond_its_guard(
+    per_sd: Path, tmp_path: Path
+) -> None:
+    """Thirty of OGS-00011's rest on numbers alone, with no wording from the paper: the row
+    states its argument, and the line records it as such. `p` undone implies 0.525 at its
+    own N: undone only with the reason the row states, which the line records."""
+    table = write_named(tmp_path / "t.tsv", [
+        undo_row("r", source_unit="", numeric_argument=NUMERIC_ARGUMENT),
+        undo_row("p", beyond_tolerance="conditional on parental genotypes, which inflates SEs")])
+    rescale_effects(per_sd, table, into=tmp_path / "fixed")
+    record = _manifest(tmp_path / "fixed")["provenance"]["effect_rescale"]
+    assert effect_rescale.record_faults(record) == []
+    lines = {line["analysis_id"]: line for line in record["analyses"]}
+    assert set(lines["r"]) - effect_rescale.LINE_KEYS == {"implied_sd", "numeric_argument"}
+    assert lines["r"]["numeric_argument"] == NUMERIC_ARGUMENT
+    assert set(lines["p"]) - effect_rescale.LINE_KEYS == {
+        "implied_sd", "source_unit", "beyond_tolerance"}
+    assert lines["p"]["implied_sd"]["sd"] == pytest.approx(0.5, rel=3e-3)
+    assert 4000 <= lines["p"]["implied_sd"]["n"]["min"] < 4100, "at each cell's own N"
+    assert lines["p"]["implied_sd"]["n"]["max"] > 5900
+
+
+@pytest.mark.parametrize("row, message", [
+    # GCST90239655's listed SD (1.24335) was the release's before the correction of the 114,
+    # which moved it to 1.10438: the undo takes the release's own, and refuses another.
+    (undo_row("r", sd_to_undo="1.24335"),
+     r"'r': undo_estimate: its sd_to_undo 1.24335 is not the release's original_sd 1.05"),
+    (undo_row("r", sd_to_undo=""), r"'r': undo_estimate needs the sd_to_undo"),
+    (undo_row("r", source_unit=""),
+     r"'r': undo_estimate needs the source's wording \(source_unit\) or a numeric_argument"),
+    (undo_row("r", source_unit="mg/dL"),
+     r"'r': undo_estimate: source_unit 'mg/dL' does not say the trait was standardised"),
+    (undo_row("r", source_unit="", numeric_argument="its effects match a per-SD study's"),
+     r"'r': undo_estimate: its numeric_argument .* states no number"),
+    (undo_row("r", numeric_argument=NUMERIC_ARGUMENT),
+     r"'r': undo_estimate states one of source_unit and numeric_argument, not both"),
+    (undo_row("w"), r"'w': undo_estimate: a 'sd' Analysis with original_sd_method "
+                    r"'declared_standardised' was not divided by an estimated SD"),
+    (undo_row("p"), r"'p': undo_estimate: undone, its cells imply an SD of 0.52\d* at N 4,0\d\d "
+                    r"to [56],\d{3}, \d+% from 1 \(more than 15%\): beyond_tolerance must say why"),
+    # The N a row ends with is applied first: at 5,000, `r`'s undone cells imply 0.525.
+    (undo_row("r", sample_size="5000", sample_size_evidence="one n of 5,000 in its file"),
+     r"'r': undo_estimate: undone, its cells imply an SD of 0.52\d* at N 5,000"),
+    (undo_row("r", beyond_tolerance="a reason"),
+     r"'r': undo_estimate: undone, its cells imply an SD of 1.05\d* .* within 15% of 1: "
+     r"beyond_tolerance has nothing to explain"),
+    (named_row("p", "correct_sd", source_unit="", stored_n_evidence=EVIDENCE,
+               numeric_argument=NUMERIC_ARGUMENT),
+     "numeric_argument is stated for undo_estimate only, not correct_sd"),
+    (named_row("p", "correct_sd", stored_n_evidence=EVIDENCE, beyond_tolerance="why"),
+     "beyond_tolerance is stated for undo_estimate only, not correct_sd"),
+    (named_row("p", "correct_sd", stored_n_evidence=EVIDENCE, sd_to_undo="2.4"),
+     "sd_to_undo is stated for undo_estimate only, not correct_sd"),
+])  # fmt: skip
+def test_an_undo_estimate_row_its_release_contradicts_is_refused_by_name(
+    per_sd: Path, tmp_path: Path, row: dict[str, str], message: str
+) -> None:
+    with pytest.raises(EffectRescaleRefusal, match=message):
+        rescale_effects(per_sd, write_named(tmp_path / "t.tsv", [row]), plan_only=True)
+
+
+def test_undo_estimate_refuses_an_interaction(per_sd: Path, tmp_path: Path) -> None:
+    """An interaction's effect is not per SD of the trait, whatever its SE implies: its
+    units as reported are another scale's, not `undo_estimate` to `sd`'s."""
+    release = copied(per_sd, tmp_path)
+    rows = read_analyses(release / "analyses.tsv").rows
+    write_analysis_columns(release / "analyses.tsv", {"analysis_label": [
+        "Urate x BMI interaction" if r["analysis_id"] == "r" else r["analysis_label"]
+        for r in rows]})
+    with pytest.raises(EffectRescaleRefusal, match=r"'r': undo_estimate: its analysis_label "
+                       r"'Urate x BMI interaction' names an interaction or joint test"):
+        rescale_effects(release, write_named(tmp_path / "t.tsv", [undo_row("r")]),
+                        plan_only=True)
+
+
+# ── The recorded N: on any row, and alone by `sample_size_only` ───────────────────────────
+#
+# `hybrid_sample_size_study`'s Reference-Completed 0.4.0 Hybrid: `const` and `notn` are
+# `analysis_level`, their `completion_reference_n` their `sample_size` of 10,000; `vary`
+# keeps its N per variant, in its cells.
+
+N_EVIDENCE = "the paper's Table 1 gives 8,000"
+
+
+@pytest.fixture(scope="module")
+def completed_study(genome: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    from tests.hybrid_sample_size_study import _completed, build_study, write_study
+
+    root = tmp_path_factory.mktemp("completed-study")
+    built = root / "built"
+    built.mkdir()
+    return _completed(build_study(built, genome, write_study(built)), root, genome)
+
+
+def test_sample_size_only_moves_the_recorded_n_with_its_reference_n_and_no_cell(
+    completed_study: Path, tmp_path: Path
+) -> None:
+    """An `analysis_level` Analysis's imputed cells do not depend on its N (the reference N
+    cancels from their beta and SE), so only `sample_size` moves, and with it the
+    `completion_reference_n` a reader states an imputed row's `effective_n` from."""
+    rows, was = _rows(completed_study), None
+    assert {aid: (r["sample_size_scope"], r["completion_reference_n"]) for aid, r in rows.items()
+            if aid in ("const", "notn", "vary")} == {
+        "const": ("analysis_level", "10000"), "notn": ("analysis_level", "10000"),
+        "vary": ("variant_level", "3000")}, "fixture"
+    table = write_named(tmp_path / "t.tsv", [
+        named_row("const", "sample_size_only", sample_size="8000", sample_size_evidence=N_EVIDENCE),
+        named_row("notn", "sample_size_only", sample_size="8000", sample_size_kind="effective",
+                  sample_size_evidence="an effective size of 8,000, as its authors give it")])
+    run = rescale_effects(completed_study, table, into=tmp_path / "fixed")
+    assert [plan.factor for plan in run.analyses] == [1.0, 1.0]
+    rows, was = _rows(tmp_path / "fixed"), _rows(completed_study)
+    assert rows["const"] == {**was["const"], "sample_size": "8000",
+                             "completion_reference_n": "8000"}
+    assert rows["notn"] == {**was["notn"], "sample_size": "8000", "sample_size_kind": "effective",
+                            "completion_reference_n": "8000"}
+    assert all(rows[aid] == was[aid] for aid in rows if aid not in ("const", "notn"))
+
+    def files(release: Path) -> dict[str, bytes]:
+        return {p.relative_to(release).as_posix(): p.read_bytes()
+                for p in release.rglob("*") if p.is_file()}
+
+    old, new = files(completed_study), files(tmp_path / "fixed")
+    assert {name for name in old if old[name] != new.get(name)} <= {
+        ROOT_MANIFEST, DENSE_MANIFEST, "analyses.tsv", "overview.html"}, "no cell is written"
+    assert validate_store(tmp_path / "fixed").ok
+    record = _manifest(tmp_path / "fixed")["provenance"]["effect_rescale"]
+    assert effect_rescale.record_faults(record) == []
+    line = record["analyses"][0]
+    assert set(line) - effect_rescale.LINE_KEYS == {"sample_size_evidence"}
+    assert (line["from"]["sample_size"], line["to"]["completion_reference_n"]) == ("10000", "8000")
+    for broken in ({k: v for k, v in line.items() if k != "sample_size_evidence"},
+                   {**line, "factor": 2.0},
+                   {**line, "to": {**line["to"], "original_sd": "2"}},
+                   {**line, "from": {k: v for k, v in line["from"].items()
+                                     if k != "completion_reference_n"}}):
+        assert effect_rescale.record_faults({**record, "analyses": [broken]}), broken
+
+
+@pytest.mark.parametrize("row, message", [
+    (named_row("vary", "sample_size_only", sample_size="8000", sample_size_evidence=N_EVIDENCE),
+     r"'vary': its N is kept per variant \(sample_size_scope 'variant_level'\)"),
+    (named_row("const", "sample_size_only", sample_size="8,000", sample_size_evidence=N_EVIDENCE),
+     r"'const': its sample_size '8,000' is no whole number of people"),
+    (named_row("const", "sample_size_only", sample_size="8000"),
+     r"'const': a sample_size needs the sample_size_evidence"),
+    (named_row("const", "sample_size_only", sample_size="9000", sample_size_evidence=N_EVIDENCE),
+     r"'const': its sample_size 9,000 is not a number its sample_size_evidence states "
+     r"\(1, 8,000\)"),
+    (named_row("const", "sample_size_only", sample_size="10000",
+               sample_size_evidence="10,000 people"), r"'const': .*nothing to correct"),
+    (named_row("const", "sample_size_only", sample_size_evidence=N_EVIDENCE),
+     r"'const': sample_size_evidence is stated with a sample_size only"),
+    (named_row("const", "sample_size_only", sample_size_kind="effective"),
+     r"'const': sample_size_kind is stated with a sample_size only"),
+    (named_row("const", "sample_size_only", sample_size="8000", sample_size_evidence=N_EVIDENCE,
+               sample_size_kind="guess"),
+     r"'const': its sample_size_kind 'guess' is not one"),
+])  # fmt: skip
+def test_a_sample_size_row_the_release_contradicts_is_refused_by_name(
+    completed_study: Path, tmp_path: Path, row: dict[str, str], message: str
+) -> None:
+    with pytest.raises(EffectRescaleRefusal, match=message):
+        rescale_effects(completed_study, write_named(tmp_path / "t.tsv", [row]), plan_only=True)
+
+
+def test_correct_sd_at_the_n_its_row_records(stored_n: Path, tmp_path: Path) -> None:
+    """A recorded total above the file's own N (#643 issuecomment-8200609879's seven): one
+    row measures the SD at the typed N and records it as the study's; the two must agree."""
+    evidence = "one n of 5,000 in its file, against a recorded total of 20,000"
+    row = named_row("r", "correct_sd", stored_n_evidence=evidence, n="5000", sample_size="5000",
+                    sample_size_evidence=evidence)
+    (plan,) = rescale_effects(stored_n, write_named(tmp_path / "t.tsv", [row]),
+                              plan_only=True).analyses
+    assert plan.factor == pytest.approx(2.0, rel=3e-3)
+    assert plan.after["sample_size"] == "5000" and plan.before["sample_size"] == "20000"
+    with pytest.raises(EffectRescaleRefusal,
+                       match=r"'r': correct_sd: its n 5000 and its sample_size 6000 disagree"):
+        rescale_effects(stored_n, write_named(tmp_path / "t.tsv", [
+            {**row, "sample_size": "6000",
+             "sample_size_evidence": evidence + "; 6,000 in Table 1"}]), plan_only=True)
+
+
+# ── A second rescale of an Analysis: it follows the line it names ─────────────────────────
+
+
+def test_a_second_rescale_follows_the_last_line_it_names(
+    n_typed: dict[str, Any], tmp_path: Path
+) -> None:
+    """`r` was corrected by `correct_sd`; undoing its SD now is a second rescale, which the
+    row allows by naming the line it follows (its `at`), still `r`'s last. A run of the same
+    table again then refuses, as the guard against a factor applied twice always did."""
+    release = n_typed["path"]
+    (first,) = [line for line in _manifest(release)["provenance"]["effect_rescale"]["analyses"]
+                if line["analysis_id"] == "r"]
+    held = _rows(release)["r"]["original_sd"]
+    undo = undo_row("r", sd_to_undo=held, beyond_tolerance="the file's N is 5,000, so 2.4")
+    # An N alone moves no cell, so it is never a second rescale and names no line.
+    rescale_effects(release, write_named(tmp_path / "n.tsv", [named_row(
+        "r", "sample_size_only", sample_size="5000",
+        sample_size_evidence="one n of 5,000 in its file")]), plan_only=True)
+    for row, refused in (
+        (undo, "'r' was rescaled already"),
+        ({**undo, "follows": "2026-12-29T00:00:00+00:00"},
+         r"'r': follows '2026-12-29T00:00:00\+00:00', not the at of its last line"),
+        ({**undo_row("u", sd_to_undo="2.4"), "follows": first["at"]},
+         r"'u': follows .* but no line records its cells rescaled"),
+    ):
+        with pytest.raises(EffectRescaleRefusal, match=refused):
+            rescale_effects(release, write_named(tmp_path / "t.tsv", [row]), plan_only=True)
+    table = write_named(tmp_path / "t.tsv", [{**undo, "follows": first["at"]}])
+    rescale_effects(release, table, into=tmp_path / "fixed")
+    record = _manifest(tmp_path / "fixed")["provenance"]["effect_rescale"]
+    assert effect_rescale.record_faults(record) == []
+    lines = [line for line in record["analyses"] if line["analysis_id"] == "r"]
+    assert [line["basis"] for line in lines] == ["correct_sd", "undo_estimate"]
+    assert lines[1]["follows"] == first["at"] and lines[1]["from"] == first["to"]
+    assert lines[1]["factor"] == float(held)
+    old, new = query_store(release).analysis("r"), query_store(tmp_path / "fixed").analysis("r")
+    np.testing.assert_allclose(new["se"], old["se"] * float(held), rtol=2**-11)
+    with pytest.raises(EffectRescaleRefusal, match=r"'r': follows .* not the at of its last"):
+        rescale_effects(tmp_path / "fixed", table, plan_only=True)
+    for broken in ([first, {k: v for k, v in lines[1].items() if k != "follows"}],
+                   [first, {**lines[1], "follows": "2026-12-29T00:00:00+00:00"}],
+                   [first, {**lines[1], "from": {**lines[1]["from"], "original_sd": "9"}}],
+                   [{**first, "follows": lines[1]["at"]}, lines[1]]):
+        others = [line for line in record["analyses"] if line["analysis_id"] != "r"]
+        assert effect_rescale.record_faults({**record, "analyses": [*others, *broken]}), broken
+
+
+def test_a_second_rescale_of_a_release_its_last_line_does_not_describe_is_refused(
+    n_typed: dict[str, Any], tmp_path: Path
+) -> None:
+    """The factor follows from the release's own row: one that is not what its last line
+    wrote (edited since) is refused, rather than undone by an SD nothing records."""
+    release = copied(n_typed["path"], tmp_path)
+    (first,) = [line for line in _manifest(release)["provenance"]["effect_rescale"]["analyses"]
+                if line["analysis_id"] == "r"]
+    rows = read_analyses(release / "analyses.tsv").rows
+    write_analysis_columns(release / "analyses.tsv", {"original_sd": [
+        "1.3" if r["analysis_id"] == "r" else r["original_sd"] for r in rows]})
+    row = {**undo_row("r", sd_to_undo="1.3", beyond_tolerance="why"), "follows": first["at"]}
+    with pytest.raises(EffectRescaleRefusal, match=r"'r': its original_sd '1.3' is not what "
+                       r"the line it follows wrote \('1.2\d*'\)"):
+        rescale_effects(release, write_named(tmp_path / "t.tsv", [row]), plan_only=True)
+
+
+def test_a_splice_keeps_an_analysis_s_chained_lines_and_refuses_a_broken_chain(
+    n_typed: dict[str, Any], tmp_path: Path
+) -> None:
+    """A splice holds a record to its writer: one line per Analysis, or a chain whose each
+    later line follows the one before."""
+    from opengwasdb.splice.add import (
+        AddRefused,
+        ProvenanceManifest,
+        ProvenanceSide,
+        refuse_unsupported_provenance,
+    )
+
+    release = n_typed["path"]
+    (first,) = [line for line in _manifest(release)["provenance"]["effect_rescale"]["analyses"]
+                if line["analysis_id"] == "r"]
+    held = _rows(release)["r"]["original_sd"]
+    table = write_named(tmp_path / "t.tsv", [{**undo_row(
+        "r", sd_to_undo=held, beyond_tolerance="why"), "follows": first["at"]}])
+    rescale_effects(release, table, into=tmp_path / "fixed")
+    record = _manifest(tmp_path / "fixed")["provenance"]["effect_rescale"]
+    side = ProvenanceSide("SOURCE", tuple(sorted(N_SD)), adding=True)
+    refuse_unsupported_provenance({"effect_rescale": record}, side,
+                                  ProvenanceManifest(ROOT_MANIFEST, "0.4.0"))
+    unchained = [{k: v for k, v in line.items() if k != "follows"} for line in record["analyses"]]
+    with pytest.raises(AddRefused, match="effect_rescale"):
+        refuse_unsupported_provenance({"effect_rescale": {**record, "analyses": unchained}}, side,
+                                      ProvenanceManifest(ROOT_MANIFEST, "0.4.0"))

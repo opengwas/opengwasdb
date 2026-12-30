@@ -1033,6 +1033,11 @@ SPARSE_RECORDS: tuple[tuple[str, ...], ...] = (
     (effect_rescale.RECORD, "analyses"),
 )
 
+#: The keyed lists whose writer may name an Analysis again, each later record following the
+#: one before it: `rescale-effects`' second rescale of an Analysis names the line it follows
+#: (ADR 0122), and its own `record_faults` holds the chain, not one record per Analysis.
+CHAINED_RECORDS = ((effect_rescale.RECORD, "analyses"),)
+
 #: The blocks whose lists are indexed by `analysis_index`, not keyed by id.
 INDEXED_RECORDS = (("completion", "se_out_of_range"), ("completion", "crossover_overwritten"))
 
@@ -1455,7 +1460,7 @@ def _keyed_faults(value: Any, at: _At, check: _Check) -> Iterator[str]:
         yield f"provenance {at.named}: items {rows[:5]} are not records keyed by analysis_id"
         return
     yield from _id_faults(at.named, [row["analysis_id"] for row in value], check,
-                          one_each=at.path[-1])
+                          one_each=None if at.path in CHAINED_RECORDS else at.path[-1])
 
 
 def _policy_faults(value: Any, at: _At, check: _Check) -> Iterator[str]:
