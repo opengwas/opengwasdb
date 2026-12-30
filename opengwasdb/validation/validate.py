@@ -52,6 +52,7 @@ from opengwasdb.validation.rules import encoding as encoding_rules
 from opengwasdb.validation.rules import floors as floor_rules
 from opengwasdb.validation.rules import hybrid as hybrid_rules
 from opengwasdb.validation.rules import layout as layout_rules
+from opengwasdb.validation.rules import palindrome_strand as palindrome_strand_rules
 from opengwasdb.validation.rules import release as release_rules
 from opengwasdb.validation.rules import rho as rho_rules
 from opengwasdb.validation.rules import sample_size as sample_size_rules
@@ -269,6 +270,7 @@ _BEFORE_FIDELITY: tuple[Rule, ...] = (
     *association_rules.EAF_RULES,
     *floor_rules.RULES,
     *z_plausibility_rules.RULES,
+    *palindrome_strand_rules.RULES,
     *empty_analyses_rules.RULES,
     *side_table_rules.RULES,
     *se_exact_rules.FOLDS,

@@ -18,7 +18,7 @@ Three lessons shaped the set:
 | --- | --- | --- | --- | --- |
 | Frequency against a reference | Positive correlation | Frequency reported for the other allele | Whether the effect belongs to that allele | Automatic |
 | Signs of linked variants | Almost no pairs disagree | Effects on the wrong allele in part of the file | A study reversed throughout | Script, by hand |
-| A/T and C/G variants where genome builds change strand | Under 5% fit the other allele | Effect and frequency on the wrong allele after a lift between builds | Frequencies near 0.5, and borrowed frequencies | Script, by hand |
+| A/T and C/G variants where genome builds change strand | Under 5% fit the other allele | Effect and frequency on the wrong allele after a lift between builds | Frequencies near 0.5, and borrowed frequencies | Automatic |
 | Share of minor alleles with a positive effect | About 0.5 | A statistic with no sign | Which direction is right | Script, by hand |
 | Correlation with other studies of the trait | Positive | A study reversed throughout, duplicates, swapped files | Traits nobody else has studied | Judgement |
 | Implied trait SD | The value its scale predicts | Wrong effect scale | A scale that happens to give a similar SD | Automatic |
@@ -68,7 +68,7 @@ These are the studies with their own frequencies and at least 20 such variants. 
 
 **When the frequencies are borrowed.** A panel's frequency is right for its allele whatever the effect says, so this check always passes. Use the signs of linked variants instead: pair each A/T or C/G variant with a nearby variant of another kind. That found 471 more studies in OGS-00011. As a test of the method, it was run on 2,059 studies already flagged by their frequencies, and it agreed on 2,015.
 
-**How to correct it.** Reverse the effect, and the frequency too if it is the study's own. Judge each variant, not each study: some variants in these stretches are right in nearly every file, and in 79 studies between 10% and 50% are reversed. The published Stores have not been corrected yet ([issue 367](https://github.com/opengwas/opengwasdb/issues/367)).
+**How to correct it.** Reverse the effect, and the frequency too if it is the study's own. Judge each variant, not each study: some variants in these stretches are right in nearly every file, and in 79 studies between 10% and 50% are reversed. The reader now does this from the variants nearby and the study's own frequencies as it reads a file ([ADR 0127](./adr/0127-a-harmonised-file-is-read-on-the-forward-strand.md)), and `validate` runs the frequency check. The published Stores have not been corrected yet ([issue 367](https://github.com/opengwas/opengwasdb/issues/367)).
 
 ### Share of minor alleles with a positive effect
 
@@ -95,7 +95,7 @@ Harmonised GWAS Catalog files carry a code saying what was done to each row. Cod
 - a beta is reversed and the frequency is changed, but a z-score is left as it was;
 - a value in the odds ratio column is inverted, even when the column really holds betas.
 
-Older files keep the study's original alleles in the main columns and put the harmonised ones in columns starting `hm_`. Codes 12 and 13 mean the original alleles are on the reverse strand, and code 9 means the strand of an A/T or C/G variant couldn't be settled. OpenGWASDB reads the main columns without using these codes, which has two effects:
+Older files keep the study's original alleles in the main columns and put the harmonised ones in columns starting `hm_`. Codes 12 and 13 mean the original alleles are on the reverse strand, and code 9 means the strand of an A/T or C/G variant couldn't be settled. Until 30 December 2026 OpenGWASDB read the main columns without using these codes, which had two effects on the published Stores:
 
 - **Lost variants.** Rows with codes 12 and 13 don't match the reference and are dropped: a median of 5,821 rows (all rows dropped for that reason) in each of 728 studies in OGS-00011. Four studies lost over 40% of their rows.
 - **Wrong direction.** Rows with code 9 are kept. In GCST003043, GCST003044, GCST003045 and GCST003900, about half of the A/T and C/G variants tested on chromosomes 20 to 22 are reversed.

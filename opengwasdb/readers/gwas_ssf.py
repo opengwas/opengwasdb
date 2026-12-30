@@ -67,14 +67,13 @@ resolve them.
 from __future__ import annotations
 
 import csv
-import gzip
 import io
 import logging
 import math
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import IO, Protocol, cast
+from typing import IO, Protocol
 
 import numpy as np
 import pandas as pd
@@ -106,6 +105,7 @@ from opengwasdb.readers.interface import (
     parse_imputation_score,
 )
 from opengwasdb.readers.rows import ReaderBatch, stream_batches
+from opengwasdb.readers.ssf_strand import open_file, stranded
 from opengwasdb.readers.tabular import (
     DEFAULT_CHUNK_ROWS,
     DeclaredReference,
@@ -166,13 +166,19 @@ from opengwasdb.variants.rsid import normalise_rsid
 #: position and keeps it only where dbSNP names the CPRA that position forms, and
 #: the rsid the row carries, if any, is dbSNP's for it (#542, owner 1 Dec 2026).
 #: OGS-00011's 731 such files hold 4,360,634 code-14, 53,177,527 code-15 and
-#: 11,123 code-16 rows; the main-column layout held none in 30. The palindrome
-#: codes 9, 17 and 18 place their row and are kept.
+#: 11,123 code-16 rows; the main-column layout held none in 30.
+#:
+#: In either layout codes 9, 17 and 18 are A/T and C/G SNVs whose strand the harmoniser
+#: could not tell. The rows' strands are settled before any is read (`_strand_settled`),
+#: which leaves one of these codes only on a row whose strand nothing tells, and it is
+#: dropped as `hm_unplaced` too (ADR 0127).
+_UNSTRANDED = frozenset({b"9", b"17", b"18"})
 MAIN_COLUMNS_REFERENCE = DeclaredReference(
-    column=b"hm_code", codes=frozenset({b"10", b"11"}), fault=HmCodeIndel
+    column=b"hm_code", codes=frozenset({b"10", b"11"}), fault=HmCodeIndel, unstranded=_UNSTRANDED
 )
 HM_COLUMNS_REFERENCE = DeclaredReference(
-    column=b"hm_code", fault=HmColumnsIndel, unplaced=frozenset({b"14", b"15", b"16"})
+    column=b"hm_code", fault=HmColumnsIndel, unplaced=frozenset({b"14", b"15", b"16"}),
+    unstranded=_UNSTRANDED,
 )
 UNHARMONISED_REFERENCE = DeclaredReference(fault=UnharmonisedIndel)
 _HM_ALLELE_COLUMNS = ("hm_other_allele", "hm_effect_allele")
@@ -542,22 +548,20 @@ def _validated_score_column(fieldnames: Sequence[str] | None, name: str | None) 
     return name
 
 
-def _gunzipped(path: str | Path) -> bool:
-    """Whether a file is read through gzip: only `.gz` is (`.bgz` is not), for
-    every way this reader opens one."""
-    return str(path).endswith(".gz")
+def _strand_settled(path: SourcePath) -> SourcePath:
+    """``path`` as its rows are read: a harmonised file with every SNV on the forward
+    strand (`ssf_strand`, ADR 0127), anything else as it is."""
+    return path if isinstance(path, TabularSource) else stranded(path) or path
+
+
+def _open_binary(path: SourcePath) -> IO[bytes]:
+    """One source's bytes: a file's by `open_file`'s rule, a translated source's own."""
+    return path.open_binary() if isinstance(path, TabularSource) else open_file(path)
 
 
 def _open_text(path: SourcePath) -> IO[str]:
-    """One source as text: a file by its own opener rule, a translated source as UTF-8.
-
-    The file rule is unchanged by issue #281 -- only `.gz` is gunzipped here --
-    so a file read by name gives exactly what it always gave.
-    """
-    if isinstance(path, TabularSource):
-        return io.TextIOWrapper(path.open_binary(), encoding="utf-8", newline="")
-    opener = gzip.open if _gunzipped(path) else open
-    return opener(path, "rt", encoding="utf-8", newline="")
+    """`_open_binary` as UTF-8 text, for `csv`."""
+    return io.TextIOWrapper(_open_binary(path), encoding="utf-8", newline="")
 
 
 def _iter_rows(
@@ -580,7 +584,7 @@ def _iter_rows(
     ``flag_unplaced`` yields a row its harmoniser placed nowhere, flagged, rather
     than drop it (`DeclaredReference.flagged`, #542).
     """
-    with _open_text(path) as fh:
+    with _open_text(_strand_settled(path)) as fh:
         reader = csv.DictReader(fh, delimiter="\t")
         source = effect_source or resolve_effect_source(reader.fieldnames or ())
         sample_size_column = _sample_size_column(
@@ -665,7 +669,7 @@ def _ssf_layout_reference(header: Sequence[str], source: object) -> DeclaredRefe
 
 def _iter_variants(path: SourcePath, *, flag_unplaced: bool = False) -> Iterator[SourceVariant]:
     yield from stream_projected_variants(
-        path,
+        _strand_settled(path),
         replace(VARIANT_COLUMNS, reference=_declaration(path, flag_unplaced=flag_unplaced)),
     )
 
@@ -827,13 +831,6 @@ class _Format:
         )
 
 
-def _open_binary(path: SourcePath) -> IO[bytes]:
-    """One source's bytes, opened as `_open_text` opens it: only `.gz` is gunzipped."""
-    if isinstance(path, TabularSource):
-        return path.open_binary()
-    return cast(IO[bytes], gzip.open(path, "rb") if _gunzipped(path) else open(path, "rb"))
-
-
 def _association_batches(
     path: SourcePath,
     source: EffectSource,
@@ -860,7 +857,7 @@ def _association_batches(
         )
         return fmt, refusal
 
-    with _open_binary(path) as fh:
+    with _open_binary(_strand_settled(path)) as fh:
         # GWAS Catalog files end every line in CR LF, which `csv` reads as plain.
         yield from columnar.association_batches(fh, path, tally, scale, start, crlf=True)
 
@@ -879,9 +876,9 @@ class _Block:
     #: whether the raw alleles differ in length once stripped (`_kept_by_code`).
     declared: np.ndarray
     raw_indel: np.ndarray
-    #: Per row: whether its harmoniser placed it nowhere, which only the per-row
-    #: reader names (`HmUnplaced`, #410).
-    unplaced: np.ndarray
+    #: Per row: whether its harmoniser placed it nowhere or its strand is unknown, which
+    #: only the per-row reader names (`HmUnplaced`, #410, ADR 0127).
+    refused: np.ndarray
     effect: np.ndarray | None
     fallback: np.ndarray | None
     se: np.ndarray | None
@@ -919,20 +916,20 @@ class _Block:
             identity,
             _declared(frame, hm, fmt.declaration),
             _raw_indel(identity.ref, identity.alt),
-            _unplaced(frame, hm, fmt.declaration),
+            _refused(frame, hm, fmt.declaration),
             **arrays,
             by_name=by_name,
         )
 
     def decided(self) -> np.ndarray:
         """The rows the columns decide: every identity rule passed, an indel only
-        where the row declares its reference, no row its harmoniser placed nowhere,
+        where the row declares its reference, no row its harmoniser code refuses,
         and every number read as the per-row reader reads it."""
         if any(values is None for values in self._numbers()):
             return np.zeros(len(self.identity), dtype=bool)
         indel = columnar.is_indel(self.identity.ref, self.identity.alt)
         decided: np.ndarray = (
-            self.identity.valid() & (~indel | self.declared) & ~self.unplaced
+            self.identity.valid() & (~indel | self.declared) & ~self.refused
         )
         return decided
 
@@ -1148,11 +1145,11 @@ def _declared(frame: pd.DataFrame, hm: int | None, declaration: DeclaredReferenc
     return _by_code(frame, hm, declaration.of_cell)
 
 
-def _unplaced(frame: pd.DataFrame, hm: int | None, declaration: DeclaredReference) -> np.ndarray:
-    """Per row: whether its harmoniser placed it nowhere (`DeclaredReference.unplaced`)."""
-    if not declaration.unplaced:
+def _refused(frame: pd.DataFrame, hm: int | None, declaration: DeclaredReference) -> np.ndarray:
+    """Per row: whether its harmoniser code names no variant (`DeclaredReference.refused`)."""
+    if not declaration.refused:
         return np.zeros(len(frame), dtype=bool)
-    return _by_code(frame, hm, declaration.unplaced_cell)
+    return _by_code(frame, hm, declaration.refused_cell)
 
 
 def _by_code(
@@ -1321,7 +1318,8 @@ class GwasSsfReader:
         """
         require_z_score_usable(self.path, self.effect_source, self.stored_effect_scale)
         yield from stream_projected_metrics(
-            self.path, self._metrics_columns, score_column=self.imputation_score_column
+            _strand_settled(self.path), self._metrics_columns,
+            score_column=self.imputation_score_column,
         )
 
     def stream_metric_chunks(self) -> Iterator[MetricsChunk]:
@@ -1334,7 +1332,7 @@ class GwasSsfReader:
         """
         require_z_score_usable(self.path, self.effect_source, self.stored_effect_scale)
         yield from stream_projected_metric_chunks(
-            self.path,
+            _strand_settled(self.path),
             self._metrics_columns,
             chunk_rows=self.chunk_rows,
             score_column=self.imputation_score_column,
