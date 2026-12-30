@@ -45,8 +45,11 @@ beta is an interaction, when a trait's SD is unknown, or when the effects come f
   is the manifest producer's.
 - A joint test's P is not beta/SE. `effect_consistency_reason=joint_test_p_value` already says
   so per Analysis, so no label repeats it.
-- `rescale-effects` moves nothing into or out of `source_units` yet, and cannot set the new
-  labels on a published Store. That is the next change.
+- A published Store is relabelled by `rescale-effects` (ADR 0122, spec §21.4), not rebuilt. Any
+  of its rows may state labels, and `labels_only` sets them alone, moving no cell. `undo_sd`
+  and `label_only` may give `source_units`. Nothing takes an Analysis out of `source_units`:
+  that needs an SD, and none is known. Unknown case counts are said (`unknown`), never left
+  blank, so a count somebody forgot is still refused.
 - `resolve-analyses` needs no change: a `source_units` row declares `unavailable`, for which it
   estimates no SD.
 

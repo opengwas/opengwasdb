@@ -3373,7 +3373,10 @@ def rescale_effects_command(
     basis gives, correct its scale columns, and swap the staged copy in. Beta follows, being z
     times SE; Z, P, EAF and stored N do not change. Any row of an `analysis_level` Analysis may
     record its `sample_size` (and `completion_reference_n`) with evidence that states it, and
-    `sample_size_only` does nothing else. A `divide_sd` row, and a `linear_0_1` row declared
+    `sample_size_only` does nothing else. Any other row may state the effect labels of spec
+    §7b, and `labels_only` does nothing else; `undo_sd` and `label_only` may give
+    `source_units`, or a log scale whose case counts are `unknown`. A `divide_sd` row, and a
+    `linear_0_1` row declared
     standardised, are measured first: the SD the Analysis's own observed cells imply. An
     `undo_estimate` row multiplies by the SD a build estimated and divided an Analysis per SD
     by, on the source's wording or a numeric argument, its undone cells implying an SD within

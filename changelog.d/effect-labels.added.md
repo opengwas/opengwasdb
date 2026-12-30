@@ -9,4 +9,4 @@
   its `sample_size_kind` is stated and is not `case_control`. Builds refuse, and `validate`
   reports (`analyses.effect_labels`), labels that contradict each other or the scale. The
   columns are additive: `format_version` does not move, and a manifest without them builds the
-  Store it built before. `rescale-effects` does not set them yet.
+  Store it built before.
