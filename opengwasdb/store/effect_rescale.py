@@ -79,10 +79,12 @@ from opengwasdb.model.analyses import (
     spell_reference_n,
     write_analysis_columns,
 )
+from opengwasdb.model.effect_labels import EFFECT_LABEL_COLUMNS, EFFECT_TYPE, EFFECT_UNIT
 from opengwasdb.model.enums import (
     EAF_SOURCE,
     SD_RESCALING_METHODS,
     EafSource,
+    EffectType,
     OriginalSdMethod,
     SampleSizeKind,
     SampleSizeScope,
@@ -92,6 +94,14 @@ from opengwasdb.model.enums import (
 from opengwasdb.store import release_edit
 from opengwasdb.store.arrays import open_group_for_write, require_whole_shard_write
 from opengwasdb.store.convert import installed_commit, manifest_paths
+from opengwasdb.store.effect_relabel import (
+    COUNT_COLUMNS,
+    labels_after,
+    line_labels_agree,
+    require_coherent,
+    says_counts_unknown,
+    sides_labels,
+)
 from opengwasdb.store.implied_sd import (
     FREQUENCY_BANDS,
     ImpliedSd,
@@ -137,7 +147,8 @@ class EffectRescaleRefusal(Exception):
 class Basis(StrEnum):
     """Why an Analysis's stored scale is wrong, which fixes its factor."""
 
-    #: A log odds or log hazard effect the build divided by `original_sd`: times that SD.
+    #: A log odds or log hazard effect the build divided by `original_sd`, or one whose
+    #: trait's SD is not known, back to its `source_units` (ADR 0128): times that SD.
     UNDO_SD = "undo_sd"
     #: The effect of a linear model on a 0/1 outcome, on the outcome's own scale before any
     #: `original_sd` the build divided by: that SD undone, times ``1 / (k (1 - k))`` with
@@ -167,6 +178,9 @@ class Basis(StrEnum):
     UNDO_ESTIMATE = "undo_estimate"
     #: Only the recorded sample size is wrong: no cell moves (1), and the scale stands.
     SAMPLE_SIZE_ONLY = "sample_size_only"
+    #: Only the effect labels are wrong or missing (ADR 0128): no cell moves (1), and the
+    #: scale stands.
+    LABELS_ONLY = "labels_only"
 
 
 _BASES = frozenset(basis.value for basis in Basis)
@@ -263,7 +277,7 @@ SAMPLE_SIZE_KIND = "sample_size_kind"
 FOLLOWS = "follows"
 OPTIONAL_COLUMNS = (
     SOURCE_UNIT, STORED_N_EVIDENCE, TYPED_N, SD_TO_UNDO, NUMERIC_ARGUMENT, BEYOND_TOLERANCE,
-    SAMPLE_SIZE, SAMPLE_SIZE_EVIDENCE, SAMPLE_SIZE_KIND, FOLLOWS,
+    SAMPLE_SIZE, SAMPLE_SIZE_EVIDENCE, SAMPLE_SIZE_KIND, FOLLOWS, *EFFECT_LABEL_COLUMNS,
 )  # fmt: skip
 _WHOLE = re.compile(r"[1-9][0-9]*")
 #: A whole number as evidence states one: with or without thousands separators, never a
@@ -525,7 +539,10 @@ def _follow_fault(
 
 
 #: The bases whose factor is 1 by definition: a row of one is never a second rescale.
-_MOVES_NO_CELL = frozenset({Basis.LABEL_ONLY.value, Basis.SAMPLE_SIZE_ONLY.value})
+_MOVES_NO_CELL = frozenset(
+    {Basis.LABEL_ONLY.value, Basis.SAMPLE_SIZE_ONLY.value, Basis.LABELS_ONLY.value})
+#: The bases whose row's scale and counts stand.
+_KEEPS_SCALE = frozenset({Basis.SAMPLE_SIZE_ONLY, Basis.LABELS_ONLY})
 
 
 def _rescaled(lines: Iterable[Mapping[str, Any]]) -> bool:
@@ -546,7 +563,7 @@ def _drift_fault(
     wrote: dict[str, str] = {}
     for line in lines:  # each column as the last line that wrote it left it
         wrote.update(line["to"])
-    drifted = [column for column in (*SCALE_COLUMNS, *N_COLUMNS)
+    drifted = [column for column in (*SCALE_COLUMNS, *N_COLUMNS, *EFFECT_LABEL_COLUMNS)
                if column in wrote and held.get(column, "") != wrote[column]]
     if not drifted:
         return None
@@ -580,28 +597,59 @@ def _judged(
     panel: Mapping[str, str] | None = None,
 ) -> Rescale:
     _require_vocabulary(row)
-    if held.get("stored_effect_scale", "") == StoredEffectScale.SOURCE_UNITS.value:
-        raise ValueError("no basis takes an Analysis out of source_units, whose SD is not known")
     basis, target = Basis(row["basis"]), row["stored_effect_scale"]
     _require_undo_estimate_columns(row, basis)
     unit = _source_unit(row, basis)
     evidence = _stored_n_evidence(row, basis)
     resized = _resized(row, basis, held)
-    _require_counts_agree(row, held)
-    counts = {key: row[key] or held.get(key, "") for key in ("n_cases", "n_controls")}
-    if target in _LOG_SCALES:
-        _require_counts(counts, target)
+    labels = _relabelled(row, basis, held)
+    counts = _counts(row, basis, held, target)
     factor = _FACTOR[basis](target, held, counts, implied)
     _require_undo(basis, row, held, implied, factor)
     panel = _flat_panel(basis, held, implied, panel)
-    before = {key: held.get(key, "") for key in (*SCALE_COLUMNS, *resized)}
-    after = {**before, **counts, **_after(basis, target, factor, held, implied, unit), **resized}
+    before = {key: held.get(key, "") for key in (*SCALE_COLUMNS, *resized, *labels)}
+    ended = {**held, **counts, **labels}
+    after = {**before, **counts, **labels,
+             **_after(basis, target, factor, ended, implied, unit), **resized}
+    require_coherent(held, after, uncounted=target in _LOG_SCALES and not any(counts.values()))
     if after == before and factor == 1.0:
         raise ValueError("nothing to correct: neither its values nor its label would change")
     return Rescale(row["analysis_id"], index, basis, factor, before, after,
                    row["source"], row["reason"], implied, unit, evidence, row.get(TYPED_N, ""),
                    panel, row.get(NUMERIC_ARGUMENT, ""), row.get(BEYOND_TOLERANCE, ""),
                    row.get(SAMPLE_SIZE_EVIDENCE, ""), row.get(FOLLOWS, ""))
+
+
+def _relabelled(
+    row: Mapping[str, str], basis: Basis, held: Mapping[str, str]
+) -> dict[str, str]:
+    """The effect labels a row leaves its Analysis with (`labels_after`); refused where a
+    `labels_only` row states none and where a `sample_size_only` row states one, and where a
+    row would take an Analysis out of `source_units`."""
+    leaving = held.get("stored_effect_scale", "") == StoredEffectScale.SOURCE_UNITS.value
+    if leaving and basis not in _KEEPS_SCALE:
+        raise ValueError("no basis takes an Analysis out of source_units, whose SD is not known")
+    labels = labels_after(row, held)
+    if basis is Basis.LABELS_ONLY and not labels:
+        raise ValueError(f"labels_only needs one of {', '.join(EFFECT_LABEL_COLUMNS)} to set")
+    if basis is Basis.SAMPLE_SIZE_ONLY and labels:
+        raise ValueError("sample_size_only sets no effect label: labels_only does, and may "
+                         f"record a {SAMPLE_SIZE} too")
+    return labels
+
+
+def _counts(
+    row: Mapping[str, str], basis: Basis, held: Mapping[str, str], target: str
+) -> dict[str, str]:
+    """The case and control counts a row leaves its Analysis with. A log scale needs both,
+    unless the row says they are not known (`says_counts_unknown`) or keeps the scale."""
+    _require_counts_agree(row, held)
+    if says_counts_unknown(row, target, allowed=basis in (Basis.UNDO_SD, Basis.LABEL_ONLY)):
+        return dict.fromkeys(COUNT_COLUMNS, "")
+    counts = {key: row[key] or held.get(key, "") for key in COUNT_COLUMNS}
+    if target in _LOG_SCALES and basis not in _KEEPS_SCALE:
+        _require_counts(counts, target)
+    return counts
 
 
 def _require_undo(
@@ -833,11 +881,11 @@ def _after(
     implied: ImpliedSd | None, unit: str,
 ) -> dict[str, str]:
     """The scale columns a basis sets: a `correct_sd` row's SD and dispersion alone, and a
-    `sample_size_only` row's none; any other's what a build on ``target`` writes, a
+    `sample_size_only` or `labels_only` row's none; any other's what a build on ``target`` writes, a
     `divide_sd` row's estimate and unit too."""
     if basis is Basis.CORRECT_SD:
         return _corrected_columns(factor, held, implied)
-    if basis is Basis.SAMPLE_SIZE_ONLY:
+    if basis in _KEEPS_SCALE:
         return {}
     columns = _scale_columns(target, held)
     if basis is Basis.DIVIDE_SD:
@@ -875,7 +923,7 @@ def _require_counts_agree(row: Mapping[str, str], held: Mapping[str, str]) -> No
     """A count the table gives equals the one the release holds, where it holds one: the
     factor of a log scale rests on them, and a table that restates them otherwise would
     change it (OGS-00009's heart attack, 8,554 cases where the release holds 10,693: 24%)."""
-    for key in ("n_cases", "n_controls"):
+    for key in COUNT_COLUMNS:
         given, stored = row[key], held.get(key, "").strip()
         if given and stored and _count(given) != _count(stored):
             raise ValueError(
@@ -896,8 +944,6 @@ def _require_vocabulary(row: Mapping[str, str]) -> None:
         raise ValueError(f"basis {row['basis']!r} is none of {sorted(_BASES)}")
     if row["stored_effect_scale"] not in {scale.value for scale in StoredEffectScale}:
         raise ValueError(f"stored_effect_scale {row['stored_effect_scale']!r} is not a scale")
-    if row["stored_effect_scale"] == StoredEffectScale.SOURCE_UNITS.value:
-        raise ValueError("no basis puts an Analysis in source_units, which needs its effect_unit")
     if not (row["source"] and row["reason"]):
         raise ValueError("a correction states its source and its reason")
 
@@ -911,8 +957,8 @@ def _require_counts(counts: Mapping[str, str], target: str) -> None:
 def _undo_sd(
     target: str, held: Mapping[str, str], _counts: Mapping[str, str], _implied: ImpliedSd | None
 ) -> float:
-    if target not in _LOG_SCALES:
-        raise ValueError(f"undo_sd gives log odds or a log hazard, not {target!r}")
+    if target not in (*_LOG_SCALES, StoredEffectScale.SOURCE_UNITS.value):
+        raise ValueError(f"undo_sd gives log odds, a log hazard or source units, not {target!r}")
     divided_by = _divided_by(held)
     if divided_by is None:
         raise ValueError(
@@ -1059,9 +1105,14 @@ def _estimated_columns(factor: float, implied: ImpliedSd | None) -> dict[str, st
 
 
 def _label_only(
-    _target: str, _held: Mapping[str, str], _counts: Mapping[str, str],
+    target: str, held: Mapping[str, str], _counts: Mapping[str, str],
     _implied: ImpliedSd | None,
 ) -> float:
+    """1; refused for `source_units` where a build divided: those numbers are per SD."""
+    if target == StoredEffectScale.SOURCE_UNITS.value and _divided_by(held) is not None:
+        raise ValueError(
+            f"label_only: its SE was divided by {_divided_by(held):g}, so it is not in its "
+            "source's units: undo_sd gives those")
     return 1.0
 
 
@@ -1086,21 +1137,29 @@ def _undo_estimate(
     return divided_by
 
 
-def _sample_size_only(
-    target: str, held: Mapping[str, str], counts: Mapping[str, str], _implied: ImpliedSd | None
-) -> float:
-    """1: no cell moves, and the scale and the counts stand, which the row must restate."""
-    scale = held.get("stored_effect_scale", "")
-    if target != scale:
-        raise ValueError(
-            f"sample_size_only keeps the scale: its stored_effect_scale is {scale!r}, not "
-            f"{target!r}")
-    for key in ("n_cases", "n_controls"):
-        if counts[key] != held.get(key, ""):
+def _keeps_scale(
+    basis: Basis,
+) -> Callable[[str, Mapping[str, str], Mapping[str, str], ImpliedSd | None], float]:
+    """The factor of a basis that moves no cell: 1. The scale and the counts stand, which the
+    row must restate."""
+
+    def factor(
+        target: str, held: Mapping[str, str], counts: Mapping[str, str],
+        _implied: ImpliedSd | None,
+    ) -> float:
+        scale = held.get("stored_effect_scale", "")
+        if target != scale:
             raise ValueError(
-                f"sample_size_only keeps the counts: the release holds {key} "
-                f"{held.get(key, '')!r}, not {counts[key]!r}")
-    return 1.0
+                f"{basis.value} keeps the scale: its stored_effect_scale is {scale!r}, not "
+                f"{target!r}")
+        for key in COUNT_COLUMNS:
+            if counts[key] != held.get(key, ""):
+                raise ValueError(
+                    f"{basis.value} keeps the counts: the release holds {key} "
+                    f"{held.get(key, '')!r}, not {counts[key]!r}")
+        return 1.0
+
+    return factor
 
 
 #: What the stored SE is multiplied by, for each basis, from the target scale, the release's
@@ -1114,7 +1173,8 @@ _FACTOR: Mapping[
     Basis.DIVIDE_SD: _divide_sd,
     Basis.CORRECT_SD: _correct_sd,
     Basis.UNDO_ESTIMATE: _undo_estimate,
-    Basis.SAMPLE_SIZE_ONLY: _sample_size_only,
+    Basis.SAMPLE_SIZE_ONLY: _keeps_scale(Basis.SAMPLE_SIZE_ONLY),
+    Basis.LABELS_ONLY: _keeps_scale(Basis.LABELS_ONLY),
 }
 
 
@@ -1134,7 +1194,9 @@ def _divided_by(held: Mapping[str, str]) -> float | None:
 
 def _scale_columns(target: str, held: Mapping[str, str]) -> dict[str, str]:
     """The scale columns a build would have written for ``target``: a log scale has no
-    phenotype SD, and SD Units that nothing divided arrived so."""
+    phenotype SD, SD Units that nothing divided arrived so, and source units are a trait's
+    whose SD is not known, in the `effect_unit` ``held`` then has. A log scale's sample size
+    is of cases and controls where their counts are known."""
     columns = {
         "stored_effect_scale": target, "original_effect_scale": target,
         "original_sd": "", "original_sd_dispersion": "",
@@ -1142,7 +1204,11 @@ def _scale_columns(target: str, held: Mapping[str, str]) -> dict[str, str]:
     }  # fmt: skip
     if target == StoredEffectScale.SD.value:
         return {**columns, "original_sd_method": OriginalSdMethod.DECLARED_STANDARDISED.value}
-    if held.get("sample_size_kind", "") in ("", SampleSizeKind.TOTAL.value):
+    if target == StoredEffectScale.SOURCE_UNITS.value:
+        return {**columns, "original_effect_scale": held.get(EFFECT_UNIT, ""),
+                "original_sd_method": OriginalSdMethod.UNAVAILABLE.value}
+    counted = any(held.get(key, "") for key in COUNT_COLUMNS)
+    if counted and held.get("sample_size_kind", "") in ("", SampleSizeKind.TOTAL.value):
         columns["sample_size_kind"] = SampleSizeKind.CASE_CONTROL.value
     return columns
 
@@ -1868,7 +1934,13 @@ def _keeps_n(index: int, row: Mapping[str, str], stored: _StoredN) -> bool:
 
 def _interaction(row: Mapping[str, str]) -> str | None:
     """Why an Analysis's cells are no evidence of its trait's SD, or None: an interaction or
-    joint test, whose SE depends on how common the exposure is too."""
+    joint test, by its `effect_type` or its label, whose SE depends on how common the
+    exposure is too."""
+    if row.get(EFFECT_TYPE, "") not in ("", EffectType.ADDITIVE.value):
+        return (
+            f"its {EFFECT_TYPE} is {row[EFFECT_TYPE]!r}: its SE depends on how common the "
+            "exposure is too, so the SD its cells imply is no evidence of the trait's"
+        )
     if _SAYS_INTERACTION.search(row.get("analysis_label", "")):
         return (
             f"its analysis_label {row.get('analysis_label', '')!r} names an interaction or "
@@ -2250,13 +2322,19 @@ def _unit_bytes(work: _Work, unit: Unit) -> int:
 def _write_rows(staged: Path, plans: Sequence[Rescale]) -> None:
     """Each `analyses.tsv` of the staged copy given each planned Analysis's columns: the scale
     columns, and an N column where a plan sets it and the table holds it
-    (`completion_reference_n` only in a completed release's, which every table carries)."""
+    (`completion_reference_n` only in a completed release's, which every table carries), and
+    the effect labels where a plan sets one, blank for every Analysis that has none."""
     by_id = {plan.analysis_id: plan.after for plan in plans}
-    resized = [column for column in N_COLUMNS if any(column in plan.after for plan in plans)]
+    resized, labels = _planned_of(plans, N_COLUMNS), _planned_of(plans, EFFECT_LABEL_COLUMNS)
     for table in sorted(staged.rglob("analyses.tsv")):
         rows = read_analyses(table).rows
         held = [column for column in resized if column in rows[0]]
-        write_analysis_columns(table, _columns(rows, by_id, (*SCALE_COLUMNS, *held)))
+        write_analysis_columns(table, _columns(rows, by_id, (*SCALE_COLUMNS, *held, *labels)))
+
+
+def _planned_of(plans: Sequence[Rescale], columns: Sequence[str]) -> list[str]:
+    """Those of ``columns`` that some plan sets."""
+    return [column for column in columns if any(column in plan.after for plan in plans)]
 
 
 def _columns(
@@ -2290,7 +2368,7 @@ def _stamp(
         "n_analyses_before": len(rows),
         "n_analyses_after": len(rows),
         "source_record": None,
-        "reason": f"effect scale corrected for {len(plans)} Analyses",
+        "reason": _lineage_reason(plans),
         "tool": COMMAND,
         "opengwasdb_version": __version__,
         "opengwasdb_git_hash": installed_commit(),
@@ -2315,6 +2393,12 @@ def _stamp(
         )
     refresh_overview_html(staged, read_analyses(staged / "analyses.tsv"))
     return release_id
+
+
+def _lineage_reason(plans: Sequence[Rescale]) -> str:
+    labelled = sum(plan.basis is Basis.LABELS_ONLY for plan in plans)
+    said = ((len(plans) - labelled, "effect scale corrected"), (labelled, "effect labels set"))
+    return "; ".join(f"{what} for {n} Analyses" for n, what in said if n)
 
 
 def _subset_holders(release: Path) -> list[Path]:
@@ -2416,9 +2500,12 @@ def _is_shaped(line: Mapping[str, Any], extra: frozenset[str]) -> bool:
 def _basis_agrees(line: Mapping[str, Any]) -> bool:
     """What a line's basis says of its factor and columns: an `undo_estimate` line multiplies
     by the SD a build estimated, as it recorded it, and labels the Analysis declared
-    standardised; a `sample_size_only` line moves no cell and no scale column."""
+    standardised; a `sample_size_only` or `labels_only` line moves no cell and no scale
+    column; and any line's labels agree (`line_labels_agree`)."""
     agrees = _BASIS_AGREES.get(line["basis"])
-    return agrees is None or agrees(line)
+    return (agrees is None or agrees(line)) and line_labels_agree(
+        line, only=line["basis"] == Basis.LABELS_ONLY.value,
+        never=line["basis"] == Basis.SAMPLE_SIZE_ONLY.value)
 
 
 def _undo_agrees(line: Mapping[str, Any]) -> bool:
@@ -2435,8 +2522,9 @@ def _undo_agrees(line: Mapping[str, Any]) -> bool:
             and now["original_sd"] == "")
 
 
-def _sample_size_only_agrees(line: Mapping[str, Any]) -> bool:
-    """A `sample_size_only` line moves no cell and no scale column but the N's kind."""
+def _keeps_scale_agrees(line: Mapping[str, Any]) -> bool:
+    """A `sample_size_only` or `labels_only` line moves no cell and no scale column but
+    the N's kind."""
     was, now = line["from"], line["to"]
     return line["factor"] == 1.0 and all(
         now[key] == was[key] for key in SCALE_COLUMNS if key != "sample_size_kind")
@@ -2444,7 +2532,8 @@ def _sample_size_only_agrees(line: Mapping[str, Any]) -> bool:
 
 _BASIS_AGREES: Mapping[str, Callable[[Mapping[str, Any]], bool]] = {
     Basis.UNDO_ESTIMATE.value: _undo_agrees,
-    Basis.SAMPLE_SIZE_ONLY.value: _sample_size_only_agrees,
+    Basis.SAMPLE_SIZE_ONLY.value: _keeps_scale_agrees,
+    Basis.LABELS_ONLY.value: _keeps_scale_agrees,
 }
 
 
@@ -2488,9 +2577,10 @@ def _is_bare_line(line: Any) -> bool:
 
 
 def _is_sides(was: Any, now: Any) -> bool:
-    """A line's `from` and `to`: mappings of the same columns, one of `_SIDE_KEYS`."""
+    """A line's `from` and `to`: mappings of the same columns, one of `_SIDE_KEYS` and any
+    effect labels (`line_labels_agree` judges which)."""
     return (isinstance(was, Mapping) and isinstance(now, Mapping) and set(was) == set(now)
-            and set(was) in _SIDE_KEYS)
+            and set(was) - sides_labels(was) in _SIDE_KEYS)
 
 
 def _is_implied(value: Any) -> bool:

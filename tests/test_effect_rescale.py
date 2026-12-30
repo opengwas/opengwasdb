@@ -315,7 +315,7 @@ def test_an_analysis_is_rescaled_once(corrected: dict[str, Any], tmp_path: Path)
     (("a", "undo_sd", "odds", "1", "1", "s", "r"), "is not a scale"),
     (("a", "undo_sd", "log_or", "", "", "s", "r"), "needs a positive whole n_cases"),
     (("a", "undo_sd", "log_or", "0", "5", "s", "r"), "needs a positive whole n_cases"),
-    (("a", "undo_sd", "sd", "", "", "s", "r"), "undo_sd gives log odds or a log hazard"),
+    (("a", "undo_sd", "sd", "", "", "s", "r"), "undo_sd gives log odds, a log hazard or source"),
     (("a", "undo_sd", "log_or", "1", "1", "", "r"), "states its source and its reason"),
     (("b", "undo_sd", "log_or", "", "", "s", "r"), "divided nothing"),
     (("e", "linear_0_1", "log_or", "1", "1", "s", "r"), "not on its outcome's 0/1 scale"),

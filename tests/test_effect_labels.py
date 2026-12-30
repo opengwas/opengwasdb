@@ -28,7 +28,6 @@ from opengwasdb.readers.effect_source import (
     EffectSourceKind,
     refuse_case_control_z_score,
 )
-from opengwasdb.store.effect_rescale import plan_rescales
 from opengwasdb.store_reader.analyses import read_analyses
 from opengwasdb.validation.validate import validate_store
 from tests.test_dense_vcf_build import HG19_POS_1, HG19_POS_3, _make_manifest, _make_vcf
@@ -174,13 +173,3 @@ def test_a_build_copies_the_labels_and_stores_source_units_undivided(tmp_path: P
         {**row, "effect_unit": "", "effect_exposure": ""} for row in table.rows)))
     errors = " ".join(validate_store(release).errors)
     assert "no effect_unit" in errors and "no effect_exposure" in errors
-
-
-def test_the_correction_tool_moves_nothing_into_or_out_of_source_units() -> None:
-    held = {"analysis_id": "a", "stored_effect_scale": "sd", "original_sd": "2",
-            "original_sd_method": "estimated_from_source_maf"}
-    row = {"analysis_id": "a", "basis": "label_only", "stored_effect_scale": "source_units",
-           "n_cases": "", "n_controls": "", "source": "s", "reason": "r"}
-    assert "needs its effect_unit" in plan_rescales([row], [held], {})[1][0]
-    back = {**row, "stored_effect_scale": "sd"}
-    assert "out of source_units" in plan_rescales([back], [{**held, **IN_UNITS}], {})[1][0]
