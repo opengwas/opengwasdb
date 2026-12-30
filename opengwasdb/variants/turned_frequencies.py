@@ -91,19 +91,28 @@ def _read(path: Path, sha256: str) -> TurnedFrequencies:
 
 #: One ancestry group's SNVs: each one's place, ``ref + alt``, and the alternate's frequency.
 Group = tuple[np.ndarray, Sequence[str], np.ndarray]
+#: An SNV held: its place, ``ref + alt``, and the alternate's lowest and highest frequency.
+Told = tuple[int, str, float, float]
 
 
-def select(groups: Sequence[Group]) -> list[tuple[int, str, float, float]]:
+def select(groups: Sequence[Group]) -> list[Told]:
     """The SNVs of a turned stretch every one of ``groups`` holds with the same allele the
     rarer, by more than `TELLS_BEYOND`: place, ``ref + alt``, lowest and highest frequency.
     A place holding two SNVs is left out, and all but one in `ORDINARY_KEPT` of the ordinary
     ones."""
+    lone = [
+        (place, *next(iter(held.items()))) for place, held in _by_place(groups).items()
+        if len(held) == 1
+    ]
     told = [
-        (place, alleles, min(found), max(found))
-        for place, held in sorted(_by_place(groups).items()) if len(held) == 1
-        for alleles, found in held.items()
+        (place, alleles, min(found), max(found)) for place, alleles, found in sorted(lone)
         if len(found) == len(groups) and _one_is_rarer(found)
     ]
+    return _thinned(told)
+
+
+def _thinned(told: list[Told]) -> list[Told]:
+    """Every A/T and C/G SNV of ``told``, and one in `ORDINARY_KEPT` of the others."""
     ordinary = [row for row in told if row[1] not in _PALINDROMES]
     return sorted([row for row in told if row[1] in _PALINDROMES] + ordinary[::ORDINARY_KEPT])
 
