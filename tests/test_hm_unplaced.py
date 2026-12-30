@@ -26,6 +26,7 @@ from typing import Any
 import pytest
 from ogquery.genome import ByteGenome
 
+import opengwasdb.readers.ssf_strand as ssf_strand
 from opengwasdb.admission import admission_record_for
 from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
 from opengwasdb.layouts.hybrid.build import build_hybrid_from_vcf_manifest
@@ -210,18 +211,22 @@ def test_the_dbsnp_fixture_names_what_the_unplaced_rows_are_checked_against(
 
 
 def _build_checked(
-    builder: str, source: Path, genome: Path, directory: Path, reference: Path | None = None
+    builder: str, source: Path, genome: Path, directory: Path, reference: Path | None = None,
+    *, copies: int = 1,
 ) -> Path:
     manifest = directory / "manifest.tsv"
     manifest.write_text(
         "trait_id\ttrait_name\tfile_path\tn\tstored_effect_scale\toriginal_sd_method"
         "\toriginal_sd\tsource_reader_capability\tsource_assembly\n"
-        f"a\tTrait\t{source}\t1000\tsd\tdeclared_standardised\t\t{GWAS_SSF_CAPABILITY}\thg38\n",
+        + "".join(
+            f"{'abc'[i]}\tTrait\t{source}\t1000\tsd\tdeclared_standardised\t\t{GWAS_SSF_CAPABILITY}\thg38\n"
+            for i in range(copies)),
         encoding="utf-8",
     )
     store = directory / f"{builder}.opengwasdb"
     options: dict[str, Any] = {
         "store_id": "s", "release_id": "r", "byte_genome": genome, "dbsnp": study_dbsnp(genome),
+        **({"n_workers": copies} if copies > 1 else {}),
     }
     if builder == "dense":
         build_dense_from_vcf_manifest(manifest, store, **options)
@@ -259,6 +264,26 @@ def test_a_0_4_0_build_keeps_an_unplaced_row_that_checks_out_against_dbsnp(
     assert manifest_drops(store) == {"hm_unplaced": 3}
     if code == "15" and builder != "artifact":
         matches_cpra_pin(f"{builder}_unplaced", store)
+
+
+def test_a_hybrid_build_settles_a_harmonised_file_s_strands_once(
+    tmp_path: Path, grch38: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both its passes read the file, each in workers of its own (ADR 0127)."""
+    log = tmp_path / "settled"
+    changes = ssf_strand._Found.changes
+
+    def logged(found: ssf_strand._Found) -> ssf_strand._Changes:
+        with log.open("a") as fh:
+            fh.write("1")
+        return changes(found)
+
+    monkeypatch.setattr(ssf_strand._Found, "changes", logged)
+    ssf_strand._changes.cache_clear()
+    source = _checked_source(tmp_path, "15")
+    _build_checked("hybrid", source, grch38, tmp_path, copies=2)
+    # Two workers may each start on the one file before either ends.
+    assert 1 <= len(log.read_text()) <= 2
 
 
 def _route_checked(

@@ -16,6 +16,8 @@ import random
 import subprocess
 import sys
 from collections.abc import Iterable
+from functools import partial
+from multiprocessing import get_context
 from pathlib import Path
 
 import numpy as np
@@ -29,7 +31,10 @@ from opengwasdb.readers.interface import StreamTally
 from tests.ssf_cases import MAIN, row, text
 
 TURNED, PLAIN = 145_700_000, 1_000_000
+#: Where one turned stretch starts, and the end of the one 1,502 bp before it.
+NEXT, BEFORE_NEXT = 146_075_001, 146_073_499
 OWN = [*MAIN, "hm_other_allele", "hm_effect_allele"]
+SOURCED = [*MAIN, "frequency_source"]
 #: What a row says when its effect stands, when it is on the other allele, or when it is not read.
 KEPT, SWAPPED, DROPPED = "A", "T", None
 
@@ -79,6 +84,7 @@ def _effect_at(path: Path, position: int) -> str | None:
 #: from the row asked about, were complemented.
 _LIFTED = _ordinary(TURNED + 200_000, ["12", "13"] * 12)
 _NOT_LIFTED = _ordinary(TURNED + 200_000, ["10", "11"] * 12)
+_ACROSS = _ordinary(BEFORE_NEXT - 600, ["12"] * 10, step=50)
 
 CASES = [
     # In a turned stretch the neighbours say the strand, whatever the harmoniser assumed.
@@ -97,6 +103,9 @@ CASES = [
     ("alone", MAIN, TURNED, "5", [], [], DROPPED),
     ("mostly reverse, lifted", MAIN, TURNED, "5", ["12"] * 7 + ["10"] * 3, _LIFTED, SWAPPED),
     ("mostly reverse", MAIN, TURNED, "5", ["12"] * 7 + ["10"] * 3, _NOT_LIFTED, DROPPED),
+    # Another stretch may be on the other strand, however near it is.
+    ("another stretch reverse", MAIN, NEXT, "5", ["10"] * 5, _ACROSS, KEPT),
+    ("another stretch reverse, alone", MAIN, NEXT, "5", [], _ACROSS, DROPPED),
     # Outside one the harmoniser's strand stands.
     ("not turned", MAIN, PLAIN, "5", ["12"] * 10, _LIFTED, KEPT),
     ("not turned, unknown", MAIN, PLAIN, "9", ["10"] * 10, _LIFTED, DROPPED),
@@ -119,7 +128,9 @@ def test_a_palindromic_snv_is_read_on_the_strand_its_neighbours_say(
 ) -> None:
     turns = strand_turns.grch38()
     (turned,) = turns.hold(np.array([place + 450]))
-    assert turned == (place == TURNED), "fixture: the place is not what it is named for"
+    assert turned == (place != PLAIN), "fixture: the place is not what it is named for"
+    if place == NEXT:
+        assert {NEXT, BEFORE_NEXT} <= {*turns.starts.tolist(), *turns.ends.tolist()}
     path = _write(tmp_path, header, [*_ordinary(place, near), _palindrome(place, code), *far])
     assert _effect_at(path, place + 450) == effect
 
@@ -168,6 +179,31 @@ def test_a_file_s_own_frequencies_overrule_its_neighbours(
         assert [read[c, p] != alt for c, p, alt in given] == [i < reverse for i in range(30)]
 
 
+@pytest.mark.parametrize(
+    ("source", "af", "effect", "eaf"),
+    [
+        pytest.param("reported", "0.2", KEPT, 0.2, id="the study's"),
+        pytest.param("source:maf", "0.2", KEPT, 0.2, id="the study's, from another column"),
+        pytest.param("OGL-00007", "0.2", SWAPPED, 0.2, id="a panel's"),
+        pytest.param("OGL-00007", "0.0125", SWAPPED, 0.0125, id="a panel's, to four decimals"),
+        pytest.param("OGL-00007", "2e-1", SWAPPED, None, id="a panel's, no room for its other"),
+        pytest.param("OGL-00007", "NA", SWAPPED, None, id="the panel has none"),
+    ],
+)
+def test_a_frequency_the_study_did_not_report_tells_no_strand(
+    tmp_path: Path, source: str, af: str, effect: str, eaf: float | None
+) -> None:
+    """It was looked up for the allele as it was spelt, so every one fits the forward strand
+    whichever the study's effects are on. It stays with that allele, which here is `A`, A1."""
+    rows = [*_ordinary(TURNED, ["12"] * 10), _palindrome(TURNED, "5"),
+            *_judged("5", "12", reverse=0, wrong_column=False)]
+    rows[10][4] = af
+    path = _write(tmp_path, SOURCED, [[*cells, source] for cells in rows])
+    assert _effect_at(path, TURNED + 450) == effect
+    (found,) = [a for a in GwasSsfReader(path).stream_associations() if a.position == TURNED + 450]
+    assert found.eaf == (None if eaf is None else pytest.approx(eaf))
+
+
 def test_the_statistics_stay_with_the_effect_the_file_gives(tmp_path: Path) -> None:
     """Only the allele changes: the file's beta and frequency are `T`'s, not `A`'s. An
     association states both for A1, which here is `A`."""
@@ -192,6 +228,15 @@ def test_an_ordinary_reverse_snv_of_the_older_layout_is_read_as_the_genome_spell
         (batches, associations, _, metrics) = _effects(_write(tmp_path, header, rows))
         expected = dict(zip(range(PLAIN, PLAIN + 3), [*reverse, ("A", "G")], strict=True))
         assert batches == associations == metrics == expected
+
+
+def test_an_snv_already_spelt_as_the_genome_does_is_not_complemented_again(tmp_path: Path) -> None:
+    """A copy of an older-layout file may have complemented a row and kept its code."""
+    rows = [[*row(pos=str(PLAIN + i), hm=code), *harmonised] for i, (code, harmonised) in enumerate(
+        [("12", "AG"), ("13", "GA"), ("12", "TC"), ("12", ["NA", "NA"])])]
+    expected = [("A", "G"), ("A", "G"), ("T", "C"), ("T", "C")]
+    for read in _effects(_write(tmp_path, OWN, rows)):
+        assert [read[PLAIN + i] for i in range(4)] == expected
 
 
 def test_a_row_of_unknown_strand_is_dropped_and_named(tmp_path: Path) -> None:
@@ -251,6 +296,38 @@ def test_a_file_is_parsed_for_its_strands_once_a_process(
     rows = [*_ordinary(TURNED, ["10"] * 11), _palindrome(TURNED, "5")]
     assert _effect_at(_write(tmp_path, MAIN, rows), TURNED + 450) == KEPT
     assert len(parsed) == 2
+
+
+def test_a_build_s_passes_share_what_the_first_found(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each pass forks workers of its own, so the process's memory of a file is not enough."""
+    log = tmp_path / "parsed"
+    read = ssf_strand._Rows.read
+
+    def logged(rows: np.ndarray, source: ssf_strand.StrandedSource) -> ssf_strand._Rows:
+        with log.open("a") as fh:
+            fh.write("1")
+        return read(rows, source)
+
+    monkeypatch.setattr(ssf_strand._Rows, "read", logged)
+    path = _write(tmp_path, MAIN, [*_ordinary(TURNED, ["12"] * 10), _palindrome(TURNED, "5")])
+
+    def two_passes() -> list[str | None]:
+        found: list[str | None] = []
+        for _ in range(2):
+            with get_context("fork").Pool(1) as pool:
+                found += pool.map(partial(_effect_at, position=TURNED + 450), [path])
+        return found
+
+    with ssf_strand.kept_between_passes():
+        assert two_passes() == [SWAPPED, SWAPPED]
+        assert log.read_text() == "1"
+        _write(tmp_path, MAIN, [*_ordinary(TURNED, ["10"] * 11), _palindrome(TURNED, "5")])
+        assert two_passes() == [KEPT, KEPT], "a file rewritten is read again"
+    assert log.read_text() == "11"
+    assert two_passes() == [KEPT, KEPT]
+    assert log.read_text() == "1111", "fixture: two pools share memory without it"
 
 
 # ── where the two assemblies run in opposite directions ──────────────────────

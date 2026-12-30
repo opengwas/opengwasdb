@@ -31,12 +31,12 @@ reversed A/T and C/G SNVs inside the turned stretches and almost none outside th
    with `hm_code` as a source whose bytes hold every SNV on the forward strand. All four
    projections read those bytes, so none can orient a row differently.
 2. **In a turned stretch, the ordinary SNVs near an A/T or C/G SNV say its strand**, whatever
-   the harmoniser gave it: at least 3 in the same stretches, within its 10 kb bin and the bin
-   on each side. At least 90% reverse, or 10% or less, is an answer.
+   the harmoniser gave it: at least 3 in the same stretch, within its 10 kb bin and the bin
+   on each side. Another stretch, however near, says nothing: it may be on the other strand. At least 90% reverse, or 10% or less, is an answer.
 3. **A file whose turned stretches are at least 65% reverse was lifted without its strand.**
    In such a file half is enough, and an SNV with no neighbours is on the reverse strand. In a
    file at 10% or less, one with no neighbours keeps the harmoniser's strand.
-4. **The file's own frequencies overrule the neighbours.** The package holds 1,315 SNVs of
+4. **The study's own frequencies overrule the neighbours.** The package holds 1,315 SNVs of
    the turned stretches with one allele the rarer in all five ancestry groups of HGDP and 1000
    Genomes. 725 are A/T or C/G, and a study's frequency says which allele each is of. Where at
    least 20 are judged, and the file's frequencies fit its ordinary SNVs, whose alleles are
@@ -45,16 +45,24 @@ reversed A/T and C/G SNVs inside the turned stretches and almost none outside th
    - the others keep the neighbours' answer if it fits 95% of the judged ones, or 98% where it
      puts most on the forward strand;
    - else they take the one strand that fits as many, and with none they are not told.
+
+   A frequency the study did not report is not counted. `frequency_source` marks one borrowed
+   from a panel, row by row. It was looked up for the allele as the file spells it, so it
+   always fits the forward strand. Where the reader turns that allele, the frequency goes to
+   one minus itself.
 5. **An SNV whose strand none of this tells is dropped**, and so is one of code 9, 17 or 18
    outside the turned stretches. Its effect may be of either allele. It is logged and counted
    as `hm_unplaced`, which is now a row the harmoniser could not place *or orient*. No reason
    is added and the Admission rule set does not move, so a release without such a source can
    still be spliced.
 6. **An ordinary SNV on the reverse strand in the `hm_*` layout is complemented**, not dropped.
+   One whose alleles are its `hm_*` ones already is left: a copy with borrowed frequencies has
+   complemented it and kept its code.
 7. **The stretches and the frequencies are package data**, derived from UCSC's hg19ToHg38
    chain and from the groups' LD Stores, and checked by sha256, as the assembly gaps are.
 8. **`associations.palindrome_strand` checks the result** against the release's panel. It
-   flags an Analysis with more than 5% of its judged SNVs on the other allele.
+   flags an Analysis with more than 5% of its judged SNVs on the other allele, and is skipped,
+   not passed, on a release in which it can judge none by a study's own frequency.
 
 ## Consequences
 
@@ -72,7 +80,12 @@ reversed A/T and C/G SNVs inside the turned stretches and almost none outside th
   checked by the rule either, since its stored frequency is the panel's.
 - A study first reported on GRCh36 is judged on GRCh37's stretches. Eight reversed SNVs were
   seen outside them.
-- Each process parses a harmonised file once more. For 8.8 million rows that is 6.7 s, more
-  than half of it decompression.
+- A harmonised file is parsed once more in each process that reads it, and once in all for a
+  Hybrid build, whose passes share what the first found. For 8.8 million rows that is 6.7 s,
+  more than half of it decompression.
+- **0.57.0 had three faults here, found by independent review.** It counted borrowed
+  frequencies as the study's, complemented a second time the SNVs a copy had complemented, and
+  let a stretch's neighbours vote across its edge. The last moved a few variants in 259 of
+  OGS-00032's 369 sources and 113 of OGS-00033's 193. No Store was published with it.
 - A release built before this holds what the old reader gave it. It must be built again from
   its sources, or repaired.

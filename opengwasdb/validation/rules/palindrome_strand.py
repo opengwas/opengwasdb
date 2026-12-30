@@ -10,8 +10,9 @@ So the rule counts, per Analysis, the observed A/T and C/G SNVs in those stretch
 frequency fits the panel's (`eaf_reference`), and those that fit one minus it, and flags an
 Analysis with more than 5% of the second. A panel frequency within 0.15 of a half tells
 the two apart too poorly to count, and so does one that fits neither. What it cannot judge
-it does not flag: a release with no `eaf_reference`, and an Analysis whose source gave no
-frequency, whose own is the panel's.
+it does not flag: an Analysis whose source gave no frequency, whose own is the panel's. A
+release in which it can judge no SNV by a study's own frequency, such as one with no
+`eaf_reference`, is skipped.
 
 It is a fold over the association scan, so it adds no read of the planes. The rows it
 counts are found once from the release's positions.
@@ -23,8 +24,9 @@ from collections.abc import Iterator
 
 import numpy as np
 
+from opengwasdb.model.enums import EafSource
 from opengwasdb.store_reader.panel_axis import AnyVariantAxis
-from opengwasdb.validation.rule import Rule, Target
+from opengwasdb.validation.rule import Rule, Skip, Target
 from opengwasdb.validation.rules.z_plausibility import (
     analysis_ids,
     counting_rule,
@@ -106,6 +108,15 @@ def _measure(target: Target, block: Block) -> np.ndarray:
     return counts
 
 
+def _borrowed(target: Target) -> set[int]:
+    """The Analyses whose frequencies are a panel's, so fit it whatever their effects are."""
+    return {
+        int(row["analysis_index"]) for row in target.outer_release().analyses.rows
+        if row.get("eaf_source") == EafSource.REFERENCE_PANEL.value
+        and row.get("analysis_index", "").isdigit()
+    }
+
+
 def _judge(target: Target, counts: np.ndarray) -> Iterator[str]:
     summed = release_total(target, np.asarray(counts).reshape(2, -1), _WAITING)
     if summed is None:
@@ -115,6 +126,11 @@ def _judge(target: Target, counts: np.ndarray) -> Iterator[str]:
     share = total[_SWAPPED] / np.maximum(judged, 1)
     flagged = np.flatnonzero((judged >= MIN_JUDGED) & (share > MAX_SHARE_SWAPPED)).tolist()
     if not flagged:
+        borrowed = _borrowed(target)
+        if not any(i not in borrowed for i in np.flatnonzero(judged).tolist()):
+            raise Skip(
+                f"{label} holds no A/T or C/G SNV that can be judged: one where GRCh38 "
+                f"runs against GRCh37, with the study's own frequency and one in `{_REFERENCE}`")
         return
     ids = analysis_ids(target)
     named = "; ".join(

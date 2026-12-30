@@ -166,7 +166,11 @@ __all__ = [
 #: the fold or the drop after it rewrites it. A format-12
 #: checkpoint's spills hold no N and its plan no `keeps_n`; read through, it would
 #: publish every Analysis as keeping none, so it is refused and the build starts again.
-CHECKPOINT_FORMAT_VERSION = 13
+#:
+#: **14** (opengwasdb#367): a harmonised file's SNVs are read on the forward strand (ADR
+#: 0127). A format-13 checkpoint's spills may hold A/T and C/G SNVs' effects on the other
+#: allele, as an engine before 0.57.0 read them, and nothing in it says which.
+CHECKPOINT_FORMAT_VERSION = 14
 
 #: The function a refusal tells an operator to call.
 RESUME_FUNCTION = "resume_hybrid_build"

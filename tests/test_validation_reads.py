@@ -62,8 +62,9 @@ def _each_plane_read_once(
 
     assert result.ok, result.errors
     # The fixture has no `records/complete.json` beside it, which `completion.recorded_total`
-    # records as a skip (#545): it reads no plane, so the one read each is unaffected.
-    judged = set(result.skipped) - {"completion.recorded_total"}
+    # records as a skip (#545): it reads no plane, so the one read each is unaffected. Nor has
+    # it an SNV in a turned stretch, which `associations.palindrome_strand` says once it has read.
+    judged = set(result.skipped) - {"completion.recorded_total", "associations.palindrome_strand"}
     assert not any(name.startswith(("associations", "completion")) for name in judged)
     assert {name: times_read(counts, root[name]) for name in planes} == dict.fromkeys(planes, 1.0)
 
