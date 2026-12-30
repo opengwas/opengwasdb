@@ -32,6 +32,7 @@ RAISED = {
     ),
     ("validation/rules/cpra_rsid.py", "_alias_membership_faults"): "variant_table.rsid_alias_index",
     ("validation/rules/cpra_rsid.py", "_dbsnp_table"): "variant_table.rsid_dbsnp",
+    ("validation/rules/palindrome_strand.py", "_judge"): "associations.palindrome_strand",
     ("validation/rules/variants.py", "_require_a_gap_table"): "variant_table.assembly_gap",
     ("validation/rules/variants.py", "variant_aliases"): "sqlite.variant_aliases",
 }

@@ -236,6 +236,7 @@ from opengwasdb.model.sample_size import (
 )
 from opengwasdb.readers.column_map import ColumnMap, as_column_map, load_column_map
 from opengwasdb.readers.registry import open_source, open_source_flagging_unplaced
+from opengwasdb.readers.ssf_strand import kept_between_passes
 from opengwasdb.store.collisions import COLLISIONS, CollisionRecord, declares_record
 from opengwasdb.store.observed_maf_floor import with_release_floors
 from opengwasdb.store.open import (
@@ -3603,6 +3604,7 @@ def _require_axis_source(options: _BuildOptions) -> None:
         raise ValueError("build-hybrid needs --reference-panel or --variant-reference")
 
 
+@kept_between_passes()  # every pass has workers of its own, and each reads the sources
 def _dispatch_build(
     manifest_path: str | Path,
     options: _BuildOptions,

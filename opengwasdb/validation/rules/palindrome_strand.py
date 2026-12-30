@@ -10,8 +10,8 @@ So the rule counts, per Analysis, the observed A/T and C/G SNVs in those stretch
 frequency fits the panel's (`eaf_reference`), and those that fit one minus it, and flags an
 Analysis with more than 5% of the second. A panel frequency within 0.15 of a half tells
 the two apart too poorly to count, and so does one that fits neither. What it cannot judge
-it does not flag: a release with no `eaf_reference`, and an Analysis whose source gave no
-frequency, whose own is the panel's.
+it does not flag: an Analysis whose source gave no frequency, whose own is the panel's. A
+release in which it can judge no SNV, such as one with no `eaf_reference`, is skipped.
 
 It is a fold over the association scan, so it adds no read of the planes. The rows it
 counts are found once from the release's positions.
@@ -24,7 +24,7 @@ from collections.abc import Iterator
 import numpy as np
 
 from opengwasdb.store_reader.panel_axis import AnyVariantAxis
-from opengwasdb.validation.rule import Rule, Target
+from opengwasdb.validation.rule import Rule, Skip, Target
 from opengwasdb.validation.rules.z_plausibility import (
     analysis_ids,
     counting_rule,
@@ -112,6 +112,10 @@ def _judge(target: Target, counts: np.ndarray) -> Iterator[str]:
         return
     label, total = summed
     judged = total.sum(axis=0)
+    if not judged.any():
+        raise Skip(
+            f"{label} holds no A/T or C/G SNV that can be judged: one in a stretch where GRCh38 "
+            f"runs against GRCh37, with a frequency of its own and one in `{_REFERENCE}`")
     share = total[_SWAPPED] / np.maximum(judged, 1)
     flagged = np.flatnonzero((judged >= MIN_JUDGED) & (share > MAX_SHARE_SWAPPED)).tolist()
     if not flagged:
