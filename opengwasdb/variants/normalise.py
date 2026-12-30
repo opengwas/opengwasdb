@@ -430,8 +430,7 @@ def orient_or_drop(
     unplaced = declaration.unplaced_row(row)
     try:
         _refuse_unplaced(declaration, unplaced)
-        if declaration.unstranded_row(row):
-            raise HmUnplaced("nothing tells its strand")
+        _refuse_unstranded(declaration, row)
         return orient_to_canonical(
             chromosome,
             position,
@@ -452,6 +451,15 @@ def _refuse_unplaced(declaration: ReferenceDeclaration, unplaced: bool) -> None:
     ``declaration`` does not flag such rows for settlement to check (#542)."""
     if unplaced and not declaration.flags_unplaced:
         raise HmUnplaced("its harmoniser placed it nowhere")
+
+
+def _refuse_unstranded(
+    declaration: ReferenceDeclaration, row: Mapping[str, str | None]
+) -> None:
+    """Refuse a row as `HmUnplaced` if ``declaration`` says nothing tells its strand
+    (ADR 0127)."""
+    if declaration.unstranded_row(row):
+        raise HmUnplaced("nothing tells its strand")
 
 
 def _recorded_fault(

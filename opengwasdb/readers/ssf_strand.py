@@ -341,12 +341,17 @@ def _columns(text: np.ndarray, wanted: Sequence[int], source: StrandedSource) ->
             start[0] = 0
         start = start if held is True else np.where(held, start, end)
         cells.append(_trimmed(text, start, end))
-        if (text[cells[-1][0]] == _QUOTE).any():
-            raise ValueError(
-                f"{source}: a quoted {source.names[column]} cell: the strand of a harmonised "
-                "GWAS-SSF file's rows is settled on plain cells (ADR 0127)"
-            )
+        _refuse_quoted(text[cells[-1][0]], source, column)
     return cells
+
+
+def _refuse_quoted(first: np.ndarray, source: StrandedSource, column: int) -> None:
+    """Refuse a cell whose ``first`` byte is a quote."""
+    if (first == _QUOTE).any():
+        raise ValueError(
+            f"{source}: a quoted {source.names[column]} cell: the strand of a harmonised "
+            "GWAS-SSF file's rows is settled on plain cells (ADR 0127)"
+        )
 
 
 def _trimmed(text: np.ndarray, start: np.ndarray, end: np.ndarray) -> _Cells:

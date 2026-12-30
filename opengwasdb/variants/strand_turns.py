@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+from collections.abc import Iterator
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
@@ -83,27 +84,39 @@ def derive(chain: Path) -> list[tuple[str, int, int]]:
 
     Only chains between primary contigs count: a Store holds no other.
     """
-    blocks: list[tuple[int, int, int]] = []
-    with gzip.open(chain, "rt", encoding="ascii") as fh:
-        for line in fh:
-            fields = line.split()
-            if fields[:1] == ["chain"]:
-                contigs = [_primary(fields[2]), _primary(fields[7])]
-                size, strand, at = int(fields[8]), fields[9], int(fields[10])
-                turned = strand == "-" and None not in contigs
-                number = CHROMOSOMES.index(contigs[1]) if turned and contigs[1] else 0
-            elif fields:
-                length = int(fields[0])
-                if turned:
-                    blocks.append((number, size - at - length + 1, size - at))
-                at += length + (int(fields[2]) if len(fields) == 3 else 0)
     stretches: list[tuple[int, int, int]] = []
-    for number, start, end in sorted(blocks):
+    for number, start, end in sorted(_turned_blocks(chain)):
         if stretches and stretches[-1][0] == number and start - stretches[-1][2] <= JOINED_WITHIN:
             stretches[-1] = (number, stretches[-1][1], max(end, stretches[-1][2]))
         else:
             stretches.append((number, start, end))
     return [(CHROMOSOMES[number], start, end) for number, start, end in stretches]
+
+
+def _turned_blocks(chain: Path) -> Iterator[tuple[int, int, int]]:
+    """Each aligned block of the chains that turn: its target's chromosome number, first
+    and last position."""
+    turned: tuple[int, int] | None = None
+    at = 0
+    with gzip.open(chain, "rt", encoding="ascii") as fh:
+        for fields in filter(None, map(str.split, fh)):
+            if fields[0] == "chain":
+                turned, at = _turned_target(fields), int(fields[10])
+                continue
+            length = int(fields[0])
+            if turned:
+                number, size = turned
+                yield number, size - at - length + 1, size - at
+            at += length + (int(fields[2]) if len(fields) == 3 else 0)
+
+
+def _turned_target(fields: list[str]) -> tuple[int, int] | None:
+    """The chromosome number and length of the target of a chain that turns between two
+    primary contigs, or ``None`` for any other chain, from its header's ``fields``."""
+    source, target = _primary(fields[2]), _primary(fields[7])
+    if fields[9] != "-" or source is None or target is None:
+        return None
+    return CHROMOSOMES.index(target), int(fields[8])
 
 
 def _primary(contig: str) -> str | None:
