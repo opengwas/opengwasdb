@@ -584,3 +584,48 @@ agree with the published files of all 367.
 - ieu-a-29 now has a basis that undoes its estimated SD; it is not among the 129 the owner
   approved, so it stays uncorrected until a reviewed table lists it.
 - A record may name an Analysis more than once; every reader of it goes by `record_faults`.
+
+## Amendment, 30 December 2026: an SD that is known, not measured
+
+### Context
+
+OGS-00011 and OGS-00033 hold interaction Analyses (a variant by sex, by depressive symptoms, by
+fish oil use) whose SE a build divided by an SD it estimated from their cells. That estimate
+assumes a main effect's SE. An interaction's SE also depends on how common its exposure is, so
+the SD it implies is about the trait's over the exposure's, and dividing by it left the effects
+in no unit. Every basis that could undo it measures the same cells, and so refuses an
+interaction (decisions 24 and 31). What is known is the trait's SD: its authors standardised it,
+or it is published, by them or by another study of the trait.
+
+The owner ruled on 30 December 2026 that an Analysis is converted only with a published SD, or
+one measured from a matching study, and that how it was obtained is recorded
+(opengwasdb-stores ADR 0047, decision 2).
+
+### Decision
+
+35. **`known_sd`**, a new basis, `sd` to `sd`: the factor is the release's `original_sd`, or 1
+    where no build divided it, over the `trait_sd` its row states. It reads no cell, so an
+    interaction, a joint test and an Analysis with panel frequencies are all accepted.
+36. **The row states its evidence**, `trait_sd_evidence`, which must hold the number itself, so
+    that a typed SD and the words it came from cannot disagree. `1` is a trait the study
+    standardised before its model, and its evidence is the study's wording.
+37. **It writes what a build given that SD writes**: `declared_standardised` and no SD for `1`,
+    else `source_provided` and the SD. An SD from a matching study is `source_provided` too: the
+    vocabulary separates an SD that was given from one estimated from the release, and the
+    record's evidence says who gave it.
+38. **Refused** off the `sd` scale, and for an Analysis whose source provided its SD already.
+    The record's check recomputes the factor and the columns from `trait_sd`.
+
+### Considered options
+
+- **Let `undo_estimate` take an interaction.** Rejected: its guard measures cells that are no
+  evidence here, so it would need a reason beyond its tolerance on every row, and it cannot give
+  an SD other than 1.
+- **Label them `source_units` instead.** Kept for a trait whose SD nobody states. Where it is
+  known, per SD is the scale the rest of the Store is on.
+- **A new `original_sd_method` for a matching study's SD.** Rejected: a format change for a fact
+  the record already holds.
+
+### Consequences
+
+- A wrong `trait_sd` is not caught by any measurement. The reviewed table is the guard.
