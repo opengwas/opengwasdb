@@ -98,6 +98,18 @@ def select(groups: Sequence[Group]) -> list[tuple[int, str, float, float]]:
     rarer, by more than `TELLS_BEYOND`: place, ``ref + alt``, lowest and highest frequency.
     A place holding two SNVs is left out, and all but one in `ORDINARY_KEPT` of the ordinary
     ones."""
+    told = [
+        (place, alleles, min(found), max(found))
+        for place, held in sorted(_by_place(groups).items()) if len(held) == 1
+        for alleles, found in held.items()
+        if len(found) == len(groups) and _one_is_rarer(found)
+    ]
+    ordinary = [row for row in told if row[1] not in _PALINDROMES]
+    return sorted([row for row in told if row[1] in _PALINDROMES] + ordinary[::ORDINARY_KEPT])
+
+
+def _by_place(groups: Sequence[Group]) -> dict[int, dict[str, list[float]]]:
+    """Each turned place's SNVs, and each one's frequency in the groups that hold it."""
     turns = grch38()
     seen: dict[int, dict[str, list[float]]] = {}
     for places, alleles, frequency in groups:
@@ -105,11 +117,9 @@ def select(groups: Sequence[Group]) -> list[tuple[int, str, float, float]]:
             if len(alleles[i]) == 2:
                 at = seen.setdefault(int(places[i]), {})
                 at.setdefault(alleles[i], []).append(float(frequency[i]))
-    told = [
-        (place, alleles, min(found), max(found))
-        for place, held in sorted(seen.items()) if len(held) == 1
-        for alleles, found in held.items() if len(found) == len(groups)
-        and (max(found) < 0.5 - TELLS_BEYOND or min(found) > 0.5 + TELLS_BEYOND)
-    ]
-    ordinary = [row for row in told if row[1] not in _PALINDROMES]
-    return sorted([row for row in told if row[1] in _PALINDROMES] + ordinary[::ORDINARY_KEPT])
+    return seen
+
+
+def _one_is_rarer(found: Sequence[float]) -> bool:
+    """Whether the same allele is the rarer at every frequency, by `TELLS_BEYOND`."""
+    return max(found) < 0.5 - TELLS_BEYOND or min(found) > 0.5 + TELLS_BEYOND
