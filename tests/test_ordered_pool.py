@@ -8,6 +8,7 @@ import multiprocessing
 import os
 import select
 import signal
+import sys
 import time
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
@@ -719,6 +720,79 @@ def test_a_finished_worker_that_does_not_exit_is_ended_with_a_warning() -> None:
     assert child.exitcode == 0, f"the pool's close hung or failed ({child.exitcode})"
     assert done.value >= 1, "fixture: every result back, from at least one worker"
     assert warned.value == done.value, (done.value, warned.value)
+
+
+_worker_log = logging.getLogger("tests.a_worker_s_own_log")
+
+
+def _square_logged(i: int) -> tuple[int, int]:
+    _worker_log.warning("worker line %d", i)
+    return _square_and_pid(i)
+
+
+def _square_band_logged(band: tuple[int, int]) -> int:
+    return _square_logged(band[0])[0]
+
+
+def _fork_beside_another_threads_log_line(which: str, done: Any, path: Path) -> None:
+    """In a child: a pool of ``which`` whose first worker is forked while another thread is
+    writing to stderr, its buffer's lock held, as a log line on a busy disk holds it; and
+    whose workers log as they work. ``done``: 1 where the lock was held as that worker
+    forked, and every result came back and the pool closed."""
+    import io
+    import threading
+
+    from ogquery import banded
+
+    from opengwasdb.build import ordered_pool
+
+    writing, written, parent = threading.Event(), threading.Event(), os.getpid()
+
+    class _SlowDisk(io.FileIO):
+        def write(self, line: Any) -> int:
+            if os.getpid() == parent:
+                writing.set()
+                written.wait()
+            return super().write(line)
+
+    stderr = io.TextIOWrapper(io.BufferedWriter(_SlowDisk(path, "a")), line_buffering=True)
+    held_as_it_forked: list[bool] = []
+
+    def before() -> None:  # after the fork's own flush of stderr, which waits for the lock
+        if not held_as_it_forked:
+            threading.Thread(target=stderr.write, args=("parent line\n",), daemon=True).start()
+            held_as_it_forked.append(writing.wait(30) and not written.is_set())
+
+    # No bounded exit: the fork's own fix alone.
+    ordered_pool.EXIT_GRACE_SECONDS = banded.EXIT_GRACE_SECONDS = 3600.0
+    sys.stderr = stderr
+    _worker_log.addHandler(logging.StreamHandler())
+    os.register_at_fork(before=before, after_in_parent=written.set)
+    if which == "ordered_map":
+        got = [square for square, _ in ordered_pool.ordered_map(_square_logged, range(8), 2)]
+    else:
+        got = [square for _, square in banded.pooled(
+            _square_band_logged, banded.bands_of(8, 1), 2)]
+    done.value = int(held_as_it_forked == [True] and got == [i * i for i in range(8)])
+
+
+@pytest.mark.parametrize("which", ["ordered_map", "pooled"])
+def test_a_worker_forked_as_another_thread_logs_works_and_exits(
+    which: str, tmp_path: Path,
+) -> None:
+    """A worker forked while another thread was writing a log line waited on its copy of the
+    stream's lock for good: at its own first line, its result never sent, or at the flush
+    every worker ends with. A splice's answer walks stood still both ways (29-30 Dec 2026),
+    and a bound on a worker's exit ends only the second. Every child forked in an engine
+    process now writes through a stream of its own (`opengwasdb.forked_exit`), to the same
+    file: every line arrives, once."""
+    done = _fork.Value("i", -1)
+    child = _ran_within(
+        _fork_beside_another_threads_log_line, (which, done, tmp_path / "log"), 30)
+    assert child.exitcode == 0, f"the {which} pool hung or failed ({child.exitcode})"
+    assert done.value == 1, "fixture: the lock was held as the pool forked, every result back"
+    assert sorted((tmp_path / "log").read_text().splitlines()) == [
+        "parent line", *(f"worker line {i}" for i in range(8))]
 
 
 @pytest.mark.parametrize("why", ["hooks_refused", "no_private_hook"])

@@ -1,6 +1,6 @@
 # Quality checks for GWAS summary statistics
 
-*28 December 2026*
+*28 December 2026, updated 30 December 2026*
 
 GWAS summary files can be well formed and still be wrong. Of the 3,317 analyses published in [OGS-00011](https://github.com/opengwas/opengwasdb-stores), OpenGWASDB's European Store of GWAS Catalog studies, 398 (12%) needed a correction or had to be removed, and all of them had passed the checks in place when the Store was built.
 
@@ -18,6 +18,7 @@ Three lessons shaped the set:
 | --- | --- | --- | --- | --- |
 | Frequency against a reference | Positive correlation | Frequency reported for the other allele | Whether the effect belongs to that allele | Automatic |
 | Signs of linked variants | Almost no pairs disagree | Effects on the wrong allele in part of the file | A study reversed throughout | Script, by hand |
+| A/T and C/G variants where genome builds change strand | Under 5% fit the other allele | Effect and frequency on the wrong allele after a lift between builds | Frequencies near 0.5, and borrowed frequencies | Script, by hand |
 | Share of minor alleles with a positive effect | About 0.5 | A statistic with no sign | Which direction is right | Script, by hand |
 | Correlation with other studies of the trait | Positive | A study reversed throughout, duplicates, swapped files | Traits nobody else has studied | Judgement |
 | Implied trait SD | The value its scale predicts | Wrong effect scale | A scale that happens to give a similar SD | Automatic |
@@ -32,7 +33,7 @@ Three lessons shaped the set:
 
 ## Effect allele and direction
 
-No one test proves that effects belong to the stated allele, so we use four that cover each other's gaps.
+No one test proves that effects belong to the stated allele, so we use five that cover each other's gaps.
 
 ### Signs of linked variants
 
@@ -48,6 +49,26 @@ Pairs are counted separately by whether the two stated alleles fall on the same 
 | About half disagree | About half disagree | Signs are unrelated to the stated alleles |
 
 In a lung function study (GCST90244092), 20,395 of 41,195 linked pairs disagreed. Its z-scores had kept their sign where harmonisation swapped the alleles. After reversing those rows, 21 pairs disagreed.
+
+### A/T and C/G variants where genome builds change strand
+
+Some stretches of the genome are read on opposite strands in GRCh37 and GRCh38. Lifting a variant across one must complement its alleles. For most variants a missed complement shows, because the alleles no longer match the reference. An A/T or C/G variant keeps the same two letters, so nothing looks wrong, but its effect and frequency now belong to the other allele.
+
+The GWAS Catalog's harmonised files have this fault where the Catalog lifted a GRCh37 study. Its lift keeps the new position and [discards the strand](https://github.com/EBISPOT/gwas-sumstats-harmoniser/blob/9151eef7e99cba7b30393ba98a2b0781979e3876/bin/liftover.py). It then chooses one strand for every A/T and C/G variant in the file. OpenGWASDB's own lift complements the alleles.
+
+**How we detect it.** Take the A/T and C/G variants inside stretches the [UCSC chain file](https://hgdownload.soe.ucsc.edu/goldenPath/hg19/liftOver/) maps to the reverse strand. Keep those whose panel frequency is at least 0.15 from 0.5, and count how many of the study's frequencies fit the other allele better.
+
+| Store | Studies tested | Under 5% reversed | 5% to 50% | Over 50% |
+| --- | --- | --- | --- | --- |
+| OGS-00011, European | 3,243 | 638 | 113 | 2,492 |
+| OGS-00032, East Asian | 322 | 35 | 0 | 287 |
+| OGS-00033, African | 181 | 60 | 6 | 115 |
+
+These are the studies with their own frequencies and at least 20 such variants. Six Stores that the engine lifted itself, or whose files were already on GRCh38, had none reversed.
+
+**When the frequencies are borrowed.** A panel's frequency is right for its allele whatever the effect says, so this check always passes. Use the signs of linked variants instead: pair each A/T or C/G variant with a nearby variant of another kind. That found 471 more studies in OGS-00011. As a test of the method, it was run on 2,059 studies already flagged by their frequencies, and it agreed on 2,015.
+
+**How to correct it.** Reverse the effect, and the frequency too if it is the study's own. Judge each variant, not each study: some variants in these stretches are right in nearly every file, and in 79 studies between 10% and 50% are reversed. The published Stores have not been corrected yet ([issue 367](https://github.com/opengwas/opengwasdb/issues/367)).
 
 ### Share of minor alleles with a positive effect
 
@@ -73,6 +94,11 @@ Harmonised GWAS Catalog files carry a code saying what was done to each row. Cod
 
 - a beta is reversed and the frequency is changed, but a z-score is left as it was;
 - a value in the odds ratio column is inverted, even when the column really holds betas.
+
+Older files keep the study's original alleles in the main columns and put the harmonised ones in columns starting `hm_`. Codes 12 and 13 mean the original alleles are on the reverse strand, and code 9 means the strand of an A/T or C/G variant couldn't be settled. OpenGWASDB reads the main columns without using these codes, which has two effects:
+
+- **Lost variants.** Rows with codes 12 and 13 don't match the reference and are dropped: a median of 5,821 rows (all rows dropped for that reason) in each of 728 studies in OGS-00011. Four studies lost over 40% of their rows.
+- **Wrong direction.** Rows with code 9 are kept. In GCST003043, GCST003044, GCST003045 and GCST003900, about half of the A/T and C/G variants tested on chromosomes 20 to 22 are reversed.
 
 ## Effect scale
 
@@ -278,6 +304,7 @@ The paper decides, not the number. A correction needs the statistical model, the
 | Per SD of genotype, Z-scores or misfiled effects | Convert a copy of the file, then rebuild | The guard for that fault passes on the whole file |
 | Rounded SE | Recover the SE from P in a copy, then rebuild | P from the same test as beta |
 | Effects reversed, in whole or in part | Reverse them in a copy, then rebuild | Linked variants agree afterwards, and an independent study or a known variant confirms direction |
+| A/T and C/G variants reversed where builds change strand | Reverse those variants, then complete the affected regions again | Agreement with panel frequencies or linked variants, variant by variant |
 | No sign, joint test, non-additive model, cohorts misaligned, only significant variants | Remove | Nothing: the file can't be corrected |
 
 Three habits kept the repairs safe:
@@ -295,11 +322,11 @@ The order matters: later checks assume the earlier ones passed.
 3. **Effect against P.** Compare across the file, then at the Top Hits.
 4. **Precision.** Check the SE's rounding step.
 5. **Scale.** Check that the SE falls with allele frequency as the additive model predicts, then compare the implied SD with what the stated scale predicts.
-6. **Direction within the study.** Check linked variants, then the share of minor alleles with a positive effect.
+6. **Direction within the study.** Check linked variants, then the share of minor alleles with a positive effect. If the file was lifted from another build, check A/T and C/G variants where the strand changes.
 7. **Direction against others.** Correlate with independent studies of the trait, or look up variants of known effect.
 8. **Read the paper** for anything flagged, and record the decision with its evidence.
 
-Steps 3 to 5 run in the registry's scale screen and in the engine, except the genetic model comparison in step 5. So does the frequency correlation in step 2. The genetic model comparison, the linked-variant test, the minor-allele share, the &#124;z&#124; share and the comparison with other studies are still scripts run by hand. Building them into the release workflow is [issue 654](https://github.com/opengwas/opengwasdb-stores/issues/654).
+Steps 3 to 5 run in the registry's scale screen and in the engine, except the genetic model comparison in step 5. So does the frequency correlation in step 2. The genetic model comparison, the linked-variant test, the strand-change check, the minor-allele share, the &#124;z&#124; share and the comparison with other studies are still scripts run by hand. Building them into the release workflow is [issue 654](https://github.com/opengwas/opengwasdb-stores/issues/654).
 
 The minor-allele share and the &#124;z&#124; share need no judgement, so they could refuse a study automatically. Comparison with other studies will always need a person.
 
@@ -329,7 +356,7 @@ Each study is counted once, under the fault that decided what happens to it. The
 
 The same checks ran on 1,012 studies considered for the next OGS-00011 release, 401 of them legacy `ieu-a` and `ieu-b` studies. Of these, 970 go in, some after a repair. The most common repairs were reversing effects and converting from a 0/1 scale.
 
-Faults that belong to the source files are being compiled for the GWAS Catalog: 470 files so far ([issue 652](https://github.com/opengwas/opengwasdb-stores/issues/652)).
+Faults that belong to the source files are being compiled for the GWAS Catalog: 3,843 files so far, 3,424 of them with A/T and C/G variants reversed where the builds change strand ([issue 652](https://github.com/opengwas/opengwasdb-stores/issues/652)).
 
 ## Limits and open questions
 
