@@ -580,6 +580,8 @@ def _judged(
     panel: Mapping[str, str] | None = None,
 ) -> Rescale:
     _require_vocabulary(row)
+    if held.get("stored_effect_scale", "") == StoredEffectScale.SOURCE_UNITS.value:
+        raise ValueError("no basis takes an Analysis out of source_units, whose SD is not known")
     basis, target = Basis(row["basis"]), row["stored_effect_scale"]
     _require_undo_estimate_columns(row, basis)
     unit = _source_unit(row, basis)
@@ -894,6 +896,8 @@ def _require_vocabulary(row: Mapping[str, str]) -> None:
         raise ValueError(f"basis {row['basis']!r} is none of {sorted(_BASES)}")
     if row["stored_effect_scale"] not in {scale.value for scale in StoredEffectScale}:
         raise ValueError(f"stored_effect_scale {row['stored_effect_scale']!r} is not a scale")
+    if row["stored_effect_scale"] == StoredEffectScale.SOURCE_UNITS.value:
+        raise ValueError("no basis puts an Analysis in source_units, which needs its effect_unit")
     if not (row["source"] and row["reason"]):
         raise ValueError("a correction states its source and its reason")
 

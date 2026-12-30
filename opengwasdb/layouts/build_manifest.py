@@ -158,6 +158,20 @@ def _parse_reader_capability(
     return capability
 
 
+def _refuse_unknown_sd(
+    method: OriginalSdMethod, row: Mapping[str, str], trait_id: str, manifest_path: str | Path
+) -> None:
+    """Refuse an SD that could not be established, unless the row's effects stay in their
+    source's units: those claim no SD (ADR 0128)."""
+    scale = (row.get("stored_effect_scale") or "").strip()
+    if method is OriginalSdMethod.UNAVAILABLE and scale != StoredEffectScale.SOURCE_UNITS.value:
+        raise ValueError(
+            f"manifest {manifest_path}: analysis {trait_id!r} has "
+            "original_sd_method='unavailable' -- its phenotype SD could not be "
+            "established upstream, so the build cannot standardise its effects (issue #18)"
+        )
+
+
 def _parse_original_sd(
     row: Mapping[str, str], trait_id: str, manifest_path: str | Path
 ) -> float:
@@ -170,12 +184,7 @@ def _parse_original_sd(
             f"manifest {manifest_path}: analysis {trait_id!r} has invalid "
             f"original_sd_method {sd_method_raw!r}"
         ) from exc
-    if sd_method is OriginalSdMethod.UNAVAILABLE:
-        raise ValueError(
-            f"manifest {manifest_path}: analysis {trait_id!r} has "
-            "original_sd_method='unavailable' -- its phenotype SD could not be "
-            "established upstream, so the build cannot standardise its effects (issue #18)"
-        )
+    _refuse_unknown_sd(sd_method, row, trait_id, manifest_path)
     se_divisor = 1.0
     original_sd_raw = row.get("original_sd", "")
     if sd_method in SD_RESCALING_METHODS:
@@ -280,7 +289,8 @@ def original_sd_divisor(
             )
         return 1.0
     return _parse_original_sd(
-        {"original_sd_method": method, "original_sd": original_sd},
+        {"original_sd_method": method, "original_sd": original_sd,
+         "stored_effect_scale": row.get("stored_effect_scale") or ""},
         analysis_id,
         manifest_path,
     )

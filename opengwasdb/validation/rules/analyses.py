@@ -35,6 +35,7 @@ from opengwasdb.model.analyses import (
     owes_orientation_record,
     panel_frequency_contradictions,
 )
+from opengwasdb.model.effect_labels import EFFECT_LABEL_VOCABULARIES, effect_label_faults
 from opengwasdb.model.enums import (
     EAF_SOURCE,
     SD_RESCALING_METHODS,
@@ -180,6 +181,7 @@ _VOCABULARIES: tuple[tuple[str, type[StrEnum]], ...] = (
     ("eaf_orientation", EafOrientationOutcome),
     (EAF_SOURCE, EafSource),
     (EFFECT_CONSISTENCY, EffectConsistencyOutcome),
+    *EFFECT_LABEL_VOCABULARIES.items(),
 )
 
 
@@ -202,6 +204,14 @@ def eaf_source(target: Target) -> Iterator[str]:
     orientation, no ancestry measured from them, no SD estimated from the source's MAF."""
     for row in target.analyses.rows:
         yield from panel_frequency_contradictions(row)
+
+
+def effect_labels(target: Target) -> Iterator[str]:
+    """An Analysis's effect labels agree with each other and its scale (ADR 0128, spec §7b):
+    source units name their unit and claim no SD, no other scale names one, and an
+    interaction names its exposure."""
+    for row in target.analyses.rows:
+        yield from effect_label_faults(row)
 
 
 def original_sd_recorded(target: Target) -> Iterator[str]:
@@ -791,6 +801,7 @@ TABLE_RULES: tuple[Rule, ...] = (
     _table_rule("analyses.vocabularies", vocabularies),
     _table_rule("analyses.original_sd_recorded", original_sd_recorded),
     _table_rule("analyses.sd_scale_standardised", sd_scale_standardised),
+    _table_rule("analyses.effect_labels", effect_labels),
     _table_rule("analyses.eaf_source", eaf_source),
     _table_rule("analyses.top_hit_count_columns", top_hit_count_columns),
     # An error on a release this package's builders write, a warning before (#509).

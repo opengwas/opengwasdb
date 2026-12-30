@@ -2284,9 +2284,12 @@ Each Analysis MUST declare Stored Effect Scale from the controlled vocabulary:
 sd
 log_or
 log_hazard
+source_units
 ```
 
-There is no `other`, `unknown`, or original-units Stored Effect Scale in v0.1. Unsupported stored scales MUST fail ingestion until the vocabulary is deliberately extended.
+There is no `other` or `unknown` Stored Effect Scale. Unsupported stored scales MUST fail ingestion until the vocabulary is deliberately extended.
+
+`source_units` (ADR 0128) is the source's own unit, for a trait whose SD is not known, so that its effects could not be stored in SD Units. It is the last resort. Such an Analysis MUST name its unit in `effect_unit` (§7b), MUST have `original_sd_method=unavailable`, and has no `original_sd`: a builder divides its standard errors by nothing. `unavailable` beside any other scale is still refused. An engine older than the value refuses a Store that holds it.
 
 An Analysis whose Stored Effect Scale is `sd` MUST have an `original_sd_method` that is a rescaling method (below) or `declared_standardised`: SD Units are claimed only for statistics that were divided by a phenotype SD or arrived already standardised. A builder refuses a manifest row that says otherwise, naming the Analysis, and `validate` fails a Store that holds one (`analyses.sd_scale_standardised`, §20.0), at every `format_version`. A blank `original_sd_method` beside a blank Stored Effect Scale is not a scale and not the vocabulary's missing value: it is an absent declaration, "not standardised, scale unknown" (ADR 0084), and no reader may treat it as SD Units. OGS-00001 and OGS-00002 hold it. A builder does not write it from a manifest that names a scale; `build-ragged-besd` reads a blank cell as absent and builds it, and `build-ragged-ssf` refuses a row with no scale.
 
@@ -2315,8 +2318,38 @@ missing, non-finite or not positive refuses the build, naming the Analysis: an
 `inf` SD would store every SE as `0`, and `0` or a negative SD is no divisor. A
 tier that carries no magnitude (`declared_standardised`, `binary_trait`)
 divides by nothing and is refused if a magnitude is supplied beside it, and
-`unavailable` is refused because nothing may be standardised without an SD that
-was established (issue #18, #366).
+`unavailable` is refused, for any scale but `source_units`, because nothing may be
+standardised without an SD that was established (issue #18, #366).
+
+A `log_or` or `log_hazard` Analysis has `n_cases` and `n_controls`, or says they are not
+known (ADR 0128): both blank, with a `sample_size_kind` that is stated and is not
+`case_control`. One count without the other, or a blank kind beside blank counts, is a
+manifest fault: it cannot be told from a count somebody forgot.
+
+## 7b. Effect labels
+
+Beta's unit is not all a reader needs. Five optional per-Analysis columns, in the build
+manifest and `analyses.tsv` alike, say the rest (ADR 0128, opengwasdb-stores ADR 0047):
+
+| Column | Question | Values |
+|---|---|---|
+| `effect_unit` | which source unit? | free text, such as `mmHg`; given exactly where the scale is `source_units` |
+| `effect_type` | what does beta describe? | `additive`, `interaction`, `main_effect_in_interaction_model` |
+| `effect_exposure` | the exposure in the model | free text, such as `sex`; required for an `interaction`, allowed for a `main_effect_in_interaction_model`, refused otherwise |
+| `effect_exposure_unit` | the exposure's unit | free text; only beside `effect_exposure` |
+| `effect_derivation` | how was it produced? | `direct`, `mtag`, `genomic_sem` |
+
+A blank cell, and an absent column, mean **not known**. A reader MUST NOT read either as
+`additive` or `direct`, and a builder MUST NOT infer one: it copies what the manifest says,
+and refuses a value outside the vocabulary or a contradiction, naming the Analysis.
+`validate` reports the same (`analyses.vocabularies`, `analyses.effect_labels`, §20.0).
+
+The columns are additive, so `format_version` does not move. All five are present where the
+manifest carried any, and none where it carried none, which builds the Store it built
+before. A splice keeps them from whichever side records them, the other side's rows blank.
+
+No label removes an Analysis from any answer. P and Z compare across scales and types. Beta
+compares only between Analyses of one scale and one type.
 
 ## 7a. Analytical Metadata, Attribution Metadata, and `analyses.tsv`
 
@@ -2345,6 +2378,11 @@ context
 trait_chr                    (blank for Analyses with no single genomic position)
 trait_bp
 stored_effect_scale
+effect_unit                  (this and the next four: see §7b; blank means not known; present exactly when the build manifest carried any of the five, or a splice kept them, ADR 0128)
+effect_type
+effect_exposure
+effect_exposure_unit
+effect_derivation
 assigned_ancestry
 ancestry_assignment_method
 ancestry_prop_<population>   (repeated, one column per reference population)
@@ -5307,6 +5345,7 @@ change to this table, which the test suite holds to the registry, in its order.
 | `analyses.vocabularies` | release | check | each controlled column holds only its vocabulary's values |
 | `analyses.original_sd_recorded` | release | check | an Analysis whose `original_sd_method` rescales records a finite, positive `original_sd`, at every `format_version` (§7a) |
 | `analyses.sd_scale_standardised` | release | check | an Analysis with `stored_effect_scale=sd` has a rescaling `original_sd_method` or `declared_standardised`, at every `format_version` (§7) |
+| `analyses.effect_labels` | release | check | an Analysis's effect labels agree with each other and its scale: `source_units` names its `effect_unit` and has `original_sd_method=unavailable`, no other scale names a unit, an `interaction` names its exposure, and no other type but `main_effect_in_interaction_model` names one (§7b, ADR 0128) |
 | `analyses.eaf_source` | release | check | an Analysis with `eaf_source=reference_panel` records no `eaf_orientation=passed`, no `ancestry_assignment_method=af_assigned` and no `original_sd_method=estimated_from_source_maf`: each would treat the LD panel's frequencies as the study's (§7a, §9.1, ADR 0123) |
 | `analyses.top_hit_count_columns` | release | check | the Top-Hit Count columns are present and non-negative integers |
 | `analyses.top_hit_counts` | release | check | each Analysis's `n_hits_5e8`, `n_hits_5e6` and `n_hits_5e4` equals the rows its tier holds for it (by `analysis_index`), in every `analyses.tsv` the release carries: a Dense or Ragged release's own tiers, a Hybrid root's both components', a Dense Component that carries its own table (before 0.3.0) its own; a counted component without a Top-Hit Index, or a row whose `analysis_index` names no Analysis, fails it; an error from `format_version` 0.2.2, a warning before it (#509, ADR 0107). Catches the counts `complete-hybrid` left stale after its crossover fold (OGS-00011) |

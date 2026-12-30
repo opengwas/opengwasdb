@@ -464,16 +464,16 @@ def row_statistics(source: EffectSource | None, cells: RowCells) -> RowStatistic
 def refuse_case_control_z_score(
     effect_source: EffectSource | None, stored_effect_scale: StoredEffectScale
 ) -> None:
-    """Raise `CaseControlZScoreError` for a z-derived effect on a case-control scale.
+    """Raise `CaseControlZScoreError` for a z-derived effect on any scale but SD Units.
 
     A signed z derives a phenotype-SD-standardised beta; a `log_or` or
-    `log_hazard` Analysis stores a different quantity, so the derivation must
-    not run for it (#215).
+    `log_hazard` Analysis stores a different quantity, and one in `source_units` has the
+    source's unit (ADR 0128), so the derivation must not run for it (#215).
     """
     if (
         effect_source is not None
         and effect_source.kind is EffectSourceKind.Z_SCORE
-        and stored_effect_scale in (StoredEffectScale.LOG_OR, StoredEffectScale.LOG_HAZARD)
+        and stored_effect_scale is not StoredEffectScale.SD
     ):
         raise CaseControlZScoreError(
             "a signed z derives a phenotype-SD-standardised beta, not a "

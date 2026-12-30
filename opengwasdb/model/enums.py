@@ -61,6 +61,25 @@ class StoredEffectScale(StrEnum):
     SD = "sd"
     LOG_OR = "log_or"
     LOG_HAZARD = "log_hazard"
+    #: The source's own unit, which `effect_unit` spells (ADR 0128): only for a trait whose
+    #: SD is not known, so that its effects could not be put in SD Units.
+    SOURCE_UNITS = "source_units"
+
+
+class EffectType(StrEnum):
+    """What an Analysis's beta describes (ADR 0128); blank is not known, never additive."""
+
+    ADDITIVE = "additive"
+    INTERACTION = "interaction"
+    MAIN_EFFECT_IN_INTERACTION_MODEL = "main_effect_in_interaction_model"
+
+
+class EffectDerivation(StrEnum):
+    """How an Analysis's effects were produced (ADR 0128); blank is not known, never direct."""
+
+    DIRECT = "direct"
+    MTAG = "mtag"
+    GENOMIC_SEM = "genomic_sem"
 
 
 class SampleSizeKind(StrEnum):
