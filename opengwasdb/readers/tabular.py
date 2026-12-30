@@ -198,7 +198,10 @@ class DeclaredReference:
     #: The ``column`` cells of rows its harmoniser placed nowhere: such a row names
     #: no variant, whatever its main columns say, and is dropped (#410).
     unplaced: frozenset[bytes] = frozenset()
-    #: Whether such a row is yielded, flagged `unplaced`, at its raw position rather
+    #: The ``column`` cells of A/T and C/G SNVs whose strand nothing in the source tells, so
+    #: that which allele the row's effect is of cannot be said: always dropped (ADR 0127).
+    unstranded: frozenset[bytes] = frozenset()
+    #: Whether an unplaced row is yielded, flagged `unplaced`, at its raw position rather
     #: than dropped (`flagged`): only for a build that keeps it where dbSNP names the
     #: CPRA that position forms and drops it as `hm_unplaced` otherwise (#542).
     flags_unplaced: bool = False
@@ -240,14 +243,25 @@ class DeclaredReference:
         name = self.column_name
         return self.every_row or (name is not None and self.of_cell(row.get(name)))
 
+    @property
+    def refused(self) -> frozenset[bytes]:
+        """The ``column`` cells of rows that name no variant as they stand: `unplaced`
+        and `unstranded`."""
+        return self.unplaced | self.unstranded
+
     def unplaced_cell(self, cell: bytes | str | None) -> bool:
         """Whether a row whose ``column`` cell is ``cell`` is one its harmoniser placed
         nowhere (`unplaced`)."""
-        if not self.unplaced or cell is None:
-            return False
-        if isinstance(cell, str):
-            cell = cell.encode("utf-8")
-        return cell.strip() in self.unplaced
+        return _is_one_of(cell, self.unplaced)
+
+    def refused_cell(self, cell: bytes | str | None) -> bool:
+        """Whether a row whose ``column`` cell is ``cell`` is one of `refused`."""
+        return _is_one_of(cell, self.refused)
+
+    def unstranded_row(self, row: Mapping[str, str | None]) -> bool:
+        """Whether a row read as a mapping of header names to cells is `unstranded`."""
+        name = self.column_name
+        return name is not None and _is_one_of(row.get(name), self.unstranded)
 
     def unplaced_row(self, row: Mapping[str, str | None]) -> bool:
         """`unplaced_cell` of a row read as a mapping of header names to cells."""
@@ -257,6 +271,12 @@ class DeclaredReference:
     def index(self, indexes: Mapping[bytes, int]) -> int | None:
         """Where a header holds ``column``, or ``None`` when it holds none."""
         return None if self.column is None or self.every_row else indexes.get(self.column)
+
+
+def _is_one_of(cell: bytes | str | None, cells: frozenset[bytes]) -> bool:
+    if not cells or cell is None:
+        return False
+    return (cell.encode("utf-8") if isinstance(cell, str) else cell).strip() in cells
 
 
 #: A source that declares no reference: none of its indels names an ALID.
@@ -349,6 +369,13 @@ class _ResolvedProjection:
     def unplaced(self, row: list[bytes]) -> bool:
         """Whether ``row`` is one its harmoniser placed nowhere (#410)."""
         return self.declaration.unplaced_cell(self._reference_cell(row))
+
+    def refused(self, row: list[bytes]) -> bool:
+        """Whether ``row`` names no variant this read may yield, by its harmoniser code:
+        a row it placed nowhere, unless flagged, or one of unknown strand."""
+        cell = self._reference_cell(row)
+        flagged = self.declaration.flags_unplaced and self.declaration.unplaced_cell(cell)
+        return self.declaration.refused_cell(cell) and not flagged
 
     def _reference_cell(self, row: list[bytes]) -> bytes | None:
         index = self.reference
@@ -566,9 +593,9 @@ def _projected_variant(
     row: list[bytes],
     projection: _ResolvedProjection,
 ) -> tuple[SourceVariant, ...]:
-    unplaced = projection.unplaced(row)
-    if unplaced and not projection.declaration.flags_unplaced:
+    if projection.refused(row):
         return ()
+    unplaced = projection.unplaced(row)
     try:
         if unplaced:
             rsid = unplaced_rsid(
@@ -852,7 +879,7 @@ def _metrics_identity(
     that is not decodable is *not* such a row: it raises, as the full-row parser
     raises, rather than quietly shrinking the file's evidence.
     """
-    if projection.declaration.unplaced_cell(_metrics_cell(row, projection.reference)):
+    if projection.declaration.refused_cell(_metrics_cell(row, projection.reference)):
         return None
     ref_cell = row[projection.ref]
     alt_cell = row[projection.alt]
@@ -1426,7 +1453,7 @@ def _projected_chunk(
     declared = _declared_rows(frame, names, declaration)
     keep = (
         chromosome_ok & position_ok & alt_ok & other_ok & (alt != other) & (~indel | declared)
-        & ~_unplaced_rows(frame, names, declaration)
+        & ~_refused_rows(frame, names, declaration)
     )
     text = np.where(position_ok, position, 0).astype(str).astype(object)
     effect = _projected_effect_arrays(frame, names, effect_source)
@@ -1462,15 +1489,15 @@ def _declared_rows(
     return declared
 
 
-def _unplaced_rows(
+def _refused_rows(
     frame: pd.DataFrame, names: dict[str, str], declaration: DeclaredReference
 ) -> np.ndarray:
-    """Per row, whether its harmoniser placed it nowhere (`DeclaredReference.unplaced`)."""
-    if not declaration.unplaced or "reference" not in names:
+    """Per row, whether its harmoniser code names no variant (`DeclaredReference.refused`)."""
+    if not declaration.refused or "reference" not in names:
         return np.zeros(len(frame), dtype=bool)
     cells = frame[names["reference"]].astype(str).str.strip().str.encode("utf-8")
-    unplaced: np.ndarray = cells.isin(declaration.unplaced).to_numpy(dtype=bool)
-    return unplaced
+    refused: np.ndarray = cells.isin(declaration.refused).to_numpy(dtype=bool)
+    return refused
 
 
 def _category_columns(names: dict[str, str]) -> list[str]:

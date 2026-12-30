@@ -216,6 +216,9 @@ RAW_GROUP_READERS = {
     "opengwasdb/validation/rules/subsets.py": (
         "the subsets' groups as stored; their cells decoded by the Store Reader's codec"
     ),
+    "opengwasdb/validation/rules/palindrome_strand.py": (
+        "eaf_reference as stored; the frequencies it judges are the association scan's"
+    ),
     "opengwasdb/validation/rules/rho.py": (
         "the Rho group's attrs and lengths; its values via store_reader.rho.packed_rho"
     ),

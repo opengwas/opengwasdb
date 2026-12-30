@@ -1,0 +1,252 @@
+"""A harmonised GWAS-SSF file's SNVs are read on GRCh38's forward strand (ADR 0127).
+
+EBI's harmoniser lifts from GRCh37 without the strand its chain gives. Where the two
+assemblies run in opposite directions an ordinary SNV still comes out right, because its
+alleles fit GRCh38 only once complemented, and `hm_code` 12 or 13 says it was. An A/T or
+C/G SNV there comes out with its effect on the other allele, and no code says so.
+
+The file below lies in two real places: GRCh38 1:145,601,946-146,073,499, one of the
+stretches GRCh37 reaches on the reverse strand, and 1:1,000,000 on, which is not one.
+"""
+
+from __future__ import annotations
+
+import gzip
+import random
+import subprocess
+import sys
+from collections.abc import Iterable
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+import opengwasdb.readers.ssf_strand as ssf_strand
+import opengwasdb.variants.strand_turns as strand_turns
+from opengwasdb.readers.gwas_ssf import GwasSsfReader
+from opengwasdb.readers.interface import StreamTally
+from tests.ssf_cases import MAIN, row, text
+
+TURNED, PLAIN = 145_700_000, 1_000_000
+OWN = [*MAIN, "hm_other_allele", "hm_effect_allele"]
+#: What a row says when its effect stands, when it is on the other allele, or when it is not read.
+KEPT, SWAPPED, DROPPED = "A", "T", None
+
+Rows = list[list[str]]
+
+
+def _ordinary(start: int, codes: Iterable[str], step: int = 100) -> Rows:
+    return [row(pos=str(start + 1 + step * i), hm=code) for i, code in enumerate(codes)]
+
+
+def _palindrome(start: int, code: str) -> list[str]:
+    """An A/T SNV half way along ten neighbours, its effect on `A`."""
+    return row(pos=str(start + 450), effect="A", other="T", hm=code)
+
+
+def _write(tmp_path: Path, header: list[str], rows: Rows) -> Path:
+    path = tmp_path / "GCST.h.tsv.gz"
+    padded = [cells + ["NA"] * (len(header) - len(cells)) for cells in rows]
+    path.write_bytes(gzip.compress(text(header, padded, newline="\r\n").encode()))
+    return path
+
+
+def _effects(path: Path) -> list[dict[int, tuple[str, str]]]:
+    """Each read path's ``(other, effect)`` by position; the four must agree."""
+    reader = GwasSsfReader(path)
+    batches = {
+        int(position): (str(ref), str(alt))
+        for batch in reader.stream_association_batches()
+        for position, ref, alt in zip(batch.position, batch.ref, batch.alt, strict=True)
+    }
+    return [
+        batches,
+        {a.position: (a.ref, a.alt) for a in reader.stream_associations()},
+        {v.position: (v.ref, v.alt) for v in reader.stream_variants()},
+        {m.position: (m.ref, m.alt) for m in reader.stream_metrics()},
+    ]
+
+
+def _effect_at(path: Path, position: int) -> str | None:
+    reads = _effects(path)
+    assert all(read == reads[0] for read in reads), "the read paths disagree"
+    alleles = reads[0].get(position)
+    return None if alleles is None else alleles[1]
+
+
+#: A file lifted without its strand: twenty and more ordinary SNVs of a turned stretch, far
+#: from the row asked about, were complemented.
+_LIFTED = _ordinary(TURNED + 200_000, ["12", "13"] * 12)
+_NOT_LIFTED = _ordinary(TURNED + 200_000, ["10", "11"] * 12)
+
+CASES = [
+    # In a turned stretch the neighbours say the strand, whatever the harmoniser assumed.
+    ("neighbours reverse", MAIN, TURNED, "5", ["12", "13"] * 5, [], SWAPPED),
+    ("neighbours reverse, effect flipped", MAIN, TURNED, "6", ["12"] * 10, [], SWAPPED),
+    ("neighbours reverse, so said", MAIN, TURNED, "7", ["12"] * 10, [], KEPT),
+    ("neighbours forward", MAIN, TURNED, "5", ["10", "11"] * 5, [], KEPT),
+    ("neighbours forward, not so said", MAIN, TURNED, "8", ["10"] * 10, [], SWAPPED),
+    ("neighbours reverse, unknown", MAIN, TURNED, "9", ["12"] * 10, [], SWAPPED),
+    ("neighbours forward, unknown", MAIN, TURNED, "17", ["10"] * 10, [], KEPT),
+    ("neighbours disagree", MAIN, TURNED, "5", ["10", "12"] * 5, [], DROPPED),
+    # With none, the file's other turned stretches do.
+    ("alone in a lifted file", MAIN, TURNED, "5", [], _LIFTED, SWAPPED),
+    ("alone in a file not lifted", MAIN, TURNED, "5", [], _NOT_LIFTED, KEPT),
+    ("alone, reverse, not lifted", MAIN, TURNED, "7", [], _NOT_LIFTED, KEPT),
+    ("alone", MAIN, TURNED, "5", [], [], DROPPED),
+    ("mostly reverse, lifted", MAIN, TURNED, "5", ["12"] * 7 + ["10"] * 3, _LIFTED, SWAPPED),
+    ("mostly reverse", MAIN, TURNED, "5", ["12"] * 7 + ["10"] * 3, _NOT_LIFTED, DROPPED),
+    # Outside one the harmoniser's strand stands.
+    ("not turned", MAIN, PLAIN, "5", ["12"] * 10, _LIFTED, KEPT),
+    ("not turned, unknown", MAIN, PLAIN, "9", ["10"] * 10, _LIFTED, DROPPED),
+    # The study's own alleles in the main columns: complemented wherever they are reverse.
+    ("own, neighbours reverse", OWN, TURNED, "5", ["12"] * 10, [], SWAPPED),
+    ("own, reverse and so said", OWN, TURNED, "7", ["12"] * 10, [], SWAPPED),
+    ("own, neighbours forward", OWN, TURNED, "7", ["10"] * 10, [], KEPT),
+    ("own, not turned", OWN, PLAIN, "5", ["10"] * 10, [], KEPT),
+    ("own, not turned, said reverse", OWN, PLAIN, "8", ["10"] * 10, [], SWAPPED),
+]
+
+
+@pytest.mark.parametrize(
+    ("header", "place", "code", "near", "far", "effect"),
+    [pytest.param(*case[1:], id=case[0]) for case in CASES],
+)
+def test_a_palindromic_snv_is_read_on_the_strand_its_neighbours_say(
+    tmp_path: Path, header: list[str], place: int, code: str, near: list[str], far: Rows,
+    effect: str | None,
+) -> None:
+    turns = strand_turns.grch38()
+    (turned,) = turns.hold(np.array([place + 450]))
+    assert turned == (place == TURNED), "fixture: the place is not what it is named for"
+    path = _write(tmp_path, header, [*_ordinary(place, near), _palindrome(place, code), *far])
+    assert _effect_at(path, place + 450) == effect
+
+
+def test_the_statistics_stay_with_the_effect_the_file_gives(tmp_path: Path) -> None:
+    """Only the allele changes: the file's beta and frequency are `T`'s, not `A`'s. An
+    association states both for A1, which here is `A`."""
+    rows = [*_ordinary(TURNED, ["12"] * 10), _palindrome(TURNED, "5")]
+    (found,) = [
+        a for a in GwasSsfReader(_write(tmp_path, MAIN, rows)).stream_associations()
+        if a.position == TURNED + 450
+    ]
+    assert (found.ref, found.alt, found.eaf) == ("A", "T", pytest.approx(0.8))
+    assert found.z == pytest.approx(-0.1 / 0.05)
+
+
+def test_an_ordinary_reverse_snv_of_the_older_layout_is_read_as_the_genome_spells_it(
+    tmp_path: Path,
+) -> None:
+    """Its main columns are the study's: `A`/`G` on the reverse strand is GRCh38's `T`/`C`,
+    and read as it stood it was dropped as `allele_not_reference`. In the newer layout the
+    harmoniser has complemented it already."""
+    rows = [row(pos=str(PLAIN), hm="12"), row(pos=str(PLAIN + 1), effect="g", hm="13"),
+            row(pos=str(PLAIN + 2), hm="10")]
+    for header, reverse in ((OWN, [("T", "C"), ("T", "c")]), (MAIN, [("A", "G"), ("A", "g")])):
+        (batches, associations, _, metrics) = _effects(_write(tmp_path, header, rows))
+        expected = dict(zip(range(PLAIN, PLAIN + 3), [*reverse, ("A", "G")], strict=True))
+        assert batches == associations == metrics == expected
+
+
+def test_a_row_of_unknown_strand_is_dropped_and_named(tmp_path: Path) -> None:
+    path = _write(tmp_path, MAIN, [*_ordinary(PLAIN, ["10"] * 3), _palindrome(PLAIN, "9")])
+    per_row, batched = StreamTally(), StreamTally()
+    list(GwasSsfReader(path).stream_associations(per_row))
+    list(GwasSsfReader(path).stream_association_batches(batched))
+    expected = [(f"1:{PLAIN + 450}:T:A", "hm_unplaced")]
+    assert per_row.faults.rows == batched.faults.rows == expected
+
+
+@pytest.mark.parametrize("block", [64, 1 << 22])
+def test_neighbours_count_wherever_in_the_file_they_are(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, block: int
+) -> None:
+    """The older layout's rows are in no order, and a file is read in blocks, whose edges
+    split a line: neither changes what a row's neighbours say."""
+    monkeypatch.setattr(ssf_strand, "_BLOCK", block)
+    rows = [*_ordinary(TURNED, ["12"] * 10), _palindrome(TURNED, "5"),
+            *_ordinary(PLAIN, ["10"] * 40), *_ordinary(TURNED + 200_000, ["12"] * 30)]
+    random.Random(127).shuffle(rows)
+    assert int(rows[0][1]) > int(rows[1][1]) or int(rows[1][1]) > int(rows[2][1]), "fixture: sorted"
+    assert _effect_at(_write(tmp_path, OWN, rows), TURNED + 450) == SWAPPED
+
+
+def test_an_irregular_line_moves_no_other_row(tmp_path: Path) -> None:
+    """A short line, a blank one and one with a cell too many, among rows that are changed."""
+    rows = [*_ordinary(TURNED, ["12"] * 10), _palindrome(TURNED, "5")]
+    lines = text(MAIN, rows).splitlines(keepends=True)
+    lines[3:3] = ["1\t145700050\tA\n", "\n", "\t".join([*row(pos=str(PLAIN)), "x"]) + "\n"]
+    path = tmp_path / "GCST.tsv"
+    path.write_text("".join(lines).rstrip("\n"))
+    reader = GwasSsfReader(path)
+    (alt,) = [v.alt for v in reader.stream_variants() if v.position == TURNED + 450]
+    assert alt == SWAPPED
+    assert len(list(reader.stream_variants())) == len(rows) + 1
+
+
+def test_a_quoted_cell_a_strand_needs_is_refused(tmp_path: Path) -> None:
+    rows = [row(pos=str(PLAIN), effect='"G"', hm="10")]
+    with pytest.raises(ValueError, match="quoted effect_allele cell"):
+        list(GwasSsfReader(_write(tmp_path, MAIN, rows)).stream_variants())
+
+
+def test_a_file_is_parsed_for_its_strands_once_a_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its four projections share what the first found; a file rewritten is read again."""
+    parsed: list[int] = []
+    read = ssf_strand._Rows.read
+    monkeypatch.setattr(
+        ssf_strand._Rows, "read", lambda rows, source: parsed.append(1) or read(rows, source)
+    )
+    path = _write(tmp_path, MAIN, [*_ordinary(TURNED, ["12"] * 10), _palindrome(TURNED, "5")])
+    assert _effect_at(path, TURNED + 450) == SWAPPED
+    assert len(parsed) == 1
+    rows = [*_ordinary(TURNED, ["10"] * 11), _palindrome(TURNED, "5")]
+    assert _effect_at(_write(tmp_path, MAIN, rows), TURNED + 450) == KEPT
+    assert len(parsed) == 2
+
+
+# ── where the two assemblies run in opposite directions ──────────────────────
+
+
+def test_the_turns_are_derived_from_a_chain(tmp_path: Path) -> None:
+    """A reverse chain's blocks, counted back from its target's end; a forward chain and one
+    to a contig a Store does not hold give none."""
+    chain = tmp_path / "small.chain.gz"
+    chain.write_bytes(gzip.compress(b"""\
+chain 9 chr1 1000 + 0 100 chr1 1000 + 0 100 1
+100
+
+chain 9 chr1 100000 + 200 5320 chr2 100000 - 1000 6020 2
+100\t10\t0
+20\t5000\t4900
+50
+
+chain 9 chr1 100000 + 300 400 chr1_random 100000 - 0 100 3
+100
+"""))
+    assert strand_turns.derive(chain) == [("2", 93_931, 93_980), ("2", 98_881, 99_000)]
+
+
+def test_the_committed_table_is_the_one_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    turns = strand_turns.grch38()
+    assert len(turns.starts) == 879
+    assert (turns.starts[1:] > turns.ends[:-1]).all()
+    damaged = tmp_path / "turns.tsv"
+    damaged.write_text("".join(strand_turns.TABLE.read_text().splitlines(keepends=True)[:-1]))
+    monkeypatch.setattr(strand_turns, "TABLE", damaged)
+    with pytest.raises(ValueError, match="strand-turn table recorded"):
+        strand_turns.grch38()
+
+
+def test_the_table_is_packaged_beside_its_module() -> None:
+    ran = subprocess.run(
+        [sys.executable, "-c", "from opengwasdb.variants import strand_turns as t; "
+         "print(t.TABLE.name, len(t.grch38().starts))"],
+        capture_output=True, text=True, check=True, cwd=Path(strand_turns.__file__).parents[2],
+    )
+    assert ran.stdout.split() == ["grch38-strand-turns.tsv", "879"]

@@ -48,7 +48,9 @@ class HmUnplaced(MalformedIdentity):
     in reference VCF") or 16 ("Multiple matching variants in reference VCF"). Its
     main-column position is the submitter's, which on real files is often a GRCh37
     position or one on an alt or random scaffold, so it names no variant and is
-    dropped."""
+    dropped. So is a row it could not orient: an A/T or C/G SNV whose strand neither
+    the harmoniser nor the rows beside it can tell (code 9, 17 or 18, ADR 0127), whose
+    effect may be of either allele."""
 
     reason = "hm_unplaced"
 
@@ -98,6 +100,8 @@ class ReferenceDeclaration(Protocol):
     def of_row(self, row: Mapping[str, str | None]) -> bool: ...
 
     def unplaced_row(self, row: Mapping[str, str | None]) -> bool: ...
+
+    def unstranded_row(self, row: Mapping[str, str | None]) -> bool: ...
 
     @property
     def flags_unplaced(self) -> bool: ...
@@ -426,6 +430,8 @@ def orient_or_drop(
     unplaced = declaration.unplaced_row(row)
     try:
         _refuse_unplaced(declaration, unplaced)
+        if declaration.unstranded_row(row):
+            raise HmUnplaced("nothing tells its strand")
         return orient_to_canonical(
             chromosome,
             position,
