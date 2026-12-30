@@ -3385,8 +3385,8 @@ def rescale_effects_command(
     by, on the source's wording or a numeric argument, its undone cells implying an SD within
     15% of 1 or a stated reason. A `known_sd` row reads no cell, so it takes an interaction: it
     divides by its `trait_sd`, 1 for a trait its authors standardised, in place of the SD a
-    build estimated, and states its `trait_sd_evidence`. A row of an Analysis rescaled already names, in `follows`, the
-    `at` of its last line. A `correct_sd` row is measured at each cell's own stored N, over
+    build estimated, and states its `trait_sd_evidence`. A row of an Analysis rescaled already
+    names, in `follows`, the `at` of its last line. A `correct_sd` row is measured at each cell's own stored N, over
     cells of a minor allele frequency of at least 10%, for an SD a build estimated at a
     sample_size those N contradict, and states its `stored_n_evidence`; or, where the release
     keeps no per-variant N, at the `n` it types; an SD estimated from a panel's frequencies only
