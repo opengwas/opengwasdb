@@ -3340,11 +3340,14 @@ _RESCALE_TABLE = Annotated[
     Path,
     typer.Argument(
         help="The reviewed TSV: analysis_id, basis (undo_sd, linear_0_1, label_only, "
-        "divide_sd or correct_sd), stored_effect_scale, n_cases, n_controls, source, reason, "
+        "divide_sd, correct_sd, undo_estimate, known_sd, sample_size_only or labels_only), "
+        "stored_effect_scale, n_cases, n_controls, source, reason, "
         "and, for a divide_sd row, source_unit: the unit its source measured the trait in; "
         "then, for a correct_sd row, stored_n_evidence: why the stored per-variant N, not "
         "the recorded sample_size, is the study's; then n: the one N a correct_sd row "
-        "measures by where the release keeps no per-variant N for its Analysis."
+        "measures by where the release keeps no per-variant N for its Analysis. A known_sd row "
+        "states trait_sd, its trait's SD (1 where the authors standardised it), and "
+        "trait_sd_evidence, where that is stated. Spec 21.4 lists the other optional columns."
     ),
 ]
 _RESCALE_INTO = Annotated[
@@ -3373,18 +3376,23 @@ def rescale_effects_command(
     basis gives, correct its scale columns, and swap the staged copy in. Beta follows, being z
     times SE; Z, P, EAF and stored N do not change. Any row of an `analysis_level` Analysis may
     record its `sample_size` (and `completion_reference_n`) with evidence that states it, and
-    `sample_size_only` does nothing else. A `divide_sd` row, and a `linear_0_1` row declared
+    `sample_size_only` does nothing else. Any other row may state the effect labels of spec
+    §7b, and `labels_only` does nothing else; `undo_sd` and `label_only` may give
+    `source_units`, or a log scale whose case counts are `unknown`. A `divide_sd` row, and a
+    `linear_0_1` row declared
     standardised, are measured first: the SD the Analysis's own observed cells imply. An
     `undo_estimate` row multiplies by the SD a build estimated and divided an Analysis per SD
     by, on the source's wording or a numeric argument, its undone cells implying an SD within
-    15% of 1 or a stated reason. A row of an Analysis rescaled already names, in `follows`, the
-    `at` of its last line. A `correct_sd` row is measured at each cell's own stored N, over
-    cells of a minor allele frequency of at least 10%, for an SD a build estimated at a
-    sample_size those N contradict, and states its `stored_n_evidence`; or, where the release
-    keeps no per-variant N, at the `n` it types; an SD estimated from a panel's frequencies only
-    where the panel is of the study's ancestry, the evidence names it, and the SD is flat across
-    frequency bands (ADR 0122 decision 28). Prints, as JSON, each Analysis's factor and implied
-    SD, and the cells rescaled per array."""
+    15% of 1 or a stated reason. A `known_sd` row reads no cell, so it takes an interaction: it
+    divides by its `trait_sd`, 1 for a trait its authors standardised, in place of the SD a
+    build estimated, and states its `trait_sd_evidence`. A row of an Analysis rescaled already
+    names, in `follows`, the `at` of its last line. A `correct_sd` row is measured at each
+    cell's own stored N, over cells of a minor allele frequency of at least 10%, for an SD a
+    build estimated at a sample_size those N contradict, and states its `stored_n_evidence`; or,
+    where the release keeps no per-variant N, at the `n` it types; an SD estimated from a
+    panel's frequencies only where the panel is of the study's ancestry, the evidence names it,
+    and the SD is flat across frequency bands (ADR 0122 decision 28). Prints, as JSON, each
+    Analysis's factor and implied SD, and the cells rescaled per array."""
     from opengwasdb.store.effect_rescale import EffectRescaleRefusal, rescale_effects
 
     try:

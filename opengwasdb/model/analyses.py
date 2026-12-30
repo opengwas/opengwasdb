@@ -35,6 +35,14 @@ from typing import Any
 
 import numpy as np
 
+from opengwasdb.model.effect_labels import (
+    EFFECT_LABEL_COLUMNS,
+    EFFECT_LABEL_VOCABULARIES,
+    LOG_SCALES,
+    counts_marked_missing,
+    effect_label_faults,
+    read_effect_labels,
+)
 from opengwasdb.model.enums import (
     EAF_SOURCE,
     AncestryAssignmentMethod,
@@ -64,13 +72,12 @@ ANCESTRY_PROP_PREFIX = "ancestry_prop_"
 # analyses.tsv (store-format spec §7a). `ancestry_prop_<population>` columns
 # are dynamic (one per reference population) and matched via
 # ANCESTRY_PROP_PREFIX rather than listed here.
-SHARED_CORE_COLUMNS: tuple[str, ...] = (
-    "analysis_index",
-    "analysis_id",
-    "phenotype_id",
-    "phenotype_label",
-    "analysis_label",
+#: The run of columns every `analyses.tsv` holds in this order: what beta is, then whom it was
+#: measured in.
+_SCALE_TO_COUNTS_COLUMNS: tuple[str, ...] = (
     "stored_effect_scale",
+    # What beta means beyond its scale (ADR 0128): a manifest supplies them, a build copies.
+    *EFFECT_LABEL_COLUMNS,
     "assigned_ancestry",
     "ancestry_assignment_method",
     "sample_size_kind",
@@ -78,6 +85,15 @@ SHARED_CORE_COLUMNS: tuple[str, ...] = (
     "sample_size",
     "n_cases",
     "n_controls",
+)
+
+SHARED_CORE_COLUMNS: tuple[str, ...] = (
+    "analysis_index",
+    "analysis_id",
+    "phenotype_id",
+    "phenotype_label",
+    "analysis_label",
+    *_SCALE_TO_COUNTS_COLUMNS,
     "original_effect_scale",
     "original_sd",
     "original_sd_method",
@@ -188,8 +204,10 @@ EFFECT_CONSISTENCY_COLUMNS: tuple[str, ...] = (
     *EFFECT_CONSISTENCY_SCAN_COLUMNS,
 )
 # Optional metadata a splice takes from whichever side records it. Absence means
-# unmeasured and becomes blank cells, never a zero-valued measurement (ADRs 0123/0124).
+# unmeasured and becomes blank cells, never a zero-valued measurement (ADRs 0123/0124); for
+# the effect labels, not known (ADR 0128).
 SPLICE_OPTIONAL_COLUMNS: tuple[str, ...] = (
+    *EFFECT_LABEL_COLUMNS,
     EAF_SOURCE,
     *EFFECT_CONSISTENCY_SCAN_COLUMNS,
 )
@@ -282,9 +300,8 @@ _VOCABULARIES: dict[str, type[StrEnum]] = {
     EAF_SOURCE: EafSource,
     "eaf_orientation": EafOrientationOutcome,
     EFFECT_CONSISTENCY: EffectConsistencyOutcome,
+    **EFFECT_LABEL_VOCABULARIES,
 }
-
-_CASE_CONTROL_SCALE_VALUES = {StoredEffectScale.LOG_OR.value, StoredEffectScale.LOG_HAZARD.value}
 
 
 class ColumnClass(StrEnum):
@@ -406,25 +423,25 @@ def validate_analyses(table: AnalysesTable) -> list[str]:
         # equally a missing-required-column failure from the row's point of
         # view -- it just cannot be caught by the header-level check above.
         _validate_required_values(row, analysis_id, fieldnames, errors)
-        for column, vocabulary in _VOCABULARIES.items():
-            if column not in fieldnames:
-                continue
-            value = row.get(column, "")
-            if not value:
-                continue
-            try:
-                vocabulary(value)
-            except ValueError:
-                allowed = [member.value for member in vocabulary]
-                errors.append(
-                    f"analysis {analysis_id!r} has invalid {column} {value!r}; "
-                    f"expected one of {allowed}"
-                )
+        errors.extend(_vocabulary_errors(row, analysis_id))
         _validate_counts(row, analysis_id, fieldnames, errors)
+        errors.extend(effect_label_faults(row))
         _validate_info_policy(row, analysis_id, errors)
         _validate_maf_policy(row, analysis_id, errors)
 
     return errors
+
+
+def _vocabulary_errors(row: dict[str, str], analysis_id: str) -> Iterator[str]:
+    """Each controlled cell of `row` that is outside its vocabulary; a blank is not judged."""
+    for column, vocabulary in _VOCABULARIES.items():
+        value = row.get(column, "")
+        allowed = [member.value for member in vocabulary]
+        if value and value not in allowed:
+            yield (
+                f"analysis {analysis_id!r} has invalid {column} {value!r}; "
+                f"expected one of {allowed}"
+            )
 
 
 def _validate_required_values(
@@ -492,7 +509,9 @@ def _validate_case_control_counts(
     fieldnames: set[str],
     errors: list[str],
 ) -> None:
-    if row.get("stored_effect_scale", "") not in _CASE_CONTROL_SCALE_VALUES:
+    """A log odds or log hazard row has both counts, or says they are not known
+    (`counts_marked_missing`, ADR 0128): one without the other is a fault."""
+    if row.get("stored_effect_scale", "") not in LOG_SCALES or counts_marked_missing(row):
         return
     scale = row["stored_effect_scale"]
     for column in ("n_cases", "n_controls"):
@@ -565,14 +584,7 @@ ANALYSIS_COLUMNS: tuple[str, ...] = (
     "context",
     "trait_chr",
     "trait_bp",
-    "stored_effect_scale",
-    "assigned_ancestry",
-    "ancestry_assignment_method",
-    "sample_size_kind",
-    "sample_size_scope",
-    "sample_size",
-    "n_cases",
-    "n_controls",
+    *_SCALE_TO_COUNTS_COLUMNS,
     "eaf_scope",
     EAF_SOURCE,
     "original_effect_scale",
@@ -641,6 +653,14 @@ class Analysis:
     trait_chr: str = ""
     trait_bp: str = ""
     stored_effect_scale: str = ""
+    # What beta means beyond its scale (ADR 0128, `model.effect_labels`), as the manifest
+    # said; blank is not known. None is an Analysis whose manifest or `analyses.tsv` has no
+    # such column; a table of only such Analyses is written without them.
+    effect_unit: str | None = None
+    effect_type: str | None = None
+    effect_exposure: str | None = None
+    effect_exposure_unit: str | None = None
+    effect_derivation: str | None = None
     assigned_ancestry: str = ""
     ancestry_assignment_method: str = ""
     ancestry_prop: dict[str, str] = field(default_factory=dict)  # {population: proportion}
@@ -788,6 +808,13 @@ class PassthroughMetadata:
     #: from it has none either. A builder also reads it, to keep panel frequencies out
     #: of the EAF orientation check (`build.eaf_orientation`).
     eaf_source: str | None = None
+    #: The effect labels (ADR 0128), checked against each other and the row's scale, then
+    #: copied. None where the manifest has no such column.
+    effect_unit: str | None = None
+    effect_type: str | None = None
+    effect_exposure: str | None = None
+    effect_exposure_unit: str | None = None
+    effect_derivation: str | None = None
 
     @classmethod
     def from_manifest_row(
@@ -802,6 +829,7 @@ class PassthroughMetadata:
                 if key.startswith(ANCESTRY_PROP_PREFIX) and value
             },
             eaf_source=_manifest_eaf_source(row, analysis_id),
+            **read_effect_labels(row, analysis_id),
         )
 
     def applied_to(self, analysis: Analysis) -> Analysis:
@@ -810,12 +838,13 @@ class PassthroughMetadata:
 
 
 def _written_columns(analyses: list[Analysis]) -> tuple[str, ...]:
-    """`ANALYSIS_COLUMNS`, without optional columns a release predates: EAF source
-    (ADR 0123), effect consistency (#510 and ADR 0124), the observed MAF floor, and the
-    reference N (#587), unless a build or completion recorded them."""
+    """`ANALYSIS_COLUMNS`, without optional columns a release predates: effect labels
+    (ADR 0128), EAF source (ADR 0123), effect consistency (#510 and ADR 0124), the observed
+    MAF floor, and the reference N (#587), unless a build or completion recorded them."""
     consistency = not analyses or any(a.effect_consistency is not None for a in analyses)
     scanned = _consistency_scanned(analyses)
     optional = (
+        (_effect_labels_recorded(analyses), EFFECT_LABEL_COLUMNS),
         (_eaf_source_recorded(analyses), (EAF_SOURCE,)),
         (consistency, EFFECT_CONSISTENCY_OUTCOME_COLUMNS),
         (scanned, EFFECT_CONSISTENCY_SCAN_COLUMNS),
@@ -831,6 +860,12 @@ def _consistency_scanned(analyses: list[Analysis]) -> bool:
     return not analyses or any(
         a.effect_consistency_hits_disagree is not None for a in analyses
     )
+
+
+def _effect_labels_recorded(analyses: list[Analysis]) -> bool:
+    """Whether some Analysis carries an effect label column (ADR 0128): all five are
+    written then, blank where an Analysis has none."""
+    return any(getattr(a, name) is not None for a in analyses for name in EFFECT_LABEL_COLUMNS)
 
 
 def _eaf_source_recorded(analyses: list[Analysis]) -> bool:
@@ -902,6 +937,7 @@ def _analysis_row(index: int, a: Analysis, fieldnames: tuple[str, ...]) -> dict[
         "trait_chr": a.trait_chr,
         "trait_bp": a.trait_bp,
         "stored_effect_scale": a.stored_effect_scale,
+        **_effect_label_cells(a),
         "assigned_ancestry": a.assigned_ancestry,
         "ancestry_assignment_method": a.ancestry_assignment_method,
         "sample_size_kind": a.sample_size_kind,
@@ -945,6 +981,10 @@ def _analysis_row(index: int, a: Analysis, fieldnames: tuple[str, ...]) -> dict[
     return _fitted_row(row, a, fieldnames)
 
 
+def _effect_label_cells(a: Analysis) -> dict[str, str]:
+    return {name: getattr(a, name) or "" for name in EFFECT_LABEL_COLUMNS}
+
+
 def _analysis_scan_row(a: Analysis) -> dict[str, str]:
     return {
         column: getattr(a, column) or "" for column in EFFECT_CONSISTENCY_SCAN_COLUMNS
@@ -958,13 +998,13 @@ def _fitted_row(row: dict[str, str], a: Analysis, fieldnames: tuple[str, ...]) -
         if column.startswith(ANCESTRY_PROP_PREFIX):
             row[column] = a.ancestry_prop.get(column[len(ANCESTRY_PROP_PREFIX):], "")
     optional = (
-        EAF_SOURCE, *EFFECT_CONSISTENCY_COLUMNS, *COMPLETION_FLOOR_COLUMNS,
+        *EFFECT_LABEL_COLUMNS, EAF_SOURCE, *EFFECT_CONSISTENCY_COLUMNS, *COMPLETION_FLOOR_COLUMNS,
         COMPLETION_REFERENCE_N, OBSERVED_MAF_FLOOR,
     )
     for column in optional:
-        # no Analysis says whose its frequencies are (ADR 0123), a release built before
-        # #510, not floored (#565), without a recorded reference N (#587), or built
-        # before #568
+        # no Analysis has effect labels (ADR 0128), or says whose its frequencies are
+        # (ADR 0123), a release built before #510, not floored (#565), without a recorded
+        # reference N (#587), or built before #568
         if column not in fieldnames:
             del row[column]
     return row
@@ -982,6 +1022,7 @@ def _analysis_from_row(row: dict[str, str], fieldnames: tuple[str, ...]) -> Anal
         trait_chr=row.get("trait_chr", ""),
         trait_bp=row.get("trait_bp", ""),
         stored_effect_scale=row.get("stored_effect_scale", ""),
+        **{name: row.get(name) for name in EFFECT_LABEL_COLUMNS},
         assigned_ancestry=row.get("assigned_ancestry", ""),
         ancestry_assignment_method=row.get("ancestry_assignment_method", ""),
         ancestry_prop={

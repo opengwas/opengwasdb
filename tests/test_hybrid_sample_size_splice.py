@@ -557,6 +557,51 @@ def test_a_splice_keeps_eaf_source_whichever_side_records_it(
     assert analyses_column(tmp_path / "spliced", "eaf_source") == expected
 
 
+# ── effect labels (ADR 0128) ─────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("recorded_by", ["source", "increment"])
+def test_a_splice_keeps_effect_labels_whichever_side_records_them(
+    store: Path, genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    recorded_by: str,
+) -> None:
+    """A side without the columns contributes blanks, which mean not known."""
+    from opengwasdb.model.analyses import write_analyses
+    from opengwasdb.store_reader.analyses import AnalysesTable, read_analyses
+    from tests.test_cpra_completion import _project_on_the_first_eigenvector
+
+    def label(release: Path, aid: str) -> None:
+        path = release / "analyses.tsv"
+        table = read_analyses(path)
+        named = {"effect_type": "interaction", "effect_exposure": "sex"}
+        columns = ("effect_unit", "effect_type", "effect_exposure", "effect_exposure_unit",
+                   "effect_derivation")
+        assert not set(columns) & set(table.fieldnames), "fixture: built without the columns"
+        rows = tuple({**r, **dict.fromkeys(columns, ""), **(named if r["analysis_id"] == aid
+                      else {})} for r in table.rows)
+        write_analyses(path, AnalysesTable(fieldnames=(*table.fieldnames, *columns), rows=rows))
+
+    _project_on_the_first_eigenvector(monkeypatch)
+    source = _completed(store, tmp_path, genome)
+    kept = [aid for aid in analyses_column(source, "analysis_id") if aid != REPLACED]
+    if recorded_by == "source":
+        label(source, "const")
+    increment, record = _increment(source, store, tmp_path, genome, monkeypatch,
+                                   {REPLACED: ADDED})
+    if recorded_by == "increment":
+        label(increment, REPLACED)
+
+    result = _spliced(source, increment, record, genome, tmp_path, "--drop", REPLACED)
+
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert json.loads(result.stdout)["validate"]["ok"]
+    named = "const" if recorded_by == "source" else REPLACED
+    blank = dict.fromkeys([*kept, REPLACED], "")
+    assert named in blank
+    assert analyses_column(tmp_path / "spliced", "effect_type") == {**blank, named: "interaction"}
+    assert analyses_column(tmp_path / "spliced", "effect_exposure") == {**blank, named: "sex"}
+
+
 # ── effect-consistency scans across schema versions (stores #643, ADR 0124) ──
 
 

@@ -39,6 +39,11 @@ _FULL_ANALYSIS = Analysis(
     trait_chr="7",
     trait_bp="127881331",
     stored_effect_scale="sd",
+    effect_unit="mmHg",
+    effect_type="interaction",
+    effect_exposure="smoking",
+    effect_exposure_unit="cigarettes per day",
+    effect_derivation="direct",
     original_effect_scale="sd",
     original_sd="1.0",
     original_sd_method="source_provided",
@@ -103,7 +108,8 @@ def test_analysis_columns_match_the_adr_0035_order():
     # `observed_maf_floor` for #568, beside the orientation
     # evidence, the other build-time fact about the frequencies a release stores;
     # `eaf_source` for opengwasdb#609 (ADR 0123), beside `eaf_scope`, the other thing
-    # that says how to read the `eaf` cells.
+    # that says how to read the `eaf` cells; the five `effect_*` labels for ADR 0128,
+    # beside the scale they qualify.
     assert ANALYSIS_COLUMNS == (
         "analysis_index",
         "analysis_id",
@@ -115,6 +121,11 @@ def test_analysis_columns_match_the_adr_0035_order():
         "trait_chr",
         "trait_bp",
         "stored_effect_scale",
+        "effect_unit",
+        "effect_type",
+        "effect_exposure",
+        "effect_exposure_unit",
+        "effect_derivation",
         "assigned_ancestry",
         "ancestry_assignment_method",
         "sample_size_kind",
