@@ -63,6 +63,10 @@ _MAY_DIVIDE: dict[str, str] = {
         "`divide_sd`'s factor is the reciprocal of the SD it records, and multiplies the SEs a "
         "release already stores, never a source's (ADR 0122 §9)"
     ),
+    "store/known_sd.py": (
+        "`known_sd`'s factor is the SD a build divided by over the trait's own, and multiplies "
+        "the SEs a release already stores, never a source's (ADR 0122 §35)"
+    ),
 }
 
 

@@ -113,6 +113,14 @@ from opengwasdb.store.implied_sd import (
 from opengwasdb.store.implied_sd import (
     METHOD as MEASURED_METHOD,
 )
+from opengwasdb.store.known_sd import (
+    TRAIT_SD,
+    TRAIT_SD_EVIDENCE,
+    known_sd_columns,
+    known_sd_factor,
+    known_sd_line_agrees,
+    stated_sd,
+)
 from opengwasdb.store.open import open_store
 from opengwasdb.store.rewrite import stamp_manifests
 from opengwasdb.store.se_bound import largest_decodable
@@ -176,6 +184,11 @@ class Basis(StrEnum):
     #: was per SD; its undone cells, at the N the row ends with, imply an SD within
     #: `UNDONE_WITHIN` of 1, or the row says why not (`beyond_tolerance`).
     UNDO_ESTIMATE = "undo_estimate"
+    #: Per the wrong SD, or per none, of a trait whose SD is known (`store.known_sd`): times
+    #: the SD a build divided by, over the table's `trait_sd`, which its `trait_sd_evidence`
+    #: states; 1 for a trait its authors standardised. No cell is read, so it is the one for
+    #: an interaction, whose cells are no evidence of its trait's SD.
+    KNOWN_SD = "known_sd"
     #: Only the recorded sample size is wrong: no cell moves (1), and the scale stands.
     SAMPLE_SIZE_ONLY = "sample_size_only"
     #: Only the effect labels are wrong or missing (ADR 0128): no cell moves (1), and the
@@ -277,7 +290,8 @@ SAMPLE_SIZE_KIND = "sample_size_kind"
 FOLLOWS = "follows"
 OPTIONAL_COLUMNS = (
     SOURCE_UNIT, STORED_N_EVIDENCE, TYPED_N, SD_TO_UNDO, NUMERIC_ARGUMENT, BEYOND_TOLERANCE,
-    SAMPLE_SIZE, SAMPLE_SIZE_EVIDENCE, SAMPLE_SIZE_KIND, FOLLOWS, *EFFECT_LABEL_COLUMNS,
+    SAMPLE_SIZE, SAMPLE_SIZE_EVIDENCE, SAMPLE_SIZE_KIND, FOLLOWS, TRAIT_SD,
+    TRAIT_SD_EVIDENCE, *EFFECT_LABEL_COLUMNS,
 )  # fmt: skip
 _WHOLE = re.compile(r"[1-9][0-9]*")
 #: A whole number as evidence states one: with or without thousands separators, never a
@@ -366,12 +380,16 @@ class Rescale:
     sample_size_evidence: str = ""
     #: The `at` of the line it follows, for a second rescale of its Analysis.
     follows: str = ""
+    #: The trait's SD and its evidence, for `known_sd` only.
+    trait_sd: str = ""
+    trait_sd_evidence: str = ""
 
     def stated(self) -> dict[str, str]:
         """What its row stated that its line carries where stated, by line key."""
         return {SOURCE_UNIT: self.source_unit, NUMERIC_ARGUMENT: self.numeric_argument,
                 BEYOND_TOLERANCE: self.beyond_tolerance,
-                SAMPLE_SIZE_EVIDENCE: self.sample_size_evidence, FOLLOWS: self.follows}
+                SAMPLE_SIZE_EVIDENCE: self.sample_size_evidence, FOLLOWS: self.follows,
+                TRAIT_SD: self.trait_sd, TRAIT_SD_EVIDENCE: self.trait_sd_evidence}
 
     def record(self, at: str) -> dict[str, Any]:
         """Its line of `provenance.effect_rescale.analyses`."""
@@ -604,20 +622,24 @@ def _judged(
     resized = _resized(row, basis, held)
     labels = _relabelled(row, basis, held)
     counts = _counts(row, basis, held, target)
-    factor = _FACTOR[basis](target, held, counts, implied)
+    sd, sd_evidence = stated_sd(row, wanted=basis is Basis.KNOWN_SD)
+    factor = (known_sd_factor(target, held, _divided_by(held), sd) if sd
+              else _FACTOR[basis](target, held, counts, implied))
     _require_undo(basis, row, held, implied, factor)
     panel = _flat_panel(basis, held, implied, panel)
     before = {key: held.get(key, "") for key in (*SCALE_COLUMNS, *resized, *labels)}
     ended = {**held, **counts, **labels}
     after = {**before, **counts, **labels,
-             **_after(basis, target, factor, ended, implied, unit), **resized}
+             **(known_sd_columns(sd) if sd
+                else _after(basis, target, factor, ended, implied, unit)),
+             **resized}
     require_coherent(held, after, uncounted=target in _LOG_SCALES and not any(counts.values()))
     if after == before and factor == 1.0:
         raise ValueError("nothing to correct: neither its values nor its label would change")
     return Rescale(row["analysis_id"], index, basis, factor, before, after,
                    row["source"], row["reason"], implied, unit, evidence, row.get(TYPED_N, ""),
                    panel, row.get(NUMERIC_ARGUMENT, ""), row.get(BEYOND_TOLERANCE, ""),
-                   row.get(SAMPLE_SIZE_EVIDENCE, ""), row.get(FOLLOWS, ""))
+                   row.get(SAMPLE_SIZE_EVIDENCE, ""), row.get(FOLLOWS, ""), sd, sd_evidence)
 
 
 def _relabelled(
@@ -2467,6 +2489,7 @@ _EXTRA_KEYS: Mapping[str, frozenset[frozenset[str]]] = {
         for said in (SOURCE_UNIT, NUMERIC_ARGUMENT)
         for beyond in (frozenset(), frozenset({BEYOND_TOLERANCE}))),
     Basis.SAMPLE_SIZE_ONLY.value: frozenset({frozenset()}),
+    Basis.KNOWN_SD.value: frozenset({frozenset({TRAIT_SD, TRAIT_SD_EVIDENCE})}),
 }
 #: The keys any line may hold beside its basis's: the evidence for the N it records, and the
 #: line it follows (`_chain_faults` judges which).
@@ -2534,6 +2557,7 @@ _BASIS_AGREES: Mapping[str, Callable[[Mapping[str, Any]], bool]] = {
     Basis.UNDO_ESTIMATE.value: _undo_agrees,
     Basis.SAMPLE_SIZE_ONLY.value: _keeps_scale_agrees,
     Basis.LABELS_ONLY.value: _keeps_scale_agrees,
+    Basis.KNOWN_SD.value: known_sd_line_agrees,
 }
 
 
@@ -2681,6 +2705,8 @@ _EXTRA_HOLDS: Mapping[str, Callable[[Any], bool]] = {
     BEYOND_TOLERANCE: _is_unit,
     SAMPLE_SIZE_EVIDENCE: _is_unit,
     FOLLOWS: _is_at,
+    TRAIT_SD: _is_unit,
+    TRAIT_SD_EVIDENCE: _is_unit,
 }
 
 
