@@ -2,9 +2,9 @@
 
 ## Status
 
-**Proposed**, 30 December 2026. The owner, Gibran Hemani (`explodecomputer`), asked for the
-repair to be written that day, including the rows the reader wrongly dropped. No published
-Store changes by it: each needs its own approval.
+**Accepted** by the owner, Gibran Hemani (`explodecomputer`), on 30 December 2026, including
+that an SNV whose strand nothing settles is dropped. The owner approved rebuilding and
+publishing OGS-00032 and OGS-00033 on it the same day. OGS-00011 needs its own approval.
 
 ## Context
 
@@ -58,6 +58,9 @@ reversed A/T and C/G SNVs inside the turned stretches and almost none outside th
 
 ## Consequences
 
+- A private rebuild of OGS-00032 reversed 362,238 observed Dense cells, dropped 6,924 whose
+  strand nothing told, and changed no other cell it shares with the published release. The
+  288 Analyses the rule reported fell to none. The Overflow was not compared.
 - On 53 real files, 14,240 of 16,599 A/T and C/G SNVs were on the wrong allele and 225 of
   15,766 are now, with 893 dropped. These are judged by the release's panel, and leave out the
   SNVs the package holds. A file already on GRCh38 is unchanged.
