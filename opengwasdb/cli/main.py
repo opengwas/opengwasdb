@@ -3386,13 +3386,13 @@ def rescale_effects_command(
     15% of 1 or a stated reason. A `known_sd` row reads no cell, so it takes an interaction: it
     divides by its `trait_sd`, 1 for a trait its authors standardised, in place of the SD a
     build estimated, and states its `trait_sd_evidence`. A row of an Analysis rescaled already
-    names, in `follows`, the `at` of its last line. A `correct_sd` row is measured at each cell's own stored N, over
-    cells of a minor allele frequency of at least 10%, for an SD a build estimated at a
-    sample_size those N contradict, and states its `stored_n_evidence`; or, where the release
-    keeps no per-variant N, at the `n` it types; an SD estimated from a panel's frequencies only
-    where the panel is of the study's ancestry, the evidence names it, and the SD is flat across
-    frequency bands (ADR 0122 decision 28). Prints, as JSON, each Analysis's factor and implied
-    SD, and the cells rescaled per array."""
+    names, in `follows`, the `at` of its last line. A `correct_sd` row is measured at each
+    cell's own stored N, over cells of a minor allele frequency of at least 10%, for an SD a
+    build estimated at a sample_size those N contradict, and states its `stored_n_evidence`; or,
+    where the release keeps no per-variant N, at the `n` it types; an SD estimated from a
+    panel's frequencies only where the panel is of the study's ancestry, the evidence names it,
+    and the SD is flat across frequency bands (ADR 0122 decision 28). Prints, as JSON, each
+    Analysis's factor and implied SD, and the cells rescaled per array."""
     from opengwasdb.store.effect_rescale import EffectRescaleRefusal, rescale_effects
 
     try:
