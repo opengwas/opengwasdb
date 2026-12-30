@@ -275,7 +275,13 @@ An optional, additive structure inside a Ragged component (`ragged/by_variant/`,
 The genome assembly to which every genomic coordinate in a Store Release refers — every variant coordinate, and a Trait's own position (`trait_chr`/`trait_bp`) when it has one — such as GRCh37 or GRCh38. Each Store Release declares exactly one Reference Assembly.
 
 **Stored Effect Scale**:
-The controlled scale in which an Analysis stores beta and SE: SD Units for continuous traits, Log Odds for binary traits, or Log Hazard for survival traits.
+The controlled scale in which an Analysis stores beta and SE: SD Units for continuous traits, Log Odds for binary traits, or Log Hazard for survival traits. Source Units, the last resort, are for a trait whose SD is not known; the Analysis then names the unit (ADR 0128).
+
+**Effect Type**:
+What an Analysis's beta describes: an additive effect, an interaction with a named exposure, or a main effect from an interaction model. Blank means not known, never additive (ADR 0128).
+
+**Effect Derivation**:
+How an Analysis's effects were produced: directly by a GWAS, by MTAG, or by Genomic SEM. Blank means not known, never direct (ADR 0128).
 
 **Original Effect Scale**:
 The source-reported or source-measurement scale of beta before OpenGWASDB normalisation, such as kg/m², mmol/L, log-odds, or source-specific free text. OpenGWASDB records this as provenance rather than forcing it into a strict ontology.
