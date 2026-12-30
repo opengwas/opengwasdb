@@ -62,7 +62,7 @@ reversed A/T and C/G SNVs inside the turned stretches and almost none outside th
    chain and from the groups' LD Stores, and checked by sha256, as the assembly gaps are.
 8. **`associations.palindrome_strand` checks the result** against the release's panel. It
    flags an Analysis with more than 5% of its judged SNVs on the other allele, and is skipped,
-   not passed, on a release in which it can judge none.
+   not passed, on a release in which it can judge none by a study's own frequency.
 
 ## Consequences
 

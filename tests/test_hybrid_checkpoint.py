@@ -27,6 +27,7 @@ from test_hybrid_build import (
     _write_reference_artifact,
 )
 
+import opengwasdb.readers.ssf_strand as ssf_strand
 from opengwasdb.completion.hybrid_checkpoint import (
     Finalisation,
     FinalisationRefused,
@@ -185,7 +186,13 @@ class TestCheckpointedBuild:
 
         checkpoint_dir = checkpoint_dir_for(store)
         assert not (checkpoint_dir / "pass2.done").exists()
+        shared: list[bool] = []
+        monkeypatch.setattr(
+            hybrid_build, "_resolve_column_hybrid",
+            lambda *args, **kwargs: shared.append(ssf_strand._KEPT is not None)
+            or real_column(*args, **kwargs))
         resume_hybrid_build(checkpoint_dir)
+        assert shared and all(shared), "a resumed build settles each file once too (ADR 0127)"
         assert validate_store(store).ok
         assert_hybrid_stores_match(plain, store)
         _assert_manifests_match(plain, store)

@@ -3878,6 +3878,7 @@ def _resume_requested(
     return resume_hybrid_build(checkpoint_dir, n_workers=options.n_workers)
 
 
+@kept_between_passes()
 def resume_hybrid_build(
     checkpoint_dir: str | Path, *, n_workers: int | None = None
 ) -> HybridBuildResult:

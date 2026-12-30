@@ -116,12 +116,22 @@ def test_a_band_and_a_sequence_count_as_the_whole_grid_does(store: OpenGWASDBSto
     assert _measured(target, sequence) == whole
 
 
-def test_a_release_nothing_can_be_judged_in_is_skipped_not_passed(store: OpenGWASDBStore) -> None:
+def test_a_release_nothing_can_be_judged_in_is_skipped_not_passed(
+    store: OpenGWASDBStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """No panel frequency, or none of the study's: the rule has looked at no SNV, and says so."""
     unjudged = np.array(_measured(_target(store, None), _block(_eaf(N_TURNED))))
     with pytest.raises(Skip, match="no A/T or C/G SNV"):
         list(_rule().judged(_target(store), unjudged))
     assert list(_rule().judged(_target(store), np.array([[1], [0]]))) == []
+    # Nor has it when every frequency is a panel's, which fits the panel whatever the effects are.
+    borrowed = _target(store)
+    release = borrowed.outer_release()
+    (row,) = release.analyses.rows
+    monkeypatch.setitem(row, "eaf_source", "reference_panel")
+    with pytest.raises(Skip, match="the study's own frequency"):
+        list(_rule().judged(borrowed, np.array([[100], [0]])))
+    assert len(list(_rule().judged(borrowed, np.array([[0], [100]])))) == 1
 
 
 @pytest.mark.parametrize(
