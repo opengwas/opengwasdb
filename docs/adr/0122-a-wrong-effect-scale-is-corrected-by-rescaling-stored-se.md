@@ -505,7 +505,8 @@ and divided by it, so each is stored per SD of an SD. Nineteen
 129 (ieu-a-792 to 797) are among them. Some of the 129 were rescaled already (GCST90239655
 by `correct_sd`, whose listed SD of 1.24335 the correction of the 114 moved to 1.10438), and
 the command refused a second line for any Analysis. The fixed table headers could not hold
-the new columns. ieu-a-29 (above) has the same fault, but is not among the 129. The orchestrator's rulings of 29 December 2026 settle what follows; a new
+the new columns. ieu-a-29 (above) has the same fault, but is not among the 129. The
+orchestrator's rulings of 29 December 2026 settle what follows; a new
 scale for effects in units as reported, and the interaction studies that need it, wait for
 the owner and are not part of this amendment.
 
@@ -536,16 +537,22 @@ the owner and are not part of this amendment.
     with it where the release holds it. An `analysis_level` Analysis's imputed beta and SE
     do not depend on its N, which cancels from both (`completion.precision`), so no cell
     moves. The N is applied before the factor is judged: a row is measured at it, and a
-    `correct_sd` row's typed `n` must equal it. `sample_size_only`, factor 1, does only this,
-    and keeps the scale. One table carries both kinds of row, in one step.
+    `correct_sd` row's typed `n` must equal it; an `undo_estimate` row of an Analysis without
+    per-variant N whose N is no whole number is refused, having none to be measured at.
+    `sample_size_only`, factor 1, does only this, and keeps the scale and the counts. One
+    table carries both kinds of row, in one step.
 33. **A second rescale follows the line it names.** An Analysis whose cells a line rescaled
     is refused, as before, unless its row names in `follows` the `at` of its last line; the
     same table run again then names a line that is no longer last, and is refused as the
     guard against a factor applied twice always refused it. The release's row must be what
-    that line wrote. A `sample_size_only` row moves no cell, so it is never a second
-    rescale. In the record each later line starts from the one before it, and carries
-    `follows` exactly where it rescales again; a splice keeps such a chain (`CHAINED_RECORDS`)
-    and refuses a broken one, by the record's own check.
+    its lines wrote, each column as the last line that wrote it left it. A row of a basis
+    that moves no cell (`label_only`, `sample_size_only`) is never a second rescale: it needs
+    no `follows`, and is refused one. In the record each later line starts from the one
+    before it, and a line of a basis that moves cells carries `follows` exactly where it
+    rescales again; a splice keeps such a chain (`CHAINED_RECORDS`) and refuses a broken
+    one, by the record's own check, and the command holds the record it would write to that
+    check before it writes a cell, so it never publishes one no later run could read
+    (independent review of 6276b5b5, 30 December 2026).
 34. **A table's optional columns are named, not placed**: any of them, in any order, each
     once; an unknown or repeated column is refused, naming it, and each is refused on a row
     whose basis does not read it.

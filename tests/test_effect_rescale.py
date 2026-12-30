@@ -2009,6 +2009,11 @@ def test_undo_estimate_takes_a_numeric_argument_or_a_reason_beyond_its_guard(
      r"'r': undo_estimate needs the source's wording \(source_unit\) or a numeric_argument"),
     (undo_row("r", source_unit="mg/dL"),
      r"'r': undo_estimate: source_unit 'mg/dL' does not say the trait was standardised"),
+    # Words that negate it say the opposite (review of 6276b5b5).
+    (undo_row("r", source_unit="unstandardised mg/dL, not normalised"),
+     r"'r': undo_estimate: source_unit 'unstandardised mg/dL, not normalised' does not say"),
+    (undo_row("r", source_unit="non-standardized concentration"),
+     r"'r': undo_estimate: source_unit 'non-standardized concentration' does not say"),
     (undo_row("r", source_unit="", numeric_argument="its effects match a per-SD study's"),
      r"'r': undo_estimate: its numeric_argument .* states no number"),
     (undo_row("r", numeric_argument=NUMERIC_ARGUMENT),
@@ -2135,6 +2140,10 @@ def test_sample_size_only_moves_the_recorded_n_with_its_reference_n_and_no_cell(
     (named_row("const", "sample_size_only", sample_size="8000", sample_size_evidence=N_EVIDENCE,
                sample_size_kind="guess"),
      r"'const': its sample_size_kind 'guess' is not one"),
+    # It records a sample size and nothing else: not counts the release does not hold.
+    (named_row("const", "sample_size_only", sample_size="8000", sample_size_evidence=N_EVIDENCE,
+               n_cases="3000", n_controls="5000"),
+     r"'const': sample_size_only keeps the counts: the release holds n_cases '', not '3000'"),
 ])  # fmt: skip
 def test_a_sample_size_row_the_release_contradicts_is_refused_by_name(
     completed_study: Path, tmp_path: Path, row: dict[str, str], message: str
@@ -2222,6 +2231,72 @@ def test_a_second_rescale_of_a_release_its_last_line_does_not_describe_is_refuse
     with pytest.raises(EffectRescaleRefusal, match=r"'r': its original_sd '1.3' is not what "
                        r"the line it follows wrote \('1.2\d*'\)"):
         rescale_effects(release, write_named(tmp_path / "t.tsv", [row]), plan_only=True)
+
+
+def test_a_row_that_moves_no_cell_names_no_line_it_follows(
+    n_typed: dict[str, Any], tmp_path: Path
+) -> None:
+    """`follows` marks a second factor; a row that moves no cell never is one, so naming a line
+    is refused rather than written into a record that every later run would refuse (review of
+    6276b5b5)."""
+    release = n_typed["path"]
+    (first,) = [line for line in _manifest(release)["provenance"]["effect_rescale"]["analyses"]
+                if line["analysis_id"] == "r"]
+    row = {**named_row("r", "sample_size_only", sample_size="5000",
+                       sample_size_evidence="one n of 5,000 in its file"), "follows": first["at"]}
+    with pytest.raises(EffectRescaleRefusal, match=r"'r': sample_size_only moves no cell, so it "
+                       r"follows no line"):
+        rescale_effects(release, write_named(tmp_path / "t.tsv", [row]), plan_only=True)
+
+
+def test_a_plan_whose_record_would_not_read_back_is_refused(
+    n_typed: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The record a run would write is held to `record_faults` at the plan, before any cell is
+    written: a release no later run could read is never published."""
+    release = n_typed["path"]
+    table = write_named(tmp_path / "n.tsv", [named_row(
+        "r", "sample_size_only", sample_size="5000",
+        sample_size_evidence="one n of 5,000 in its file")])
+    real = effect_rescale.record_faults
+
+    def planted(record: Any) -> list[str]:  # faults only the record this run would write
+        new = any(line["basis"] == "sample_size_only" for line in record["analyses"])
+        return [*real(record), *(["planted"] if new else [])]
+
+    monkeypatch.setattr(effect_rescale, "record_faults", planted)
+    with pytest.raises(EffectRescaleRefusal, match=r"the record it would write is not one it reads"
+                       r" back: planted"):
+        rescale_effects(release, table, into=tmp_path / "fixed")
+    assert not (tmp_path / "fixed").exists()
+
+
+def test_drift_is_judged_against_what_each_column_s_last_writer_wrote() -> None:
+    """Every drifted column is named, and an N an earlier line wrote is held even where the
+    last line did not record one (review of 6276b5b5)."""
+    scale = dict.fromkeys(effect_rescale.SCALE_COLUMNS, "")
+    first = {"to": {**scale, "original_sd": "1.2", "sample_size": "5000"}}
+    last = {"to": {**scale, "original_sd": "1.2"}}
+    held = {**scale, "original_sd": "1.3", "original_sd_method": "x", "sample_size": "20000"}
+    fault = effect_rescale._drift_fault("r", held, [first, last])
+    assert fault is not None
+    for column, was, wrote in (("original_sd", "1.3", "1.2"), ("original_sd_method", "x", ""),
+                               ("sample_size", "20000", "5000")):
+        assert f"its {column} {was!r} is not what the line it follows wrote ({wrote!r})" in fault
+
+
+def test_undo_estimate_refuses_an_n_that_is_no_whole_number(per_sd: Path, tmp_path: Path) -> None:
+    """Without per-variant N, its cells are measured at its one N, above the frequency floor;
+    a recorded N that is no whole number gives none to measure by, so the row is refused rather
+    than measured another way and recorded in a shape no reader accepts (review of 6276b5b5)."""
+    release = copied(per_sd, tmp_path)
+    rows = read_analyses(release / "analyses.tsv").rows
+    write_analysis_columns(release / "analyses.tsv", {"sample_size": [
+        "20000.5" if r["analysis_id"] == "r" else r["sample_size"] for r in rows]})
+    with pytest.raises(EffectRescaleRefusal, match=r"'r': undo_estimate: its sample_size "
+                       r"'20000.5' is no whole number of people"):
+        rescale_effects(release, write_named(tmp_path / "t.tsv", [undo_row("r")]),
+                        plan_only=True)
 
 
 def test_a_splice_keeps_an_analysis_s_chained_lines_and_refuses_a_broken_chain(
