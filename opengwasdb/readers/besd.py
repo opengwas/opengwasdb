@@ -31,12 +31,14 @@ from opengwasdb.layouts.ragged.besd_reader import iter_esi, read_besd_probe, rea
 from opengwasdb.model.enums import StoredEffectScale
 from opengwasdb.readers import interface
 from opengwasdb.readers.gwas_vcf import oriented_variant
+from opengwasdb.readers.indel_references import IndelReferences, effect_is_reference
 from opengwasdb.readers.orientation import a1_frequencies, is_palindromic, swap
 from opengwasdb.readers.rows import MetricsChunk, ReaderBatch
 from opengwasdb.stats import parse_af
 from opengwasdb.store_reader.identity import MalformedIdentity, normalise_chromosome
 from opengwasdb.variants.normalise import (
     allele_fault,
+    canonical_alid,
     chromosome_fault,
     oriented_alid,
     undeclared_reference,
@@ -148,7 +150,12 @@ class BesdSource:
         )
 
 
-def load_besd_source(prefix: str | Path, *, liftover: object | None = None) -> BesdSource:
+def load_besd_source(
+    prefix: str | Path,
+    *,
+    liftover: object | None = None,
+    indel_references: IndelReferences | None = None,
+) -> BesdSource:
     """Read one BESD file set's `.epi` probes and `.esi` variants, once.
 
     `liftover`, when set, lifts each `.esi` row to the reference build before
@@ -156,21 +163,28 @@ def load_besd_source(prefix: str | Path, *, liftover: object | None = None) -> B
     mapping, alleles complemented on a reverse-strand one, and an indel or an
     ambiguous mapping refused rather than placed by position alone.
 
-    A file set is read once per process for each lift, and shared by every
+    ``indel_references``, given, names the reference of the indels a build was told of
+    (ADR 0129): each is oriented reference first, and every other indel stays malformed.
+    It names them in the file set's own assembly, so it is not read with a lift.
+
+    A file set is read once per process for each lift and table, and shared by every
     probe's reader; one rewritten since is read again.
     """
+    if liftover is not None and indel_references is not None:
+        raise ValueError("indel references are read in the file set's own assembly, never lifted")
     esi, epi, _besd = besd_member_files(prefix)
     stamps = tuple((member.stat().st_size, member.stat().st_mtime_ns) for member in (esi, epi))
-    return _load(Path(prefix).resolve(), liftover, stamps)
+    return _load(Path(prefix).resolve(), liftover, indel_references, stamps)
 
 
 @lru_cache(maxsize=4)
 def _load(
-    prefix: Path, liftover: object | None, _stamps: tuple[tuple[int, int], ...]
+    prefix: Path, liftover: object | None, indel_references: IndelReferences | None,
+    _stamps: tuple[tuple[int, int], ...],
 ) -> BesdSource:
     esi, epi, _besd = besd_member_files(prefix)
     probes = _probe_rows(epi)
-    columns = _EsiColumns()
+    columns = _EsiColumns(indel_references)
     for variant in iter_esi(esi):
         columns.add(variant.row_idx, variant.chromosome, variant.bp, variant.a1 or "",
                     variant.a2 or "", variant.snp_id, variant.freq, liftover)
@@ -181,6 +195,7 @@ def _load(
 class _EsiColumns:
     """A `.esi`'s rows as they are read, before they become `BesdSource`'s arrays."""
 
+    indel_references: IndelReferences | None = None
     alid: list[str] = field(default_factory=list)
     flipped: bytearray = field(default_factory=bytearray)
     palindromic: bytearray = field(default_factory=bytearray)
@@ -197,16 +212,26 @@ class _EsiColumns:
     def add(self, row: int, chrom: str, bp: int, a1: str, a2: str, snp_id: str,
             freq: float | None, liftover: object | None) -> None:
         chromosome = self._chromosome(chrom)
-        fault = (
-            chromosome
-            if isinstance(chromosome, MalformedIdentity)
-            else allele_fault(a1, a2) or undeclared_reference(a1, a2, other_is_reference=False)
-        )
+        a1_is_reference: bool | None = None
+        fault: MalformedIdentity | None
+        if isinstance(chromosome, MalformedIdentity):
+            fault = chromosome
+        else:
+            fault = allele_fault(a1, a2)
+            if fault is None:
+                a1_is_reference = effect_is_reference(
+                    self.indel_references, chromosome, bp, a1, a2
+                )
+                fault = undeclared_reference(
+                    a1, a2, other_is_reference=a1_is_reference is not None
+                )
         if fault is not None:
             self.malformed[row] = fault.reason
             alid, flipped = "", False
         else:
-            alid, flipped = _oriented(liftover, str(chromosome), chrom, bp, a1, a2)
+            alid, flipped = _oriented(
+                liftover, str(chromosome), chrom, bp, a1, a2, a1_is_reference
+            )
         self.alid.append(alid)
         self.flipped.append(flipped)
         self.palindromic.append(is_palindromic(a1, a2))
@@ -246,19 +271,27 @@ class _EsiColumns:
 
 
 def _oriented(
-    liftover: object | None, chromosome: str, chrom: str, bp: int, a1: str, a2: str
+    liftover: object | None, chromosome: str, chrom: str, bp: int, a1: str, a2: str,
+    a1_is_reference: bool | None = None,
 ) -> tuple[str, bool]:
     """One well-formed row's ``(alid, flipped)``, ``("", False)`` where it names none.
 
     `a1` is the `.esi`'s effect allele. Unlifted, the row is oriented where it
     is, by `oriented_alid`; lifted, by `oriented_variant` on the reference build.
+    An indel whose reference is known (``a1_is_reference``) is spelt reference first,
+    so its `a1` is A1 where it is the reference.
     """
     if liftover is not None:
         orientation = oriented_variant(liftover, chrom, str(bp), a1, a2, other_is_reference=False)
         return ("", False) if orientation is None else (
             orientation.variant.alid, orientation.flipped
         )
-    oriented = oriented_alid(chromosome, bp, a1, a2, other_is_reference=False) if bp > 0 else None
+    if bp <= 0:
+        return "", False
+    if a1_is_reference is not None:
+        ref, alt = (a1, a2) if a1_is_reference else (a2, a1)
+        return canonical_alid(chromosome, bp, ref, alt), not a1_is_reference
+    oriented = oriented_alid(chromosome, bp, a1, a2, other_is_reference=False)
     return ("", False) if oriented is None else oriented
 
 
@@ -287,7 +320,8 @@ class BesdProbeReader:
     its declared assembly (`source`, read once per process from ``prefix``).
     ``aligned``, given, is the same file set lifted onto the reference build:
     the metric blocks and sites are read from it, as every reader opened with
-    a lift presents its annotation projections. Each projection's z and
+    a lift presents its annotation projections. ``indel_references`` is what a build
+    was told of the file set's indels (`load_besd_source`). Each projection's z and
     frequency are therefore on the A1 of the alleles it reports.
 
     The metrics projection follows the tabular usability rule -- a finite beta;
@@ -310,6 +344,7 @@ class BesdProbeReader:
     probe_id: str
     stored_effect_scale: StoredEffectScale | None = None
     aligned: BesdSource | None = None
+    indel_references: IndelReferences | None = None
 
     def __post_init__(self) -> None:
         if self.aligned is not None and self.aligned.prefix != Path(self.prefix).resolve():
@@ -321,7 +356,7 @@ class BesdProbeReader:
     @cached_property
     def source(self) -> BesdSource:
         """The file set in its declared assembly (`load_besd_source`, read once)."""
-        return load_besd_source(self.prefix)
+        return load_besd_source(self.prefix, indel_references=self.indel_references)
 
     @property
     def annotated(self) -> BesdSource:

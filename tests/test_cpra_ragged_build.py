@@ -15,6 +15,7 @@ import gzip
 import json
 import re
 from collections.abc import Sequence
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,7 @@ from opengwasdb.layouts.ragged.build_besd import build_ragged_from_besd
 from opengwasdb.variants.routing.lift_rsid import LiftRsidCheck
 from tests.admission_helpers import lift_collision_ledger
 from tests.besd_fixtures import write_besd_sparse_3f, write_epi, write_esi
+from tests.cpra_genome import contig
 from tests.cpra_stores import (
     assert_records_its_observed_floors,
     assert_values,
@@ -38,6 +40,7 @@ from tests.dbsnp_writer_fixtures import (
     LIFT_RSID_CASES,
     dbsnp_writer_table,
     lift_rsid_dbsnp,
+    primary_genome,
     run_ragged_writer,
 )
 from tests.dbsnp_writer_fixtures import genome as genome
@@ -290,7 +293,7 @@ def _file_set(directory: Path, rows: list, ids: list[str] | None = None) -> Path
 
 def _build_besd(
     tmp: Path, genome: Path | None, rows: list, build: str = "hg38",
-    *, ids: list[str] | None = None, dbsnp: Path | None = None,
+    *, ids: list[str] | None = None, dbsnp: Path | None = None, indels: Path | None = None,
 ) -> Path:
     tmp.mkdir(exist_ok=True)
     store = tmp / "besd.opengwasdb"
@@ -301,6 +304,7 @@ def _build_besd(
         "--source-build", build, "--store-esi-eaf", "--allow-unverified-eaf",
         "--chain-file", str(write_two_strand_chain(tmp / "two.chain")),
     ]
+    args += [] if indels is None else ["--indel-references", str(indels)]
     run_ragged_writer(args, genome, tmp / "dbsnp", dbsnp)
     return store
 
@@ -422,3 +426,123 @@ def test_a_besd_collision_ledger_names_the_ref_second_target_as_cpra(
     ]
 
 
+# ── Ragged BESD, its indels' references named (ADR 0129) ─────────────────────
+
+
+def _indel_table(path: Path, rows: list[tuple[str, int, str, str]]) -> Path:
+    """An `--indel-references` table of ``rows``, with a column no reader needs."""
+    path.write_text(
+        "snp_id\tchromosome\tposition\tref\talt\n"
+        + "".join("\t".join(("rs", *map(str, row))) + "\n" for row in rows),
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_a_besd_indel_is_stored_where_its_reference_is_named(
+    genome: Path, tmp_path: Path
+) -> None:
+    """Each named indel is checked against GRCh38, normalised and signed for ALT whichever
+    of its alleles is `a1`; an SNV beside them is as it was, and an unnamed one drops."""
+    rows = [
+        _GRCH38[0],
+        # In the homopolymer both readings fit the genome, so only the table can say.
+        # Named a deletion: 1:100004:CA:C, a1 A the ALT. z = 2, EAF 0.3.
+        (("1", 100_007, "A", "AA", "0.3"), (0.1, 0.05)),
+        # a1 G is the reference: 1:100009:G:GT, flipped. z = -(0.3 / 0.1), EAF 1 - 0.4.
+        (("1", 100_009, "g", "GT", "0.4"), (0.3, 0.1)),
+        # Named TA at a genome TT.
+        (("1", 100_019, "T", "TA", "0.5"), (0.2, 0.1)),
+        # Not in the table.
+        (("1", 100_015, "C", "CAA", "0.5"), (0.2, 0.1)),
+    ]
+    named = [("chr1", 100_007, "AA", "A"), ("1", 100_009, "G", "GT"), ("1", 100_019, "TA", "T"),
+             ("1", 100_021, "A", "AC")]
+    store = _build_besd(
+        tmp_path / "deletion", genome, rows, indels=_indel_table(tmp_path / "a.tsv", named)
+    )
+    others = {"1:100011:C:T": ("p1", 2.0, 0.7), "1:100009:G:GT": ("p1", -3.0, 0.6)}
+    assert_values(values(store), {**others, "1:100004:CA:C": ("p1", 2.0, 0.3)})
+    assert dropped(store) == {
+        "p1": {"indel_reference_mismatch": 1, "indel_reference_undeclared": 1}
+    }
+    block = json.loads((store / "manifest.json").read_text())["provenance"]["indel_references"]
+    assert {k: v for k, v in block.items() if k.startswith("n_")} == {
+        "n_indels": 4, "n_esi_rows_declared": 3, "n_esi_rows_undeclared": 1,
+    }
+    # Named an insertion instead, the same row is another variant, signed the other way.
+    named[0] = ("1", 100_007, "A", "AA")
+    insertion = _build_besd(
+        tmp_path / "insertion", genome, rows, indels=_indel_table(tmp_path / "b.tsv", named)
+    )
+    assert_values(values(insertion), {**others, "1:100004:C:CA": ("p1", -2.0, 0.7)})
+    # Two spellings of one deletion claim one CPRA, and neither is kept (spec §4.1).
+    twice = _build_besd(
+        tmp_path / "twice", genome, [
+            rows[0], rows[1], (("1", 100_005, "AA", "A", "0.7"), (0.1, 0.05)),
+        ], indels=_indel_table(
+            tmp_path / "c.tsv", [("1", 100_007, "AA", "A"), ("1", 100_005, "AA", "A")]
+        ),
+    )
+    assert_values(values(twice), {"1:100011:C:T": ("p1", 2.0, 0.7)})
+    assert dropped(twice) == {"p1": {"off_axis": 2}}
+
+
+def test_a_lifted_besd_indel_is_placed_by_its_reference_span(tmp_path: Path) -> None:
+    """hg19 chr3 lifts forward and chr2 onto the reverse strand, where the indel is
+    re-anchored: hg19 2:899992:CT:C, in TTTT, is GRCh38's 2:100004:CA:C, in AAAA."""
+    genome = primary_genome(tmp_path / "grch38.bytes", chr2=contig())
+    first = STRAND_CHAIN_SIZE - 100_009 + 1
+    assert first == 899_992
+    rows = [
+        (("3", 100_007, "A", "AA", "0.3"), (0.1, 0.05)),
+        # a1 CT is the reference: flipped. z = -(0.4 / 0.1), EAF 1 - 0.25.
+        (("2", first, "CT", "C", "0.25"), (0.4, 0.1)),
+        # An SNV beside it: hg19 G/A at GRCh38 C (100011), so C>T with a1 A the ALT.
+        (("2", first - 2, "A", "G", "0.1"), (0.5, 0.1)),
+        # Named TA at a genome TT.
+        (("3", 100_019, "T", "TA", "0.5"), (0.2, 0.1)),
+        (("3", 100_015, "C", "CAA", "0.5"), (0.2, 0.1)),
+    ]
+    store = _build_besd(
+        tmp_path / "lifted", genome, rows, build="hg19", indels=_indel_table(
+            tmp_path / "indels.tsv",
+            [("3", 100_007, "AA", "A"), ("2", first, "CT", "C"), ("3", 100_019, "TA", "T")],
+        ),
+    )
+    assert_values(values(store), {
+        "2:100004:CA:C": ("p1", -4.0, 0.75),
+        "2:100011:C:T": ("p1", 5.0, 0.1),
+        "3:100004:CA:C": ("p1", 2.0, 0.3),
+    })
+    assert source_cpras(store) == {
+        "2:100004:CA:C": "2:899992:CT:C",
+        "2:100011:C:T": "2:899990:G:A",
+        "3:100004:CA:C": "3:100007:AA:A",
+    }
+    assert dropped(store) == {
+        "p1": {"lift_reference_mismatch": 1, "indel_reference_undeclared": 1}
+    }
+
+
+@pytest.mark.parametrize(("rows", "said"), [
+    ([("1", 100_007, "AA", "A"), ("1", 100_007, "A", "AA")], "both alleles as its reference"),
+    ([("1", 100_007, "A", "C")], "is no indel"),
+    ([("1", 100_007, "A", "<DEL>")], ":2: "),
+    ([("1", 0, "AA", "A")], "is not a position"),
+    ([("1", 100_008, "AA", "A")], "names none of the .esi's 1 indels"),
+])
+def test_an_indel_reference_table_that_cannot_be_trusted_is_refused(
+    genome: Path, tmp_path: Path, rows: list, said: str
+) -> None:
+    prefix = _file_set(tmp_path / "source", [(("1", 100_007, "A", "AA", "0.3"), (0.1, 0.05))])
+    table = _indel_table(tmp_path / "indels.tsv", rows)
+    build = partial(
+        build_ragged_from_besd, prefix, tmp_path / "out", store_id="cpra", release_id="r1",
+        association_coverage="cis", indel_references=table,
+    )
+    with pytest.raises(ValueError, match=re.escape(said)):
+        build(byte_genome=genome, dbsnp=dbsnp_writer_table(tmp_path / "dbsnp", genome))
+    with pytest.raises(ValueError, match="indel_references needs byte_genome"):
+        build()
+    assert not (tmp_path / "out").exists()
