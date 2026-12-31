@@ -80,8 +80,8 @@ def _measured(target: Target, block: Block) -> list[list[int]]:
 
 def _judged(target: Target, fits: int, swapped: int) -> list[Finding]:
     """What the rule says of one Analysis's counts, no variant's being given."""
-    none = np.zeros((2, 0), dtype=np.int64)
-    return list(_rule().judged(target, ps.Counts(np.array([[fits], [swapped]]), none)))
+    return list(_rule().judged(target, _rule().zero + ps.Counts(
+        np.array([[fits], [swapped]]), np.empty(0, np.int64), np.empty((2, 0), np.int64))))
 
 
 def test_only_palindromes_of_a_turned_stretch_are_counted(store: OpenGWASDBStore) -> None:
@@ -183,8 +183,12 @@ def test_a_variant_wrong_in_many_analyses_is_an_error_though_no_analysis_is(
         analysis=np.repeat(np.arange(n), rows), variant=np.tile(np.arange(rows), n),
     ))
     in_bands = sum((_rule().measure(target, part) for part in parts), start=_rule().zero)
+    assert parts and _rule().measure(target, parts[0]).rows.tolist() == [10, 11], (
+        "a block hands back the variants it touched, and no more")
+    # As the scan's driver leaves it: what the pass read is let go before anything is judged.
+    unread = _target(store, None)
     for counts in (band, sequence, in_bands):
-        found = list(_rule().judged(_target(store), counts))
+        found = list(_rule().judged(unread, counts))
         assert [f.severity for f in found] == ([Severity.ERROR] if flagged else [])
         if flagged:
             assert f"1:{TURNED + 2}: {wrong} of {n}" in found[0].message

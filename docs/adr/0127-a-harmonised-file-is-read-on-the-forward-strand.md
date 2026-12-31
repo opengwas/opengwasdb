@@ -30,10 +30,11 @@ reversed A/T and C/G SNVs inside the turned stretches and almost none outside th
    with `hm_code` as a source whose bytes hold every SNV on the forward strand. All four
    projections read those bytes, so none can orient a row differently.
 2. **In a turned stretch, the ordinary SNVs near an A/T or C/G SNV say its strand**, whatever
-   the harmoniser gave it: at least 3 within its 10 kb bin and the bin on each side, in its
-   own stretch or one of the same kind within 1 kb of it, end to end. A stretch further off, or of the
-   other kind, says nothing: it may be on the other strand. At least 90% reverse, or 10% or
-   less, is an answer.
+   the harmoniser gave it: at least 3 within its 10 kb bin and the bin on each side, in the
+   same run of stretches and on stretches of the same kind, turned or `either`. A run is
+   stretches each within 1 kb of the next, so one of its SNVs may be further off than that.
+   Another run, however near, says nothing: it may be on the other strand. At least 90%
+   reverse, or 10% or less, is an answer.
 3. **A file whose turned stretches are at least 65% reverse was lifted without its strand.**
    In such a file half is enough, and an SNV with no neighbours is on the reverse strand. In a
    file at 10% or less, one with no neighbours keeps the harmoniser's strand.
@@ -110,10 +111,15 @@ reversed A/T and C/G SNVs inside the turned stretches and almost none outside th
   SNVs came on the wrong allele. 0.57.1 left 5,453 there and this leaves 695 of 636,828, with
   8.4% of all dropped, against 8.6%. Two more files are not scored: GCST010776 and GCST90654628
   are of mixed ancestry, so one group's panel does not tell their alleles.
-- **Neighbours are asked across stretches of one kind within 1 kb.** Asking only an `either`
-  SNV's own stretch drops 70,000 more of those files' 2.2 million, and of the 17,447 that can
-  be judged among what that gives up, 16 are wrong. Keeping an `either` SNV's neighbours'
-  answer in a file whose frequencies contradict its neighbours is wrong in 27 of 2,690.
+- **Neighbours are asked across a run, not only within 1 kb.** For an SNV in an `either`
+  stretch the choice trades a few wrong for many dropped. Over those files, with 2.2 million
+  such SNVs and 636,828 judged: asking the run leaves 39 `either` SNVs wrong of 35,719, a rate
+  of 0.11%, the same as in the turned stretches. Asking only stretches within 1 kb of its own
+  leaves 28 of 29,799 and drops 20,315 more. Asking only its own drops 70,000 more. Asking
+  every SNV within 1 kb of its stretch is worse than any, 118 wrong: a run's disagreement is
+  what drops the doubtful ones.
+- **An `either` SNV's neighbours are not kept in a file whose frequencies do not bear its
+  neighbours out.** They are wrong in 27 of 2,690.
 - **What is left is mostly the sources'.** One consortium's files hold the same few SNVs on the
   other allele, though 200 neighbours of each agree on its strand.
 - A release built before this holds what the old reader gave it. It must be built again from

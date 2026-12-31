@@ -98,35 +98,45 @@ def _judged_rows(target: Target) -> np.ndarray:
 @dataclass(frozen=True)
 class Counts:
     """The judged cells that fit the panel and those on the other allele, a row each: per
-    Analysis, and per judged row of the component (`_judged_rows`)."""
+    Analysis, and per variant of ``rows``, the component's rows that some cell judged. It
+    holds only those, so a block hands back what it touched, and names them, so judging it
+    reads nothing again."""
 
     by_analysis: np.ndarray
+    rows: np.ndarray
     by_variant: np.ndarray
 
     def __add__(self, other: Counts) -> Counts:
-        return Counts(
-            self.by_analysis + other.by_analysis, self.by_variant + other.by_variant
-        )
+        rows, at = np.unique(np.concatenate([self.rows, other.rows]), return_inverse=True)
+        by_variant = np.zeros((2, len(rows)), dtype=np.int64)
+        parts = np.concatenate([self.by_variant, other.by_variant], axis=1)
+        for kind in (_FITS, _SWAPPED):
+            np.add.at(by_variant[kind], at, parts[kind])
+        return Counts(self.by_analysis + other.by_analysis, rows, by_variant)
 
 
-_ZERO = Counts(np.zeros((2, 1), dtype=np.int64), np.zeros((2, 1), dtype=np.int64))
+def _no_variant(by_analysis: np.ndarray) -> Counts:
+    return Counts(by_analysis, np.empty(0, dtype=np.int64), np.empty((2, 0), dtype=np.int64))
+
+
+_ZERO = _no_variant(np.zeros((2, 1), dtype=np.int64))
 
 
 def _measure(target: Target, block: Block) -> Counts:
     by_analysis = np.zeros((2, block.n_analyses), dtype=np.int64)
     if block.eaf is None or _REFERENCE not in target.group:
-        return Counts(by_analysis, _ZERO.by_variant)
+        return _no_variant(by_analysis)
     rows = _judged_rows(target)
-    by_variant = np.zeros((2, len(rows)), dtype=np.int64)
     if block.variant is not None:
         at = np.flatnonzero(np.isin(block.variant, rows))
-        which = np.searchsorted(rows, block.variant[at])
+        rows, which = np.unique(block.variant[at], return_inverse=True)
     else:
         first = block.offset // block.n_analyses
-        which = np.arange(*np.searchsorted(rows, (first, first + block.rows)))
-        at = rows[which] - first
+        rows = rows[slice(*np.searchsorted(rows, (first, first + block.rows)))]
+        at, which = rows - first, np.arange(len(rows))
     if not len(at):
-        return Counts(by_analysis, by_variant)
+        return _no_variant(by_analysis)
+    by_variant = np.zeros((2, len(rows)), dtype=np.int64)
     panel = per_variant(target, _REFERENCE)[rows[which]]
     panel = panel if block.analysis is not None else panel[:, None]
     eaf = np.where(block.observed[at], block.eaf[at], np.nan)
@@ -139,8 +149,9 @@ def _measure(target: Target, block: Block) -> Counts:
             by_variant[kind] = np.bincount(which[fits & own[analysis]], minlength=len(rows))
         else:
             by_analysis[kind] = fits.sum(axis=0)
-            by_variant[kind, which] = fits[:, own].sum(axis=1)
-    return Counts(by_analysis, by_variant)
+            by_variant[kind] = fits[:, own].sum(axis=1)
+    held = by_variant.any(axis=0)
+    return Counts(by_analysis, rows[held], by_variant[:, held])
 
 
 def _own(target: Target, n_analyses: int) -> np.ndarray:
@@ -165,11 +176,11 @@ def _borrowed(target: Target) -> set[int]:
 
 def _judge(target: Target, counts: Counts) -> Iterator[str]:
     """The component's variants, then the release's Analyses, over a Hybrid's components."""
-    yield from _variants(target, counts.by_variant)
+    yield from _variants(target, counts.rows, counts.by_variant)
     yield from _analyses(target, counts.by_analysis)
 
 
-def _variants(target: Target, counts: np.ndarray) -> Iterator[str]:
+def _variants(target: Target, rows: np.ndarray, counts: np.ndarray) -> Iterator[str]:
     judged = counts.sum(axis=0)
     share = counts[_SWAPPED] / np.maximum(judged, 1)
     flagged = np.flatnonzero((judged >= MIN_JUDGED) & (share > MAX_VARIANT_SHARE))
@@ -177,8 +188,7 @@ def _variants(target: Target, counts: np.ndarray) -> Iterator[str]:
         return
     worst = flagged[np.argsort(-share[flagged], kind="stable")][:_NAMED]
     axis = target.variant_axis
-    identity = axis.identity_by_indices(
-        _judged_rows(target)[worst], expect_space=axis.index_space)
+    identity = axis.identity_by_indices(rows[worst], expect_space=axis.index_space)
     places = zip(identity["chromosome"].tolist(), identity["position"].tolist(), strict=True)
     named = "; ".join(
         f"{chromosome}:{position}: {counts[_SWAPPED, i]:,} of {judged[i]:,}"
