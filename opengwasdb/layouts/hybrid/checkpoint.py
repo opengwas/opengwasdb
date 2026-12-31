@@ -170,7 +170,10 @@ __all__ = [
 #: **14** (opengwasdb#367): a harmonised file's SNVs are read on the forward strand (ADR
 #: 0127). A format-13 checkpoint's spills may hold A/T and C/G SNVs' effects on the other
 #: allele, as an engine before 0.57.0 read them, and nothing in it says which.
-CHECKPOINT_FORMAT_VERSION = 14
+#:
+#: **15** (opengwasdb#367): format 14's spills may be 0.57.0's or 0.57.1's, whose reader took
+#: places a lift can reach on either strand for turned ones.
+CHECKPOINT_FORMAT_VERSION = 15
 
 #: The function a refusal tells an operator to call.
 RESUME_FUNCTION = "resume_hybrid_build"

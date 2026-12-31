@@ -12,14 +12,15 @@ GRCh38's forward strand. A file's four projections each read those bytes, so no 
 orient a row differently. Only allele cells and harmoniser codes change, each to a cell of
 its own length:
 
-- an A/T or C/G SNV in a turned stretch is put on the strand its neighbours say;
+- an A/T or C/G SNV in a turned stretch is put on the strand its neighbours say, or, with
+  none, the one the file's other turned stretches do, unless a lift can reach it on either;
 - where the file's own frequencies contradict that, they decide instead (`_Found._by_frequency`);
 - one whose strand cannot be told is given code 9, the harmoniser's own "strand unknown",
   which a reader drops (`DeclaredReference.unstranded`); one the harmoniser gave that code
   and whose neighbours do say is given code 5;
 - in the layout that keeps the study's own alleles in its main columns, every SNV on the
   reverse strand is complemented: as they stand, neither allele is the genome's. One whose
-  alleles are its `hm_*` ones already is left.
+  alleles are its `hm_*` ones already is left, and so is one X shares with Y.
 
 A file can hold frequencies the study did not report, borrowed from a panel and marked so
 row by row (`frequency_source`). Such a one was looked up for the allele as it was spelt, so
@@ -50,7 +51,13 @@ import numpy as np
 
 from opengwasdb.readers.interface import ReferenceAllele
 from opengwasdb.store_reader.identity import VariantNormalisationError, normalise_chromosome
-from opengwasdb.variants.strand_turns import CHROMOSOMES, SPAN, StrandTurns, grch38
+from opengwasdb.variants.strand_turns import (
+    CHROMOSOMES,
+    JOINED_WITHIN,
+    SPAN,
+    StrandTurns,
+    grch38,
+)
 from opengwasdb.variants.turned_frequencies import turned_frequencies
 
 __all__ = ["StrandedSource", "kept_between_passes", "open_file", "stranded"]
@@ -96,10 +103,14 @@ _REVERSE[[3, 4, 7, 8, 12, 13]] = True
 _UNKNOWN[[9, 17, 18]] = True
 _COLUMNS = ("chromosome", "base_pair_location", "other_allele", "effect_allele", "hm_code")
 _FREQUENCY = "effect_allele_frequency"
+#: The pseudoautosomal regions on GRCh38's X, 1-based inclusive.
+_SHARED_ON_X = ((10_001, 2_781_479), (155_701_383, 156_030_895))
 #: The columns only some files have, each read where it is: the frequency and whose it is, and
 #: the alleles as the older layout's harmoniser spelt them.
 _SOURCE = "frequency_source"
 _HARMONISED = ("hm_other_allele", "hm_effect_allele")
+#: How the harmoniser placed a row: `lo` lifted it over, `rs` looked its rsid up.
+_PLACED = "hm_coordinate_conversion"
 #: What `_SOURCE` says of the study's own frequency: in its own column, or in another's.
 _REPORTED, _OTHER_COLUMN = b"reported", b"source:"
 
@@ -240,14 +251,20 @@ class _Turned:
 
     turns: StrandTurns
     bins: np.ndarray
-    #: Each stretch's own bins, numbered on from the last one's with an empty one between.
+    #: Per stretch, the slot its place 0 would have. A slot is a bin of a run of stretches
+    #: `JOINED_WITHIN` of each other, once for the turned ones and once for the either ones,
+    #: numbered on from the last run's with an empty slot between.
     first: np.ndarray
     n_slots: int
 
     def slots(self, places: np.ndarray) -> np.ndarray:
-        """The number of each place's bin in its own stretch, for places a stretch holds."""
-        at = np.searchsorted(self.turns.starts, places, side="right") - 1
-        found: np.ndarray = self.first[at] + places // BIN - self.turns.starts[at] // BIN
+        """The slot of each place, for places a stretch holds."""
+        found: np.ndarray = self.first[self.turns.at(places)] + places // BIN
+        return found
+
+    def either(self, places: np.ndarray) -> np.ndarray:
+        """Whether a lift can have reached each place on either strand, likewise."""
+        found: np.ndarray = self.turns.either[self.turns.at(places)]
         return found
 
     def hold(self, places: np.ndarray) -> np.ndarray:
@@ -264,8 +281,24 @@ def _turned() -> _Turned:
     bins = np.zeros(len(CHROMOSOMES) * SPAN // BIN, dtype=bool)
     for start, end in zip(turns.starts, turns.ends, strict=True):
         bins[start // BIN : end // BIN + 1] = True
-    held = turns.ends // BIN - turns.starts // BIN + 2
-    return _Turned(turns, bins, np.cumsum(held) - held, int(held.sum()))
+    opens = np.append(True, turns.starts[1:] - turns.ends[:-1] > JOINED_WITHIN)
+    run = np.cumsum(opens) - 1
+    first_bin = turns.starts[opens] // BIN
+    width = turns.ends[np.append(opens[1:], True)] // BIN - first_bin + 2
+    slot = np.cumsum(2 * width) - 2 * width
+    first = slot[run] + turns.either * width[run] - first_bin[run]
+    return _Turned(turns, bins, first, int(2 * width.sum()))
+
+
+def _shared(places: np.ndarray) -> np.ndarray:
+    """The rows where X and Y are one sequence. The harmoniser's code is not of the genome's
+    alleles there, but the study's are: at 5,917 of 5,924 ordinary SNVs it said to complement,
+    in 1,662 files, and at 5 of 2.3 million elsewhere."""
+    x = places - CHROMOSOMES.index("X") * SPAN
+    held: np.ndarray = np.zeros(len(places), dtype=bool)
+    for start, end in _SHARED_ON_X:
+        held |= (x >= start) & (x <= end)
+    return held
 
 
 @dataclass
@@ -287,12 +320,14 @@ class _Rows:
     #: harmoniser's, so were complemented already where its code says it had to.
     borrowed: np.ndarray
     spelt: np.ndarray
+    #: Rows the harmoniser says it lifted over.
+    lifted: np.ndarray
 
     @classmethod
     def read(cls, text: np.ndarray, source: StrandedSource) -> _Rows:
         # The last of a repeated name, as `csv.DictReader` holds it.
         at = {name: i for i, name in enumerate(source.names)}
-        extra = [name for name in (_FREQUENCY, _SOURCE, *_HARMONISED) if name in at]
+        extra = [name for name in (_FREQUENCY, _SOURCE, _PLACED, *_HARMONISED) if name in at]
         wanted = [*_COLUMNS, *extra]
         cells = _columns(text, [at[name] for name in wanted], source)
         for name, (start, _) in zip(_COLUMNS, cells, strict=False):
@@ -304,12 +339,14 @@ class _Rows:
         snv &= (first < 4) & (second < 4)
         code = _number(text, *hm, digits=2)
         palindrome = snv & (first + second == 3)
+        none = np.zeros(len(snv), dtype=bool)
         return cls(
             text, _places(text, chromosome, position), code, hm, (other, effect), snv,
             palindrome, also.get(_FREQUENCY),
-            ~_says_study(text, also[_SOURCE]) if _SOURCE in also else np.zeros(len(snv), bool),
+            ~_says_study(text, also[_SOURCE]) if _SOURCE in also else none,
             snv & ~palindrome & _same_pair(
                 text, (first, second), [also.get(name) for name in _HARMONISED]),
+            _lifted(text, also.get(_PLACED), none),
         )
 
     def fits(self, at: np.ndarray, turned: np.ndarray) -> np.ndarray:
@@ -357,7 +394,8 @@ class _Found:
     )
     #: Bytes to change whatever the neighbours say: ``(offset, value)`` pairs of arrays.
     settled: list[tuple[np.ndarray, np.ndarray]] = field(default_factory=list)
-    #: The A/T and C/G SNVs in turned stretches, one row each: bin, code, whether its
+    #: The A/T and C/G SNVs in turned stretches, one row each: slot, whether it
+    #: can be on either strand, code, whether its
     #: frequency fits the forward strand (`_Rows.fits`), the offsets of its two alleles and
     #: of its code's cell, that cell's width, and the alleles' complements.
     waiting: list[np.ndarray] = field(default_factory=list)
@@ -375,14 +413,15 @@ class _Found:
         bins = _turned().slots(rows.place[ordinary])
         np.add.at(self.counts[0], bins[_REVERSE[rows.code[ordinary]]], 1)
         np.add.at(self.counts[1], bins, 1)
-        study_s = _REVERSE[rows.code] & self.own_alleles & ~rows.spelt
+        study_s = _REVERSE[rows.code] & self.own_alleles & ~rows.spelt & ~_shared(rows.place)
         fits = rows.fits(ordinary, study_s[ordinary])
         self.ordinary_fits += np.bincount(fits[fits >= 0], minlength=2)
         waiting = turned[rows.palindrome[turned] & (rows.code[turned] > 0)]
         start, end = rows.hm
         other, effect = rows.alleles
         self.waiting.append(np.stack([
-            _turned().slots(rows.place[waiting]), rows.code[waiting],
+            _turned().slots(rows.place[waiting]), _turned().either(rows.place[waiting]),
+            rows.lifted[waiting], rows.code[waiting],
             rows.fits(waiting, _REVERSE[rows.code[waiting]] & (not self.own_alleles)),
             offset + other[waiting], offset + effect[waiting],
             offset + start[waiting], (end - start)[waiting],
@@ -400,13 +439,12 @@ class _Found:
                 self.settled.append((offset + at, _COMPLEMENT[rows.text[at]]))
 
     def changes(self) -> _Changes:
-        bins, code, fits, other, effect, cell, width, *turned_to = np.concatenate(
-            [*self.waiting, np.empty((9, 0), dtype=np.int64)], axis=1
+        bins, on_either, lifted, code, fits, other, effect, cell, width, *turned_to = (
+            np.concatenate([*self.waiting, np.empty((11, 0), dtype=np.int64)], axis=1)
         )
-        given = _REVERSE[code]
-        reverse, told = self._by_frequency(
-            fits, *self._strands(bins, given & ~_UNKNOWN[code])
-        )
+        given, either = _REVERSE[code], on_either > 0
+        strands = self._strands(bins, either, lifted > 0, given & ~_UNKNOWN[code])
+        reverse, told = self._by_frequency(fits, either, *strands)
         # The older layout's main columns are the study's; the other's were already turned
         # where the harmoniser put the row on the reverse strand.
         turn = told & (reverse if self.own_alleles else reverse != given)
@@ -424,26 +462,31 @@ class _Found:
         order = np.argsort(offsets, kind="stable")
         return _Changes(offsets[order], values[order].astype(np.uint8))
 
-    def _strands(self, bins: np.ndarray, given: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def _strands(
+        self, bins: np.ndarray, either: np.ndarray, row_lifted: np.ndarray, given: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
         """Per waiting row: whether it is on the reverse strand, and whether that can be
-        told. ``given`` is the strand its harmoniser gave it."""
+        told. ``given`` is the strand its harmoniser gave it. How the file was lifted says
+        nothing of a row a lift can put on ``either``: its neighbours do, or nothing does,
+        unless the row was not lifted and the file's others are as they were given."""
         reverse, near = (_with_neighbours(part)[bins] for part in self.counts)
         in_file = int(self.counts[1].sum())
         file_share = self.counts[0].sum() / in_file if in_file >= MIN_IN_FILE else np.nan
         lifted, forward = file_share >= FILE_LIFTED, file_share <= FORWARD
         few = near < MIN_NEIGHBOURS
         share = reverse / np.maximum(near, 1)
-        on_reverse = ~few & (share >= (REVERSE_IN_LIFTED if lifted else REVERSE))
+        most = np.where(either | (not lifted), REVERSE, REVERSE_IN_LIFTED)
+        on_reverse = ~few & (share >= most)
         on_forward = ~few & (share <= FORWARD)
         # With no neighbours to ask, the file's other turned stretches say: all were lifted
         # alike. A file lifted with its strand leaves the harmoniser's answer standing.
-        strand = on_reverse | (few & (lifted | given))
-        told = on_reverse | on_forward | (few & (lifted | forward))
+        strand = on_reverse | (few & ((lifted & ~either) | given))
+        stands = forward & ~(either & row_lifted)
+        told = on_reverse | on_forward | (few & ((lifted & ~either) | stands))
         return strand, told
 
-
     def _by_frequency(
-        self, fits: np.ndarray, reverse: np.ndarray, told: np.ndarray
+        self, fits: np.ndarray, either: np.ndarray, reverse: np.ndarray, told: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray]:
         """`_strands`' answer, held to the file's own frequencies. ``fits`` is per waiting
         row whether its frequency fits the forward strand, or -1.
@@ -451,7 +494,7 @@ class _Found:
         They are heard where they are of the alleles the file says: at its ordinary SNVs,
         whose alleles are sure. Each row they judge takes its own; the rest keep the
         neighbours' answer where the judged ones bear it out, or else take the one strand
-        that fits the judged, or are not told."""
+        that fits the judged, or are not told, as those on ``either`` strand are not."""
         judged = fits >= 0
         heard = self.ordinary_fits
         if min(judged.sum(), heard.sum()) < MIN_JUDGED or heard[1] < HEARD * heard.sum():
@@ -460,7 +503,7 @@ class _Found:
         both = judged & told
         if both.sum() < MIN_JUDGED or not _stands(reverse[both], own[both]):
             most = np.full(len(fits), own[judged].mean() > 0.5)
-            reverse, told = most, np.full(len(fits), _stands(most[judged], own[judged]))
+            reverse, told = most, ~either & _stands(most[judged], own[judged])
         return np.where(judged, own, reverse), told | judged
 
 
@@ -521,6 +564,11 @@ def _says_study(text: np.ndarray, source: _Cells) -> np.ndarray:
     whole = _starts_with(text, start, end, _REPORTED) & (end - start == len(_REPORTED))
     says: np.ndarray = whole | _starts_with(text, start, end, _OTHER_COLUMN)
     return says
+
+
+def _lifted(text: np.ndarray, placed: _Cells | None, none: np.ndarray) -> np.ndarray:
+    """The rows whose ``placed`` cell says the harmoniser lifted them over."""
+    return none if placed is None else _starts_with(text, *placed, b"lo")
 
 
 def _starts_with(text: np.ndarray, start: np.ndarray, end: np.ndarray, word: bytes) -> np.ndarray:

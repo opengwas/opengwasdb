@@ -31,8 +31,10 @@ from opengwasdb.readers.interface import StreamTally
 from tests.ssf_cases import MAIN, row, text
 
 TURNED, PLAIN = 145_700_000, 1_000_000
-#: Where one turned stretch starts, and the end of the one 1,502 bp before it.
-NEXT, BEFORE_NEXT = 146_075_001, 146_073_499
+#: Where one turned stretch starts, and the end of the one 2,222 bp before it.
+NEXT, BEFORE_NEXT = 13_170_722, 13_168_500
+#: In a stretch a lift can reach on either strand, and where a turned one starts beside one.
+EITHER, BESIDE_EITHER = 13_250_000, 145_301_404
 OWN = [*MAIN, "hm_other_allele", "hm_effect_allele"]
 SOURCED = [*MAIN, "frequency_source"]
 #: What a row says when its effect stands, when it is on the other allele, or when it is not read.
@@ -85,6 +87,7 @@ def _effect_at(path: Path, position: int) -> str | None:
 _LIFTED = _ordinary(TURNED + 200_000, ["12", "13"] * 12)
 _NOT_LIFTED = _ordinary(TURNED + 200_000, ["10", "11"] * 12)
 _ACROSS = _ordinary(BEFORE_NEXT - 600, ["12"] * 10, step=50)
+_EITHER_SIDE = _ordinary(BESIDE_EITHER - 700, ["10"] * 10, step=50)
 
 CASES = [
     # In a turned stretch the neighbours say the strand, whatever the harmoniser assumed.
@@ -103,6 +106,15 @@ CASES = [
     ("alone", MAIN, TURNED, "5", [], [], DROPPED),
     ("mostly reverse, lifted", MAIN, TURNED, "5", ["12"] * 7 + ["10"] * 3, _LIFTED, SWAPPED),
     ("mostly reverse", MAIN, TURNED, "5", ["12"] * 7 + ["10"] * 3, _NOT_LIFTED, DROPPED),
+    # Where a lift can take either strand only the neighbours there say, and only as one.
+    ("either, neighbours reverse", MAIN, EITHER, "5", ["12"] * 10, [], SWAPPED),
+    ("either, neighbours forward", MAIN, EITHER, "5", ["10"] * 10, _LIFTED, KEPT),
+    ("either, mostly reverse, lifted", MAIN, EITHER, "5", ["12"] * 7 + ["10"] * 3, _LIFTED,
+     DROPPED),
+    ("either, alone in a lifted file", MAIN, EITHER, "5", [], _LIFTED, DROPPED),
+    ("either, alone in a file not lifted", MAIN, EITHER, "5", [], _NOT_LIFTED, KEPT),
+    ("turned, beside one that is either", MAIN, BESIDE_EITHER, "5", ["12"] * 3, _EITHER_SIDE,
+     SWAPPED),
     # Another stretch may be on the other strand, however near it is.
     ("another stretch reverse", MAIN, NEXT, "5", ["10"] * 5, _ACROSS, KEPT),
     ("another stretch reverse, alone", MAIN, NEXT, "5", [], _ACROSS, DROPPED),
@@ -131,7 +143,28 @@ def test_a_palindromic_snv_is_read_on_the_strand_its_neighbours_say(
     assert turned == (place != PLAIN), "fixture: the place is not what it is named for"
     if place == NEXT:
         assert {NEXT, BEFORE_NEXT} <= {*turns.starts.tolist(), *turns.ends.tolist()}
+    stretch = turns.at(np.array([place + 450]))
+    assert turned <= (turns.either[stretch] == (place == EITHER)), "fixture: another stretch"
     path = _write(tmp_path, header, [*_ordinary(place, near), _palindrome(place, code), *far])
+    assert _effect_at(path, place + 450) == effect
+
+
+@pytest.mark.parametrize(
+    ("place", "placed", "near", "effect"),
+    [
+        pytest.param(EITHER, "lo", [], DROPPED, id="lifted, no neighbour"),
+        pytest.param(EITHER, "rs", [], KEPT, id="placed by its rsid"),
+        pytest.param(EITHER, "lo", ["10"] * 3, KEPT, id="lifted, neighbours forward"),
+        pytest.param(TURNED, "lo", [], KEPT, id="lifted, where a lift has one strand"),
+    ],
+)
+def test_a_lifted_row_that_can_be_on_either_strand_is_not_told_by_the_file(
+    tmp_path: Path, place: int, placed: str, near: list[str], effect: str | None
+) -> None:
+    """A file lifted with its strand still took one of two strands there (GCST90399697)."""
+    asked = [*_palindrome(place, "5"), placed]
+    path = _write(tmp_path, [*MAIN, "hm_coordinate_conversion"],
+                  [*_ordinary(place, near), asked, *_NOT_LIFTED])
     assert _effect_at(path, place + 450) == effect
 
 
@@ -239,6 +272,19 @@ def test_an_snv_already_spelt_as_the_genome_does_is_not_complemented_again(tmp_p
         assert [read[PLAIN + i] for i in range(4)] == expected
 
 
+@pytest.mark.parametrize(
+    ("place", "effect"),
+    [pytest.param(502_896, "T", id="shared with Y"), pytest.param(50_000_000, "A", id="X's own")],
+)
+def test_an_ordinary_snv_x_shares_with_y_keeps_the_study_s_alleles(
+    tmp_path: Path, place: int, effect: str
+) -> None:
+    """Its code says to complement alleles that are the genome's as they stand, as in 29 of
+    OGS-00032's sources."""
+    said = [*row(chrom="X", pos=str(place), effect="T", other="C", hm="13"), "A", "G"]
+    assert _effect_at(_write(tmp_path, OWN, [said]), place) == effect
+
+
 def test_a_row_of_unknown_strand_is_dropped_and_named(tmp_path: Path) -> None:
     path = _write(tmp_path, MAIN, [*_ordinary(PLAIN, ["10"] * 3), _palindrome(PLAIN, "9")])
     per_row, batched = StreamTally(), StreamTally()
@@ -333,30 +379,57 @@ def test_a_build_s_passes_share_what_the_first_found(
 # ── where the two assemblies run in opposite directions ──────────────────────
 
 
-def test_the_turns_are_derived_from_a_chain(tmp_path: Path) -> None:
-    """A reverse chain's blocks, counted back from its target's end; a forward chain and one
-    to a contig a Store does not hold give none."""
-    chain = tmp_path / "small.chain.gz"
-    chain.write_bytes(gzip.compress(b"""\
-chain 9 chr1 1000 + 0 100 chr1 1000 + 0 100 1
-100
+def _chain(path: Path, *chains: str) -> Path:
+    path.write_bytes(gzip.compress("\n\n".join(chains).encode() + b"\n"))
+    return path
 
-chain 9 chr1 100000 + 200 5320 chr2 100000 - 1000 6020 2
+
+def test_the_turns_are_derived_from_two_sets_of_chains(tmp_path: Path) -> None:
+    """A reverse chain's blocks, counted back from its target's end. Two are one stretch over
+    a gap no chain reaches, and not over one a forward chain does, in either set; what a
+    forward chain reaches too is on either strand. A contig no Store holds gives none."""
+    turning = """chain 9 chr1 100000 + 200 5320 chr2 100000 - 1000 6020 2
 100\t10\t0
 20\t5000\t4900
-50
+50"""
+    straight = "chain 9 chr1 100000 + 0 {n} chr2 100000 + {at} {end} 1\n{n}"
+    elsewhere = "chain 9 chr1 100000 + 300 400 chr1_random 100000 - 0 100 3\n100"
+    one = _chain(tmp_path / "one.gz", turning, elsewhere)
+    derived = {}
+    for name, at, n in (("nothing", 0, 100), ("part", 98_900, 20), ("between", 94_000, 10)):
+        two = _chain(tmp_path / f"{name}.gz", straight.format(at=at, n=n, end=at + n))
+        derived[name] = strand_turns.derive(one, two)
+        assert strand_turns.derive(two, one) == derived[name], "which set says so is no matter"
+    alone = [("2", 93_931, 93_980, "reverse"), ("2", 98_881, 99_000, "reverse")]
+    assert derived == {
+        "nothing": alone,
+        "between": alone,
+        "part": [alone[0], ("2", 98_881, 98_900, "reverse"), ("2", 98_901, 98_920, "either"),
+                 ("2", 98_921, 99_000, "reverse")],
+    }
 
-chain 9 chr1 100000 + 300 400 chr1_random 100000 - 0 100 3
-100
-"""))
-    assert strand_turns.derive(chain) == [("2", 93_931, 93_980), ("2", 98_881, 99_000)]
+
+@pytest.mark.parametrize(
+    ("at", "stretches"),
+    [pytest.param(None, 1, id="nothing reaches the gap"),
+     pytest.param(99_450, 2, id="a forward chain reaches the gap")],
+)
+def test_two_turned_blocks_are_one_stretch_unless_a_straight_chain_parts_them(
+    tmp_path: Path, at: int | None, stretches: int
+) -> None:
+    turning = "chain 9 chr1 100000 + 0 200 chr2 100000 - 0 900 1\n100\t0\t700\n100"
+    straight = "" if at is None else f"chain 9 chr1 9000 + 0 9 chr2 100000 + {at} {at + 9} 2\n9"
+    found = strand_turns.derive(
+        _chain(tmp_path / "a.gz", turning), _chain(tmp_path / "b.gz", straight))
+    assert len(found) == stretches
+    assert (found[0][1], found[-1][2]) == (99_101, 100_000)
 
 
 def test_the_committed_table_is_the_one_recorded(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     turns = strand_turns.grch38()
-    assert len(turns.starts) == 879
+    assert (len(turns.starts), int(turns.either.sum())) == (16005, 11456)
     assert (turns.starts[1:] > turns.ends[:-1]).all()
     damaged = tmp_path / "turns.tsv"
     damaged.write_text("".join(strand_turns.TABLE.read_text().splitlines(keepends=True)[:-1]))
@@ -371,7 +444,7 @@ def test_the_table_is_packaged_beside_its_module() -> None:
          "print(t.TABLE.name, len(t.grch38().starts))"],
         capture_output=True, text=True, check=True, cwd=Path(strand_turns.__file__).parents[2],
     )
-    assert ran.stdout.split() == ["grch38-strand-turns.tsv", "879"]
+    assert ran.stdout.split() == ["grch38-strand-turns.tsv", "16005"]
 
 
 def test_an_snv_tells_its_allele_where_one_is_the_rarer_in_every_group() -> None:
@@ -397,7 +470,7 @@ def test_a_frequency_table_that_changed_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     table = turned_frequencies.turned_frequencies()
-    assert len(table.places) == 1315 and (np.diff(table.places) > 0).all()
+    assert len(table.places) == 1352 and (np.diff(table.places) > 0).all()
     assert strand_turns.grch38().hold(table.places).all()
     damaged = tmp_path / "frequencies.tsv"
     damaged.write_text(turned_frequencies.TABLE.read_text().replace("\t0.", "\t0.9", 1))

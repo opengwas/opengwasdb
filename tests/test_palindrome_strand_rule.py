@@ -13,7 +13,7 @@ import pytest
 from opengwasdb.layouts.dense.build_vcf import build_dense_from_vcf_manifest
 from opengwasdb.store.open import OpenGWASDBStore
 from opengwasdb.validation import RULES
-from opengwasdb.validation.rule import Kind, Severity, Skip, Target
+from opengwasdb.validation.rule import Finding, Kind, Severity, Skip, Target
 from opengwasdb.validation.rules import palindrome_strand as ps
 from opengwasdb.validation.rules.release import FoldByFormat
 from opengwasdb.validation.scans import Block
@@ -67,15 +67,21 @@ def _block(*eaf: np.ndarray, **kwargs: np.ndarray) -> Block:
     return Block.of(np.ones_like(columns), np.ones_like(columns), eaf=columns, **kwargs)
 
 
-def _rule() -> FoldByFormat[Block, np.ndarray]:
+def _rule() -> FoldByFormat[Block, ps.Counts]:
     (rule,) = ps.RULES
     assert isinstance(rule, FoldByFormat) and rule in RULES
     return rule
 
 
 def _measured(target: Target, block: Block) -> list[list[int]]:
-    counts: list[list[int]] = _rule().measure(target, block).tolist()
+    counts: list[list[int]] = _rule().measure(target, block).by_analysis.tolist()
     return counts
+
+
+def _judged(target: Target, fits: int, swapped: int) -> list[Finding]:
+    """What the rule says of one Analysis's counts, no variant's being given."""
+    return list(_rule().judged(target, _rule().zero + ps.Counts(
+        np.array([[fits], [swapped]]), np.empty(0, np.int64), np.empty((2, 0), np.int64))))
 
 
 def test_only_palindromes_of_a_turned_stretch_are_counted(store: OpenGWASDBStore) -> None:
@@ -120,18 +126,18 @@ def test_a_release_nothing_can_be_judged_in_is_skipped_not_passed(
     store: OpenGWASDBStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """No panel frequency, or none of the study's: the rule has looked at no SNV, and says so."""
-    unjudged = np.array(_measured(_target(store, None), _block(_eaf(N_TURNED))))
+    unjudged = _rule().measure(_target(store, None), _block(_eaf(N_TURNED)))
     with pytest.raises(Skip, match="no A/T or C/G SNV"):
         list(_rule().judged(_target(store), unjudged))
-    assert list(_rule().judged(_target(store), np.array([[1], [0]]))) == []
+    assert _judged(_target(store), 1, 0) == []
     # Nor has it when every frequency is a panel's, which fits the panel whatever the effects are.
     borrowed = _target(store)
     release = borrowed.outer_release()
     (row,) = release.analyses.rows
     monkeypatch.setitem(row, "eaf_source", "reference_panel")
     with pytest.raises(Skip, match="the study's own frequency"):
-        list(_rule().judged(borrowed, np.array([[100], [0]])))
-    assert len(list(_rule().judged(borrowed, np.array([[0], [100]])))) == 1
+        _judged(borrowed, 100, 0)
+    assert len(_judged(borrowed, 0, 100)) == 1
 
 
 @pytest.mark.parametrize(
@@ -140,7 +146,61 @@ def test_a_release_nothing_can_be_judged_in_is_skipped_not_passed(
 def test_more_than_a_twentieth_of_twenty_or_more_is_an_error(
     store: OpenGWASDBStore, fits: int, swapped: int, flagged: bool
 ) -> None:
-    found = list(_rule().judged(_target(store), np.array([[fits], [swapped]])))
+    found = _judged(_target(store), fits, swapped)
     assert [f.severity for f in found] == ([Severity.ERROR] if flagged else [])
     if flagged:
         assert f"'a': {swapped} of {fits + swapped}" in found[0].message
+
+
+def _many(n: int, wrong: int) -> np.ndarray:
+    """``n`` Analyses' frequencies, a column each: the panel's everywhere, but for one A/T
+    SNV, the third turned, that the first ``wrong`` hold on the other allele."""
+    eaf = np.full((len(SITES), n), 0.25, dtype=np.float32)
+    eaf[12, :wrong] = 0.8
+    return eaf
+
+
+@pytest.mark.parametrize(
+    ("n", "wrong", "flagged"), [(40, 20, False), (40, 21, True), (19, 19, False), (20, 20, True)]
+)
+def test_a_variant_wrong_in_many_analyses_is_an_error_though_no_analysis_is(
+    store: OpenGWASDBStore, n: int, wrong: int, flagged: bool
+) -> None:
+    """One SNV in a hundred is no Analysis's 5%, and is every Analysis's fault (#367)."""
+    target = _target(store)
+    eaf = _many(n, wrong)
+    band = _rule().measure(target, _block(*eaf.T))
+    assert band.by_analysis[1].max() == 1, "fixture: no Analysis is flagged on its own"
+    parts = [
+        Block.of(np.ones((stop - start, n)), np.ones((stop - start, n)), offset=start * n,
+                 eaf=eaf[start:stop])
+        for start, stop in ((0, 12), (12, 13), (13, len(SITES)))
+    ]
+    rows, ones = len(SITES), np.ones(n * len(SITES), dtype=np.float32)
+    sequence = _rule().measure(target, Block(
+        offset=0, n_analyses=n, z_codes=ones, se_codes=ones,
+        z_missing=np.zeros(n * rows, dtype=bool), eaf_codes=eaf.T.ravel(), eaf=eaf.T.ravel(),
+        analysis=np.repeat(np.arange(n), rows), variant=np.tile(np.arange(rows), n),
+    ))
+    in_bands = sum((_rule().measure(target, part) for part in parts), start=_rule().zero)
+    assert parts and _rule().measure(target, parts[0]).rows.tolist() == [10, 11], (
+        "a block hands back the variants it touched, and no more")
+    # As the scan's driver leaves it: what the pass read is let go before anything is judged.
+    unread = _target(store, None)
+    for counts in (band, sequence, in_bands):
+        found = list(_rule().judged(unread, counts))
+        assert [f.severity for f in found] == ([Severity.ERROR] if flagged else [])
+        if flagged:
+            assert f"1:{TURNED + 2}: {wrong} of {n}" in found[0].message
+
+
+def test_a_borrowed_frequency_says_nothing_of_a_variant(
+    store: OpenGWASDBStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A panel's frequency fits the panel whatever the effect is, so it is no vote."""
+    block = _block(_eaf(0), _eaf(0))
+    assert _rule().measure(_target(store), block).by_variant[0].tolist() == [2] * N_TURNED
+    target = _target(store)
+    (row,) = target.outer_release().analyses.rows
+    monkeypatch.setitem(row, "eaf_source", "reference_panel")
+    assert _rule().measure(target, block).by_variant[0].tolist() == [1] * N_TURNED
