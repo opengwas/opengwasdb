@@ -109,6 +109,8 @@ _SHARED_ON_X = ((10_001, 2_781_479), (155_701_383, 156_030_895))
 #: the alleles as the older layout's harmoniser spelt them.
 _SOURCE = "frequency_source"
 _HARMONISED = ("hm_other_allele", "hm_effect_allele")
+#: How the harmoniser placed a row: `lo` lifted it over, `rs` looked its rsid up.
+_PLACED = "hm_coordinate_conversion"
 #: What `_SOURCE` says of the study's own frequency: in its own column, or in another's.
 _REPORTED, _OTHER_COLUMN = b"reported", b"source:"
 
@@ -318,12 +320,14 @@ class _Rows:
     #: harmoniser's, so were complemented already where its code says it had to.
     borrowed: np.ndarray
     spelt: np.ndarray
+    #: Rows the harmoniser says it lifted over.
+    lifted: np.ndarray
 
     @classmethod
     def read(cls, text: np.ndarray, source: StrandedSource) -> _Rows:
         # The last of a repeated name, as `csv.DictReader` holds it.
         at = {name: i for i, name in enumerate(source.names)}
-        extra = [name for name in (_FREQUENCY, _SOURCE, *_HARMONISED) if name in at]
+        extra = [name for name in (_FREQUENCY, _SOURCE, _PLACED, *_HARMONISED) if name in at]
         wanted = [*_COLUMNS, *extra]
         cells = _columns(text, [at[name] for name in wanted], source)
         for name, (start, _) in zip(_COLUMNS, cells, strict=False):
@@ -335,12 +339,14 @@ class _Rows:
         snv &= (first < 4) & (second < 4)
         code = _number(text, *hm, digits=2)
         palindrome = snv & (first + second == 3)
+        none = np.zeros(len(snv), dtype=bool)
         return cls(
             text, _places(text, chromosome, position), code, hm, (other, effect), snv,
             palindrome, also.get(_FREQUENCY),
-            ~_says_study(text, also[_SOURCE]) if _SOURCE in also else np.zeros(len(snv), bool),
+            ~_says_study(text, also[_SOURCE]) if _SOURCE in also else none,
             snv & ~palindrome & _same_pair(
                 text, (first, second), [also.get(name) for name in _HARMONISED]),
+            _lifted(text, also.get(_PLACED), none),
         )
 
     def fits(self, at: np.ndarray, turned: np.ndarray) -> np.ndarray:
@@ -415,7 +421,7 @@ class _Found:
         other, effect = rows.alleles
         self.waiting.append(np.stack([
             _turned().slots(rows.place[waiting]), _turned().either(rows.place[waiting]),
-            rows.code[waiting],
+            rows.lifted[waiting], rows.code[waiting],
             rows.fits(waiting, _REVERSE[rows.code[waiting]] & (not self.own_alleles)),
             offset + other[waiting], offset + effect[waiting],
             offset + start[waiting], (end - start)[waiting],
@@ -433,13 +439,12 @@ class _Found:
                 self.settled.append((offset + at, _COMPLEMENT[rows.text[at]]))
 
     def changes(self) -> _Changes:
-        bins, either, code, fits, other, effect, cell, width, *turned_to = np.concatenate(
-            [*self.waiting, np.empty((10, 0), dtype=np.int64)], axis=1
+        bins, on_either, lifted, code, fits, other, effect, cell, width, *turned_to = (
+            np.concatenate([*self.waiting, np.empty((11, 0), dtype=np.int64)], axis=1)
         )
-        given = _REVERSE[code]
-        reverse, told = self._by_frequency(
-            fits, either > 0, *self._strands(bins, either > 0, given & ~_UNKNOWN[code])
-        )
+        given, either = _REVERSE[code], on_either > 0
+        strands = self._strands(bins, either, lifted > 0, given & ~_UNKNOWN[code])
+        reverse, told = self._by_frequency(fits, either, *strands)
         # The older layout's main columns are the study's; the other's were already turned
         # where the harmoniser put the row on the reverse strand.
         turn = told & (reverse if self.own_alleles else reverse != given)
@@ -458,11 +463,12 @@ class _Found:
         return _Changes(offsets[order], values[order].astype(np.uint8))
 
     def _strands(
-        self, bins: np.ndarray, either: np.ndarray, given: np.ndarray
+        self, bins: np.ndarray, either: np.ndarray, row_lifted: np.ndarray, given: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray]:
         """Per waiting row: whether it is on the reverse strand, and whether that can be
         told. ``given`` is the strand its harmoniser gave it. How the file was lifted says
-        nothing of a row a lift can put on ``either``: its neighbours do, or nothing does."""
+        nothing of a row a lift can put on ``either``: its neighbours do, or nothing does,
+        unless the row was not lifted and the file's others are as they were given."""
         reverse, near = (_with_neighbours(part)[bins] for part in self.counts)
         in_file = int(self.counts[1].sum())
         file_share = self.counts[0].sum() / in_file if in_file >= MIN_IN_FILE else np.nan
@@ -475,9 +481,9 @@ class _Found:
         # With no neighbours to ask, the file's other turned stretches say: all were lifted
         # alike. A file lifted with its strand leaves the harmoniser's answer standing.
         strand = on_reverse | (few & ((lifted & ~either) | given))
-        told = on_reverse | on_forward | (few & ((lifted & ~either) | forward))
+        stands = forward & ~(either & row_lifted)
+        told = on_reverse | on_forward | (few & ((lifted & ~either) | stands))
         return strand, told
-
 
     def _by_frequency(
         self, fits: np.ndarray, either: np.ndarray, reverse: np.ndarray, told: np.ndarray
@@ -558,6 +564,11 @@ def _says_study(text: np.ndarray, source: _Cells) -> np.ndarray:
     whole = _starts_with(text, start, end, _REPORTED) & (end - start == len(_REPORTED))
     says: np.ndarray = whole | _starts_with(text, start, end, _OTHER_COLUMN)
     return says
+
+
+def _lifted(text: np.ndarray, placed: _Cells | None, none: np.ndarray) -> np.ndarray:
+    """The rows whose ``placed`` cell says the harmoniser lifted them over."""
+    return none if placed is None else _starts_with(text, *placed, b"lo")
 
 
 def _starts_with(text: np.ndarray, start: np.ndarray, end: np.ndarray, word: bytes) -> np.ndarray:

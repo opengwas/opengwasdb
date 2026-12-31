@@ -30,9 +30,10 @@ reversed A/T and C/G SNVs inside the turned stretches and almost none outside th
    with `hm_code` as a source whose bytes hold every SNV on the forward strand. All four
    projections read those bytes, so none can orient a row differently.
 2. **In a turned stretch, the ordinary SNVs near an A/T or C/G SNV say its strand**, whatever
-   the harmoniser gave it: at least 3 in the same stretch, within its 10 kb bin and the bin
-   on each side. Another stretch, however near, says nothing: it may be on the
-   other strand. At least 90% reverse, or 10% or less, is an answer.
+   the harmoniser gave it: at least 3 within its 10 kb bin and the bin on each side, in its
+   own stretch or one of the same kind within 1 kb of it, end to end. A stretch further off, or of the
+   other kind, says nothing: it may be on the other strand. At least 90% reverse, or 10% or
+   less, is an answer.
 3. **A file whose turned stretches are at least 65% reverse was lifted without its strand.**
    In such a file half is enough, and an SNV with no neighbours is on the reverse strand. In a
    file at 10% or less, one with no neighbours keeps the harmoniser's strand.
@@ -40,7 +41,8 @@ reversed A/T and C/G SNVs inside the turned stretches and almost none outside th
    **Not where a lift can take either strand.** GRCh37 reaches 4.5 Mb of those 14 Mb on both
    strands, from two places, and UCSC's chains and Ensembl's choose differently there. Such a
    stretch is held as `either`. Its SNVs' neighbours are its own ordinary SNVs, never the turned
-   ones', at least 90% must agree, and an SNV with none is not told. Where only a forward chain
+   ones', at least 90% must agree, and an SNV with none is not told, unless the file's others are at 10% or less and
+   `hm_coordinate_conversion` does not say this one was lifted. Where only a forward chain
    reaches, the stretch is not a turned one, though turned blocks lie on both sides.
 4. **The study's own frequencies overrule the neighbours.** The package holds 1,352 SNVs of
    the turned stretches with one allele the rarer in all five ancestry groups of HGDP and 1000
@@ -50,7 +52,9 @@ reversed A/T and C/G SNVs inside the turned stretches and almost none outside th
    - each judged SNV takes the strand its own frequency fits;
    - the others keep the neighbours' answer if it fits 95% of the judged ones, or 98% where it
      puts most on the forward strand;
-   - else they take the one strand that fits as many, and with none they are not told.
+   - else they take the one strand that fits as many, and with none they are not told. Nor
+     then is any in an `either` stretch, whatever its neighbours say: the file has shown that
+     its neighbours mislead.
 
    A frequency the study did not report is not counted. `frequency_source` marks one borrowed
    from a panel, row by row. It was looked up for the allele as the file spells it, so it
@@ -69,7 +73,8 @@ reversed A/T and C/G SNVs inside the turned stretches and almost none outside th
 7. **The stretches and the frequencies are package data**, derived from UCSC's hg19ToHg38
    chains and Ensembl's GRCh37_to_GRCh38 ones, and from the groups' LD Stores, and checked by sha256, as the assembly gaps are.
 8. **`associations.palindrome_strand` checks the result** against the release's panel. It
-   flags an Analysis with more than 5% of its judged SNVs on the other allele, and is skipped,
+   flags an Analysis with more than 5% of its judged SNVs on the other allele, and a variant
+   that most of its judged Analyses, 20 or more, hold on the other allele. It is skipped,
    not passed, on a release in which it can judge none by a study's own frequency.
 
 ## Consequences
@@ -102,7 +107,14 @@ reversed A/T and C/G SNVs inside the turned stretches and almost none outside th
   what the chains mean: in 60 files lifted without their strand, 99.7% are reversed where both
   sets turn or UCSC's does alone, 98% where Ensembl's does alone, and half where UCSC's do both.
   Over 860 files of OGS-00011, 32 and 33, judged by each Analysis's panel, 503,967 of 663,630
-  SNVs came on the wrong allele. 0.57.1 left 5,453 there and this leaves 672, with 9% of all
-  dropped, against 8.6%.
+  SNVs came on the wrong allele. 0.57.1 left 5,453 there and this leaves 695 of 636,828, with
+  8.4% of all dropped, against 8.6%. Two more files are not scored: GCST010776 and GCST90654628
+  are of mixed ancestry, so one group's panel does not tell their alleles.
+- **Neighbours are asked across stretches of one kind within 1 kb.** Asking only an `either`
+  SNV's own stretch drops 70,000 more of those files' 2.2 million, and of the 17,447 that can
+  be judged among what that gives up, 16 are wrong. Keeping an `either` SNV's neighbours'
+  answer in a file whose frequencies contradict its neighbours is wrong in 27 of 2,690.
+- **What is left is mostly the sources'.** One consortium's files hold the same few SNVs on the
+  other allele, though 200 neighbours of each agree on its strand.
 - A release built before this holds what the old reader gave it. It must be built again from
   its sources, or repaired.

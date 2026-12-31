@@ -149,6 +149,25 @@ def test_a_palindromic_snv_is_read_on_the_strand_its_neighbours_say(
     assert _effect_at(path, place + 450) == effect
 
 
+@pytest.mark.parametrize(
+    ("place", "placed", "near", "effect"),
+    [
+        pytest.param(EITHER, "lo", [], DROPPED, id="lifted, no neighbour"),
+        pytest.param(EITHER, "rs", [], KEPT, id="placed by its rsid"),
+        pytest.param(EITHER, "lo", ["10"] * 3, KEPT, id="lifted, neighbours forward"),
+        pytest.param(TURNED, "lo", [], KEPT, id="lifted, where a lift has one strand"),
+    ],
+)
+def test_a_lifted_row_that_can_be_on_either_strand_is_not_told_by_the_file(
+    tmp_path: Path, place: int, placed: str, near: list[str], effect: str | None
+) -> None:
+    """A file lifted with its strand still took one of two strands there (GCST90399697)."""
+    asked = [*_palindrome(place, "5"), placed]
+    path = _write(tmp_path, [*MAIN, "hm_coordinate_conversion"],
+                  [*_ordinary(place, near), asked, *_NOT_LIFTED])
+    assert _effect_at(path, place + 450) == effect
+
+
 def _judged(code: str, ordinary_code: str, *, reverse: int, wrong_column: bool) -> Rows:
     """Sixty SNVs whose frequency tells their allele, half of them A/T and C/G, whose first
     ``reverse`` have the other allele's; with ``wrong_column`` every frequency is of the
