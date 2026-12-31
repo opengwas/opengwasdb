@@ -8,8 +8,7 @@ publishing OGS-00032 and OGS-00033 on it the same day. OGS-00011 needs its own a
 
 ## Context
 
-GRCh38 runs against GRCh37 in 879 stretches, 12.5 Mb, chiefly on chromosomes 1, 9, 10, 15
-and 22. A variant lifted across one must have its alleles complemented. EBI's harmoniser
+GRCh38 runs against GRCh37 over some 14 Mb, chiefly on chromosomes 1, 9, 10, 15 and 22. A variant lifted across one must have its alleles complemented. EBI's harmoniser
 lifts a GRCh37 study to GRCh38 and discards the strand. An ordinary SNV recovers: its alleles
 match the genome only once complemented, and `hm_code` 12 or 13 says so. An A/T or C/G SNV
 matches either way, so the harmoniser gives it the strand most of the file is on, and its
@@ -32,13 +31,20 @@ reversed A/T and C/G SNVs inside the turned stretches and almost none outside th
    projections read those bytes, so none can orient a row differently.
 2. **In a turned stretch, the ordinary SNVs near an A/T or C/G SNV say its strand**, whatever
    the harmoniser gave it: at least 3 in the same stretch, within its 10 kb bin and the bin
-   on each side. Another stretch, however near, says nothing: it may be on the other strand. At least 90% reverse, or 10% or less, is an answer.
+   on each side. Another stretch, however near, says nothing: it may be on the
+   other strand. At least 90% reverse, or 10% or less, is an answer.
 3. **A file whose turned stretches are at least 65% reverse was lifted without its strand.**
    In such a file half is enough, and an SNV with no neighbours is on the reverse strand. In a
    file at 10% or less, one with no neighbours keeps the harmoniser's strand.
-4. **The study's own frequencies overrule the neighbours.** The package holds 1,315 SNVs of
+
+   **Not where a lift can take either strand.** GRCh37 reaches 4.5 Mb of those 14 Mb on both
+   strands, from two places, and UCSC's chains and Ensembl's choose differently there. Such a
+   stretch is held as `either`. Its SNVs' neighbours are its own ordinary SNVs, never the turned
+   ones', at least 90% must agree, and an SNV with none is not told. Where only a forward chain
+   reaches, the stretch is not a turned one, though turned blocks lie on both sides.
+4. **The study's own frequencies overrule the neighbours.** The package holds 1,352 SNVs of
    the turned stretches with one allele the rarer in all five ancestry groups of HGDP and 1000
-   Genomes. 725 are A/T or C/G, and a study's frequency says which allele each is of. Where at
+   Genomes. 743 are A/T or C/G, and a study's frequency says which allele each is of. Where at
    least 20 are judged, and the file's frequencies fit its ordinary SNVs, whose alleles are
    sure:
    - each judged SNV takes the strand its own frequency fits;
@@ -57,9 +63,11 @@ reversed A/T and C/G SNVs inside the turned stretches and almost none outside th
    still be spliced.
 6. **An ordinary SNV on the reverse strand in the `hm_*` layout is complemented**, not dropped.
    One whose alleles are its `hm_*` ones already is left: a copy with borrowed frequencies has
-   complemented it and kept its code.
+   complemented it and kept its code. So is one in the regions X shares with Y. There the code is
+   not of the genome's alleles and the study's are: at 5,917 of 5,924 such rows in 1,662 files,
+   against 5 of 2.3 million elsewhere.
 7. **The stretches and the frequencies are package data**, derived from UCSC's hg19ToHg38
-   chain and from the groups' LD Stores, and checked by sha256, as the assembly gaps are.
+   chains and Ensembl's GRCh37_to_GRCh38 ones, and from the groups' LD Stores, and checked by sha256, as the assembly gaps are.
 8. **`associations.palindrome_strand` checks the result** against the release's panel. It
    flags an Analysis with more than 5% of its judged SNVs on the other allele, and is skipped,
    not passed, on a release in which it can judge none by a study's own frequency.
@@ -87,5 +95,14 @@ reversed A/T and C/G SNVs inside the turned stretches and almost none outside th
   frequencies as the study's, complemented a second time the SNVs a copy had complemented, and
   let a stretch's neighbours vote across its edge. The last moved a few variants in 259 of
   OGS-00032's 369 sources and 113 of OGS-00033's 193. No Store was published with it.
+- **0.57.1 still turned SNVs that were right**, found by independent review of a private rebuild
+  of OGS-00032. Its table was UCSC's turned blocks alone, joined over what lay between, so a
+  place a lift can reach on either strand, or on the forward one only, was taken for turned. It
+  also missed what only Ensembl's chains turn, such as 7:142.3-142.5 Mb. The ordinary SNVs show
+  what the chains mean: in 60 files lifted without their strand, 99.7% are reversed where both
+  sets turn or UCSC's does alone, 98% where Ensembl's does alone, and half where UCSC's do both.
+  Over 860 files of OGS-00011, 32 and 33, judged by each Analysis's panel, 503,967 of 663,630
+  SNVs came on the wrong allele. 0.57.1 left 5,453 there and this leaves 672, with 9% of all
+  dropped, against 8.6%.
 - A release built before this holds what the old reader gave it. It must be built again from
   its sources, or repaired.

@@ -30,7 +30,7 @@ __all__ = ["TurnedFrequencies", "select", "turned_frequencies"]
 
 TABLE: Final = Path(__file__).with_name("grch38-turned-frequencies.tsv")
 #: The committed table's sha256: one that changed is refused, never read as other SNVs.
-TABLE_SHA256: Final = "f4be8f7246dd560399f65d54915e3ee6dca6b26ba90e893d53c9a19f4edfc4f0"
+TABLE_SHA256: Final = "775907cad07e0470f7d72b869baf67ba9f0ed8ea47965685b53884771ee74a55"
 HEADER: Final = ["contig", "position", "ref", "alt", "lowest", "highest"]
 #: How far from a half an allele's frequency is, in every ancestry group, for an SNV to be
 #: held; and in a study, for it to say which allele it is of.

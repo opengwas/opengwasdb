@@ -1230,15 +1230,18 @@ projection, which leaves such rows out uncounted, as it leaves out a malformed
 identity, so a resolved Analysis's totals do not include them.
 
 A file with `hm_code` is read with every SNV on GRCh38's forward strand (ADR 0127). EBI's lift
-from GRCh37 discards the strand, and where GRCh38 runs against GRCh37 (879 stretches,
+from GRCh37 discards the strand, and where GRCh38 runs against GRCh37 (the stretches of
 `opengwasdb/variants/grch38-strand-turns.tsv`) it leaves an A/T or C/G SNV's effect on the
 other allele. There the reader takes such an SNV's strand from the ordinary SNVs beside it,
 which codes 10 to 13 say were or were not complemented, unless the file's own frequencies
 contradict them at SNVs whose rarer allele is the same in every ancestry group
-(`opengwasdb/variants/grch38-turned-frequencies.tsv`). One whose strand nothing tells is
+(`opengwasdb/variants/grch38-turned-frequencies.tsv`). With no such SNV beside it, it takes the
+strand the file's other stretches are on, except in a stretch marked `either`, which a lift can
+reach on both. One whose strand nothing tells is
 dropped, logged and counted as `hm_unplaced`, and so is one of code 9, 17 or 18 elsewhere. In
 the `hm_*` layout, whose main columns hold the study's own alleles, an ordinary SNV of code 12
-or 13 is complemented, unless its alleles are its `hm_*` ones already. A frequency whose
+or 13 is complemented, unless its alleles are its `hm_*` ones already or it is in a region X shares with Y, where the
+study's alleles are the genome's as they stand. A frequency whose
 `frequency_source` cell is neither `reported` nor `source:<column>` is a panel's, looked up for
 the allele as the file spells it: it tells no strand, and it is one minus itself where the
 reader turns that allele, or missing where the cell has no room for that.
