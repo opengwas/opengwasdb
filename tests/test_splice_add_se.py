@@ -138,6 +138,7 @@ def test_an_added_analysis_is_fitted_on_its_own_cells(
     assert {r["analysis_id"]: r for r in entry["analyses"]}[analysis_id] == {
         "analysis_id": analysis_id, **{k: recorded[k] for k in (
             "se_coefficients", "se_cells", "se_exceptions", "se_exception_fraction",
+            "se_observed_cells", "se_observed_exceptions", "se_observed_exception_fraction",
             "se_worst_relative_error")}}
 
 
@@ -383,6 +384,28 @@ def test_an_added_analysis_is_fitted_on_its_observed_cells_only(
     assert np.abs(observed - everything).max() > 1e-4
     row = release_arrays(imputing["path"] / "dense")["se_coefficients"][-1]
     np.testing.assert_allclose(row, observed, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize(("imputed_exceptions", "refused"), [(30, False), (27, True)])
+def test_the_exception_budget_counts_observed_ses_alone(
+    imputed_exceptions: int, refused: bool
+) -> None:
+    """30 of 200 SEs are exceptions, 15% in all. With every one imputed the add passes, as a
+    completion records and never refuses them; with 3 of the 100 observed it is refused."""
+    from opengwasdb.encoding.se_counts import SeExceptionCounts
+    from opengwasdb.splice.add import AddRefused
+    from opengwasdb.splice.se import _Measured, _refuse_gates
+
+    counts = SeExceptionCounts(*(np.array([n]) for n in (200, 30, 100, imputed_exceptions)))
+    measured = _Measured(np.array([200]), np.array([30]), np.array([0.0]), counts)
+    if refused:
+        with pytest.raises(AddRefused, match="x: 3 of its 100 observed SEs are exact exceptions"):
+            _refuse_gates(["x"], measured, 0.5)
+    else:
+        _refuse_gates(["x"], measured, 0.5)
+    (entry,) = measured.entries(["x"], np.zeros((1, 2)))
+    assert entry["se_exception_fraction"] == 0.15
+    assert entry["se_observed_exceptions"] == 30 - imputed_exceptions
 
 
 def test_a_nan_relative_error_fails_its_gate() -> None:

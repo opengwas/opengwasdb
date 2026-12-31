@@ -16,9 +16,11 @@ reader of the spliced release decodes.
   `solve_log_se`). An Analysis with an SE and no frequency at a cell, or too few or
   degenerate cells to fit, is refused by name, as a build's plane would fall back.
 - **The gates**, a build's per-Analysis tests under SOURCE's frozen `residual_range`, never
-  re-chosen: the share of its SEs that are exact exceptions within `SE_EXCEPTION_BUDGET`,
-  and the worst relative error of its decoded SEs within `SE_RELATIVE_ERROR_BUDGET`
-  (ogquery's constants), measured on every cell the plane codes, imputed ones included.
+  re-chosen: the share of its *observed* SEs that are exact exceptions within
+  `SE_EXCEPTION_BUDGET`, as a build, which has no imputed cell, measures it; and the worst
+  relative error of its decoded SEs within `SE_RELATIVE_ERROR_BUDGET`, on every cell the
+  plane codes, imputed ones included (ogquery's constants). Imputed exceptions are held
+  exactly and recorded, never refused, as a Reference Completion records them (#301).
   An out-of-range residual is an exception, as in any build. The
   plane-wide byte comparison against `float16` does not apply: the plane exists.
   Measured by the encoder and the Store Reader's decoder, on the cells as written.
@@ -283,13 +285,24 @@ class _Measured:
         with np.errstate(divide="ignore", invalid="ignore"):
             return np.where(self.cells > 0, self.exceptions / np.maximum(self.cells, 1), 0.0)
 
+    def observed(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Each Analysis's observed SEs, the exact exceptions among them, and their share:
+        what a build, which has no imputed cell, holds to its budget."""
+        cells = self.cells - self.dense.n_imputed_se
+        exceptions = self.exceptions - self.dense.n_imputed_exceptions
+        return cells, exceptions, np.where(cells > 0, exceptions / np.maximum(cells, 1), 0.0)
+
     def entries(self, ids: Sequence[str], coefficients: np.ndarray) -> Iterator[dict[str, Any]]:
         fractions = self.fractions()
+        observed, observed_exceptions, observed_fractions = self.observed()
         for i, aid in enumerate(ids):
             yield {"analysis_id": aid,
                    "se_coefficients": [float(x) for x in coefficients[i]],
                    "se_cells": int(self.cells[i]), "se_exceptions": int(self.exceptions[i]),
                    "se_exception_fraction": float(fractions[i]),
+                   "se_observed_cells": int(observed[i]),
+                   "se_observed_exceptions": int(observed_exceptions[i]),
+                   "se_observed_exception_fraction": float(observed_fractions[i]),
                    "se_worst_relative_error": float(self.worst[i])}
 
 
@@ -302,8 +315,8 @@ def _refuse_gates(ids: Sequence[str], measured: _Measured, residual_range: float
         SE_RELATIVE_ERROR_BUDGET,
     )
 
-    fractions = measured.fractions()
-    found = [f"{aid}: {int(measured.exceptions[i])} of its {int(measured.cells[i])} SEs are "
+    cells, exceptions, fractions = measured.observed()
+    found = [f"{aid}: {int(exceptions[i])} of its {int(cells[i])} observed SEs are "
              f"exact exceptions, a fraction of {fractions[i]:.6g}, over SE_EXCEPTION_BUDGET "
              f"({SE_EXCEPTION_BUDGET})"
              for i, aid in enumerate(ids) if not fractions[i] <= SE_EXCEPTION_BUDGET]

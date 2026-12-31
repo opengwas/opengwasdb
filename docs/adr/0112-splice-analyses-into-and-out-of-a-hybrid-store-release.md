@@ -44,7 +44,18 @@ Where each decision comes from:
   release whose `se` is `int8_residual` is coded rather than refused. Each added Analysis is
   fitted its own `se_coefficients` and must pass the SE gates under the release's frozen
   range, or the add is refused by name; kept Analyses are untouched, and a `float16`
-  release is unchanged (§3, §4, §5, §8a).
+  release is unchanged (§3, §4, §5, §8a). *Amended by the owner, 31 December 2026*
+  (Gibran Hemani, `explodecomputer`, answering "Yes" to the question put with the
+  measurements below; opengwas/opengwasdb-stores#647): **the 2% exception budget counts
+  observed SEs alone.** The 1% error budget still covers every cell. OGS-00009's first
+  Increment showed why: 129 of its 1,126 Analyses were refused, and 99.9% of their
+  156,222,147 exceptions were imputed cells the panel predicts poorly (99% of the
+  Increment's imputed exceptions have a stored `r2_pred` code of 87 or less, of 255), whose
+  SEs are rightly large. No Analysis had over 0.016% among its observed SEs. A build has no
+  imputed cell and a completion records them and never refuses (#301), so the release
+  itself held 456 of its 2,514 Analyses over the same limit, up to 12.1%. An exception is
+  held exactly: the budget is about space, here at most 1.9 GB before compression on a
+  67 GB release.
 - **The owner's ruling of 30 Nov 2026** in the #508 orchestration, “Ship 0.3.1 in #508.”
   A Hybrid root with the manifest-declared collision record takes format 0.3.1. A root
   without that record and the nested Dense Component retain 0.3.0 (§9, §11).
@@ -490,7 +501,7 @@ Splice also refuses:
   or fails a build's per-Analysis SE gate under its frozen range, by name, with the gate and
   the measured value (§5): one with an SE at a cell that has no EAF, since a residual is
   coded and decoded against the cell's EAF (ADR 0037 §3); one too few or degenerate cells
-  fit; one whose exact exceptions exceed `SE_EXCEPTION_BUDGET` of its SEs; or one whose worst
+  fit; one whose exact exceptions exceed `SE_EXCEPTION_BUDGET` of its *observed* SEs; or one whose worst
   relative SE error exceeds `SE_RELATIVE_ERROR_BUDGET`. The owner's real-data base proved the
   case: its builder chose `int8_residual` at 1.0 for a 20-Analysis B, which the outright
   refusal turned away. A `float16` release is unchanged: an added SE is carried exactly;
@@ -558,15 +569,16 @@ The cost is that a later splice's D1 has no baseline at such a row, as SOURCE ha
   Increment build, because that EAF first exists there: it is the code splice makes under
   SOURCE's baseline and step, and an Increment build has only the exact value, which no
   reader of the spliced release decodes. The Analysis must pass a build's per-Analysis
-  tests under the frozen range (ogquery's constants): its exact exceptions within
-  `SE_EXCEPTION_BUDGET` (2%) of its SEs, and its worst relative SE error, each decoded SE
-  against the Increment's exact one, within `SE_RELATIVE_ERROR_BUDGET` (1%), both measured
-  on every cell the plane codes, imputed ones included. Under any range
+  tests under the frozen range (ogquery's constants): the exact exceptions among its
+  *observed* SEs within `SE_EXCEPTION_BUDGET` (2%) of them *(amended by the owner,
+  31 December 2026)*, and its worst relative SE error, each decoded SE against the
+  Increment's exact one, within `SE_RELATIVE_ERROR_BUDGET` (1%), measured on every cell the
+  plane codes, imputed ones included. Under any range
   a build chooses the second holds by construction (at most `expm1(r/254)`, 0.79% at 2.0);
   it is measured and recorded all the same. The plane-wide byte comparison against
   `float16` does not apply: the plane exists. A failure is refused before anything is
-  written (§3). Each added Analysis's row, its SE count, exceptions, exception fraction and
-  worst relative error go into the splice report and the lineage entry's `se_fit` (§9).
+  written (§3). Each added Analysis's row, its SE count, exceptions and exception fraction,
+  over all its cells and over its observed ones, and its worst relative error go into the splice report and the lineage entry's `se_fit` (§9).
 - **The exact SE an added Analysis is coded from** *(#522)*. An ordinary build holds every
   SE at the source's `float32` until its plan is chosen, because a residual plan's exact
   exception is that value (#355, spec §6a); an Increment's plan is `float16`, so it would
