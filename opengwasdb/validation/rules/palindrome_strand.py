@@ -18,11 +18,9 @@ It counts them per variant too, over the Analyses with a frequency of their own,
 one that most of 20 or more hold on the other allele. A fault of the place, not of the file,
 puts a few variants wrong in most Analyses, and is too few in any one to be 5% of it: engine
 0.57.1 turned 8 SNVs that were right in 60 to 98% of OGS-00032's Analyses, none of which
-passed 5%. This names the 3 of them whose panel frequency is one it judges by. Less than most is what the sources hold: one consortium's files have the same few
-SNVs on the other allele, in up to 40% of a Store's judged Analyses.
-
-It is a fold over the association scan, so it adds no read of the planes. The rows it
-counts are found once from the release's positions.
+passed 5%. This names the 3 of them whose panel frequency is one it judges by. Less than
+most is what the sources hold: one consortium's files have the same few SNVs on the other
+allele, in up to 40% of a Store's judged Analyses.
 """
 
 from __future__ import annotations
