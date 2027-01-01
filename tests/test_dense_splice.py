@@ -318,6 +318,57 @@ def test_a_drop_refuses_a_quality_table_it_could_not_write(world: World) -> None
     assert not out.exists()
 
 
+def _tier_ses(store: Path) -> dict[str, dict[str, np.ndarray]]:
+    """Each tier's SEs by `analysis_id`."""
+    ids, tiers = _ids(store), open_store(store).arrays(mode="r")["top_hits"]
+    return {key: {ids[i]: np.asarray(tiers[key]["se"][:])[np.asarray(
+        tiers[key]["analysis_index"][:]) == i] for i in range(len(ids))} for key in tiers}
+
+
+def _scaled_tier_se(store: Path, by: float) -> None:
+    """Every tier's `se`, ``by`` off its plane's, as `rescale-effects` leaves it in a last bit."""
+    tiers = zarr.open_group(str(store / "data.zarr"), mode="a")["top_hits"]
+    assert any(len(tiers[key]["se"]) for key in tiers), "fixture: a tier holds a hit"
+    for key in tiers:
+        held = np.asarray(tiers[key]["se"][:])
+        tiers[key]["se"][:] = (held * np.float64(1 + by)).astype(np.float32)
+
+
+@pytest.mark.parametrize("change", ["add", "drop"])
+def test_a_kept_analysis_s_top_hits_answer_as_a_rescaled_source_s_do(
+    world: World, change: str,
+) -> None:
+    """OGS-00009's third stop (opengwasdb-stores#647): `rescale-effects` had rounded each tier's
+    `float32` SE apart from its plane's, so a tier rebuilt from the planes was not SOURCE's."""
+    _scaled_tier_se(world.source, 2e-7)
+    extra = ("--drop", SOURCE_IDS[0], *_record(world))
+    if change == "add":
+        extra = ("--add", str(world.increment))
+        held = provenance(world.increment)["increment_source"]
+        set_provenance(world.increment, increment_source={
+            **held, "source_fingerprint": release_fingerprint(world.source)})
+    out = world.root / "spliced"
+    assert _splice(world, out, *extra)["validate"]["ok"]
+    theirs, mine = _tier_ses(world.source), _tier_ses(out)
+    assert any(len(ses[analysis]) for ses in theirs.values() for analysis in SOURCE_IDS[1:])
+    kept = SOURCE_IDS[1:] if change == "drop" else SOURCE_IDS
+    for key, ses in theirs.items():
+        for analysis in kept:
+            assert mine[key][analysis].tobytes() == ses[analysis].tobytes(), (key, analysis)
+
+
+def test_a_tier_that_is_not_its_plane_s_copy_is_refused_before_the_proof(
+    world: World, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from opengwasdb.splice import release
+
+    _scaled_tier_se(world.source, 1e-4)
+    monkeypatch.setattr(release, "_proved", lambda *_: pytest.fail("the proof began"))
+    out = world.root / "spliced"
+    message = refused(*_args(world, out, "--drop", SOURCE_IDS[0], *_record(world)))
+    assert "are not SOURCE's" in message and not out.exists()
+
+
 def test_a_drop_removes_columns_and_never_a_row(
     built: World, dropped: tuple[Path, dict[str, Any]],
 ) -> None:

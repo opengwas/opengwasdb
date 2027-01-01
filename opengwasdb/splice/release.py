@@ -214,6 +214,7 @@ from opengwasdb.store_reader.hybrid import dense_to_shared_path
 from opengwasdb.store_reader.layout import ArrayRole
 from opengwasdb.store_reader.manifest import StoreManifest, release_spaces
 from opengwasdb.store_reader.release import release_arrays
+from opengwasdb.store_reader.top_hits import index_group
 from opengwasdb.variants.legacy_table import open_legacy_variant_table
 from opengwasdb.version import __version__
 
@@ -2847,7 +2848,12 @@ def _less_failed(total: Any, dropped: int | None) -> int:
 # ── the post steps, each by its owner (§4) ────────────────────────────────────
 
 
-def _rebuild_tiers(staged: Path, n_workers: int) -> None:
+#: How far a tier's `float32` SE may be from its plane's, relative (`top_hits.se`'s bound).
+_TIER_SE_RTOL = 1e-6
+
+
+def _rebuild_tiers(plan: SplicePlan, staged: Path, n_workers: int) -> None:
+    """Both components' Top-Hit tiers, each kept Analysis's SEs then SOURCE's (§4)."""
     from opengwasdb.layouts.dense.top_hits import build_top_hit_indexes
     from opengwasdb.layouts.ragged.top_hits import build_ragged_top_hit_indexes
 
@@ -2855,6 +2861,40 @@ def _rebuild_tiers(staged: Path, n_workers: int) -> None:
     build_top_hit_indexes(dense.path, n_workers=n_workers)
     if overflow is not dense:
         build_ragged_top_hit_indexes(staged, n_workers=n_workers)
+    kept = plan.analysis_map.kept.astype(np.int64)
+    pairs = zip(_components(open_store(plan.source)), (dense, overflow), strict=True)
+    for theirs, mine in list(pairs)[: 2 if plan.hybrid else 1]:
+        _carry_tier_se(theirs, mine, kept)
+
+
+def _carry_tier_se(source: OpenGWASDBStore, staged: OpenGWASDBStore, kept: np.ndarray) -> None:
+    """Give the ``kept`` Analyses' rows of a component's rebuilt tiers SOURCE's own `se`.
+
+    A tier copies its plane, so a rebuilt one is SOURCE's bit for bit, except where
+    `rescale-effects` wrote SOURCE: it scaled each copy in place, and a tier's `float32` SE is
+    then rounded apart from the plane's, by up to 4e-7 on OGS-00009. A kept Analysis answers as
+    it did, so its copy is carried. Refused, before the hours of proof, where the rebuilt rows
+    are not SOURCE's or an SE is further than `top_hits.se` allows."""
+    theirs = index_group(source.arrays(mode="r"))
+    mine = index_group(staged.arrays(mode="r+"))
+    for key in sorted(mine):
+        old, new = theirs[key], mine[key]
+        bounds = np.asarray(old["analysis_offsets"][:]).astype(np.int64)
+        after = np.asarray(new["analysis_offsets"][: len(kept) + 1]).astype(np.int64)
+        counts, end = np.diff(bounds)[kept], int(after[-1])  # an add's hits come after them
+        same = np.array_equal(np.diff(after), counts)
+        if same:
+            rows = np.repeat(bounds[kept] - after[:-1], counts) + np.arange(end)
+            was, now = np.asarray(old["se"][:])[rows], np.asarray(new["se"][:])
+            same = np.array_equal(np.asarray(old["z"][:])[rows], np.asarray(new["z"][:end])) and (
+                np.isclose(now[:end], was, rtol=_TIER_SE_RTOL, atol=0.0, equal_nan=True).all())
+        if not same:
+            raise SpliceError(
+                f"{staged.path}: the kept Analyses' rows of Top-Hit tier {key}, rebuilt from their "
+                f"planes, are not SOURCE's (z the same, se within {_TIER_SE_RTOL:g})")
+        if was.tobytes() != now[:end].tobytes():
+            now[:end] = was
+            new["se"][:] = now
 
 
 def _rebuild_subsets(
@@ -2999,7 +3039,7 @@ def splice_release(
             entry["proof"] = DEFERRED
         added, dense = _surgery(plan, staged.path, release_id, entry, phases, inputs.cpra,
                                 n_workers)
-        post = _post_steps(staged.path, inputs, n_workers, phases, dense)
+        post = _post_steps(plan, staged.path, inputs, n_workers, phases, dense)
         _last_lineage(staged.path)
         _require_destination_post_steps(staged.path, inputs)
         proof, verdict = (DEFERRED, DEFERRED) if defer_proof else _proved(
@@ -3257,7 +3297,8 @@ def axis_file(entry: Path) -> bool:
 
 
 def _post_steps(
-    staged: Path, inputs: PostInputs, n_workers: int, phases: _Phases, dense: DenseSurgery
+    plan: SplicePlan, staged: Path, inputs: PostInputs, n_workers: int, phases: _Phases,
+    dense: DenseSurgery,
 ) -> dict[str, Any]:
     """Every derived structure rebuilt by its owner, and the post-step counts (§12): the
     stored associations are the Overflow's and the Dense cells the surgery's pass counted
@@ -3267,7 +3308,7 @@ def _post_steps(
     from opengwasdb.store.top_hit_counts import recount_top_hits
 
     with phases.phase("tiers"):
-        _rebuild_tiers(staged, n_workers)
+        _rebuild_tiers(plan, staged, n_workers)
     with phases.phase("recount"):
         recount_top_hits(staged)
     clumped = None
