@@ -256,22 +256,47 @@ def test_a_source_completed_before_the_audit_columns_takes_an_increment_that_has
         for row in increment]
 
 
-@pytest.mark.parametrize("columns", [("n_observed",), ("n_observed", "r2_pred_scoring")])
-def test_a_quality_table_the_source_s_cannot_hold_is_refused_by_the_plan(
-    world: World, columns: tuple[str, ...], monkeypatch: pytest.MonkeyPatch,
+def _rebuilt_quality(store: Path, old: str, new: str) -> None:
+    """`completion_quality` created again with ``old`` in its definition read as ``new``."""
+    with sqlite3.connect(store / "index.sqlite") as db:
+        [(sql,)] = db.execute("SELECT sql FROM sqlite_master WHERE name='completion_quality'")
+        assert old in sql
+        db.execute("DROP TABLE completion_quality")
+        db.execute(sql.replace(old, new))
+
+
+@pytest.mark.parametrize(("side", "break_it", "said"), [
+    ("source", lambda s: _without_quality(s, "n_observed"), "without the other"),
+    ("increment", lambda s: _without_quality(s, "n_observed"), "without the other"),
+    ("both", lambda s: _without_quality(s, "n_observed"), "without the other"),
+    ("increment", lambda s: _without_quality(s, "n_observed", "r2_pred_scoring"), "lacks"),
+    ("increment", lambda s: _rebuilt_quality(s, "REAL,", "REAL NOT NULL,"), "pearson_r"),
+    ("increment", lambda s: _rebuilt_quality(
+        s, "REAL,", "REAL, doubled INTEGER GENERATED ALWAYS AS (n_imputed * 2),"), "generated"),
+    ("both", lambda s: sqlite3.connect(s / "index.sqlite", isolation_level=None).execute(
+        "DROP TABLE completion_quality"), "holds no completion_quality"),
+])
+def test_a_quality_table_the_splice_could_not_write_is_refused_before_a_plane_is_read(
+    world: World, side: str, break_it: Callable[[Path], object], said: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """One audit column without the other, or an Increment that has neither: refused before the
-    plan reads a plane, never after the surgery."""
     from opengwasdb.splice import release
 
-    if len(columns) == 1:
-        _source_without_quality(world, *columns)
-    else:
-        _without_quality(world.increment, *columns)
-    monkeypatch.setattr(
-        release, "_with_added_cells", lambda *_args: pytest.fail("a plane was read"))
+    for name in ("source", "increment"):
+        if side in (name, "both"):
+            break_it(getattr(world, name))
+    for reads in ("_added", "_fixed_axis", "_shared_axis", "_failed_dropped"):
+        monkeypatch.setattr(release, reads, lambda *_, **__: pytest.fail("the plan went on"))
     out = world.root / "spliced"
-    assert "completion_quality" in refused(*_args(world, out, "--add", str(world.increment)))
+    message = refused(*_args(world, out, "--add", str(world.increment)))
+    assert said in message and "completion_quality" in message
+    assert not out.exists()
+
+
+def test_a_drop_refuses_a_quality_table_it_could_not_write(world: World) -> None:
+    _without_quality(world.source, "r2_pred_scoring")
+    out = world.root / "spliced"
+    assert "without the other" in refused(*_args(world, out, "--drop", SOURCE_IDS[0]))
     assert not out.exists()
 
 

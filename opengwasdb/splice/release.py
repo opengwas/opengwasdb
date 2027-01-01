@@ -219,6 +219,9 @@ from opengwasdb.version import __version__
 
 log = logging.getLogger(__name__)
 
+#: The `completion_quality` columns a completion before #587 wrote neither of.
+_AUDIT_COLUMNS = frozenset({N_OBSERVED, R2_PRED_SCORING})
+
 #: The base `format_version` splice supports (ADR 0112 §9, §11).
 SPLICE_FORMAT_VERSION = ALID_SIDECAR_FORMAT_VERSION
 
@@ -667,6 +670,7 @@ def plan_splice(
     ids = tuple(row["analysis_id"] for row in table.rows)
     _refuse_uncarried_records(read, ProvenanceSide("SOURCE", ids, adding=add is not None))
     inputs, increment = _with_increment(read, add, root)
+    _refuse_quality_tables(*(held.grid for held in inputs))
     side = _added(root, table, increment, drop, source_record, fingerprint)
     dropped = _refuse_drop(ids, drop, adding=side is not None)
     admission = _plan_admission(root, ids, dropped, increment, side, admission_records)
@@ -761,9 +765,7 @@ def _finished(
     """The plan with an add's SE fits and its provenance join, once each input still holds
     the manifests the splice first read (`InputManifests.require_unchanged`): one amended
     while the splice planned is refused here, before anything is staged (#597)."""
-    if plan.add is not None:
-        _quality_joined(plan, _quality_columns(plan.grid(plan.add.path)))  # before hours of work
-        plan = _with_added_cells(plan, n_workers)
+    plan = plan if plan.add is None else _with_added_cells(plan, n_workers)
     plan = replace(plan, provenance=_planned_provenance(plan, source_rows))
     _require_inputs_as_read(plan)
     return plan
@@ -2379,13 +2381,14 @@ def _splice_quality(plan: SplicePlan, staged: Path) -> None:
     through the Store Reader, with the dropped rows removed and the kept renumbered (§4),
     by the rewrite's writer (`write_completion_quality`). The copy left the file out.
     A row is a block's attempts (#362), so no count is restated from the rows. The table keeps
-    SOURCE's columns, and an add's rows give theirs (`_quality_joined`)."""
+    SOURCE's columns, by name: the plan found each in the Increment's as SOURCE defines it
+    (`_refuse_quality_tables`)."""
     schema, rows = _quality_rows(plan.grid(plan.source))
     added_rows: list[tuple[Any, ...]] = []
     if plan.add is not None:
         grid = plan.grid(plan.add.path)
-        held = _quality_columns(grid)
-        at = [held.index(name) for name in _quality_joined(plan, held)]
+        held = list(_quality_table(grid))
+        at = [held.index(name) for name in _quality_table(plan.grid(plan.source))]
         added_rows = [tuple(row[i] for i in at) for row in _quality_rows(grid)[1]]
     mapped = plan.analysis_map.old_to_new
 
@@ -2399,30 +2402,51 @@ def _splice_quality(plan: SplicePlan, staged: Path) -> None:
     write_completion_quality(plan.grid(staged) / INDEX_FILENAME, schema, rows, edit=renumber)
 
 
-def _quality_columns(grid: Path) -> list[str]:
-    """The columns of a grid's `completion_quality`, in its rows' order."""
+def _quality_table(grid: Path) -> dict[str, tuple[Any, ...]]:
+    """A grid's `completion_quality` columns and their definitions, in its rows' order;
+    refused where no completion writes such a table: none at all, a hidden or generated
+    column, or one audit column without the other (spec §12.2)."""
     from opengwasdb.index.release_index import ReleaseIndex
 
     with ReleaseIndex(grid) as index:
-        return index.completion_quality_order()
+        columns = index.completion_quality_definitions()
+    if not columns:
+        raise _no_quality_table(grid)
+    if any(definition[-1] for definition in columns.values()):
+        raise SpliceError(f"{grid / INDEX_FILENAME}: completion_quality has a hidden or "
+                          "generated column, which no completion writes")
+    if len(_AUDIT_COLUMNS & set(columns)) == 1:
+        raise SpliceError(f"{grid / INDEX_FILENAME}: completion_quality holds one of "
+                          f"{N_OBSERVED} and {R2_PRED_SCORING} without the other (spec §12.2)")
+    return columns
 
 
-def _quality_joined(plan: SplicePlan, added: Sequence[str]) -> list[str]:
-    """SOURCE's `completion_quality` columns, which the spliced table keeps and the ``added``
-    rows must give. A SOURCE completed before #587 has neither audit column, and the added
-    rows' are left out with a warning: no value would be true of its own rows, and a table
-    holds both for every row or neither (spec §12.2). Any other difference is refused."""
-    held = _quality_columns(plan.grid(plan.source))
-    extra, missing = set(added) - set(held), set(held) - set(added)
-    if missing or extra not in (set(), {N_OBSERVED, R2_PRED_SCORING}):
+def _refuse_quality_tables(source: Path, increment: Path | None = None) -> None:
+    """Refuse, before the plan reads a plane, a `completion_quality` the splice could not
+    write: SOURCE's, which the spliced table keeps, or an Increment's that does not define
+    each of its columns as it does. A SOURCE completed before #587 has neither audit column,
+    and the added rows' are left out with a warning: no value would be true of its own rows,
+    and a table holds both for every row or neither (spec §12.2)."""
+    held = _quality_table(source)
+    if increment is None:
+        return
+    added = _quality_table(increment)
+    extra = set(added) - set(held)
+    differing = sorted(name for name in held if added.get(name) != held[name])
+    if differing or extra not in (set(), _AUDIT_COLUMNS):
         raise SpliceError(
-            f"{plan.grid(plan.source)}: its completion_quality lacks the Increment's "
-            f"{sorted(extra)} and holds {sorted(missing)}, which the Increment's does not: "
-            "the rows of one cannot stand in the other's table (ADR 0112 §4)")
+            f"{increment / INDEX_FILENAME}: its completion_quality cannot be joined to "
+            f"SOURCE's: it lacks or defines otherwise {differing}, and adds {sorted(extra)} "
+            "(ADR 0112 §4)")
     if extra:
         log.warning("SOURCE was completed before completion_quality recorded %s, so the added "
                     "Analyses' are left out of the spliced table", " and ".join(sorted(extra)))
-    return held
+
+
+def _no_quality_table(grid: Path) -> SpliceError:
+    return SpliceError(
+        f"{grid / INDEX_FILENAME} holds no completion_quality, which a "
+        "Reference-Completed release holds; its counts cannot be restated")
 
 
 def _quality_rows(grid: Path) -> tuple[list[str], list[tuple[Any, ...]]]:
@@ -2433,10 +2457,7 @@ def _quality_rows(grid: Path) -> tuple[list[str], list[tuple[Any, ...]]]:
     with ReleaseIndex(grid) as index:
         schema, rows = index.completion_quality_copy()
     if not schema:
-        raise SpliceError(
-            f"{grid / INDEX_FILENAME} holds no completion_quality, which a "
-            "Reference-Completed release holds; its counts cannot be restated"
-        )
+        raise _no_quality_table(grid)
     return schema, rows
 
 
