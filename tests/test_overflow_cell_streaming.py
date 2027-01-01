@@ -15,16 +15,18 @@ chosen plan must all be the ones the per-ask path produces.
 
 from __future__ import annotations
 
+from itertools import pairwise
 from pathlib import Path
 from types import MethodType
 
 import numpy as np
+import pytest
 import zarr
 from reader_constants import set_reader_constant
 
 import opengwasdb.store.arrays as store_arrays
 from opengwasdb.encoding.sd_units import PhenotypeSd
-from opengwasdb.layouts.ragged import zarr_csr
+from opengwasdb.layouts.ragged import own_plan, zarr_csr
 from opengwasdb.layouts.ragged.zarr_csr import RaggedCSRWriter
 from opengwasdb.store_reader import layout as store_layout
 from opengwasdb.store_reader.encoding.plan import (
@@ -173,9 +175,9 @@ def test_the_baseline_is_derived_once_and_reused(tmp_path, monkeypatch) -> None:
     derivations: list[int] = []
     derive = zarr_csr.eaf_baseline_from_sorted_runs
 
-    def counted(index_runs, value_runs, n_variants):
+    def counted(index_runs, value_runs, n_variants, **options):
         derivations.append(1)
-        return derive(index_runs, value_runs, n_variants)
+        return derive(index_runs, value_runs, n_variants, **options)
 
     monkeypatch.setattr(zarr_csr, "eaf_baseline_from_sorted_runs", counted)
 
@@ -251,3 +253,67 @@ def test_an_analysis_added_after_a_derivation_drops_the_baseline() -> None:
     np.testing.assert_array_equal(scratch._eaf_baseline(encoding), after)
 
 
+
+
+# ── A build that stands alone: its plan, and its cells on disk (#644) ────────
+
+
+@pytest.mark.parametrize("workers", [1, 3])
+def test_a_plan_decided_in_bands_is_the_whole_component_s(monkeypatch, workers) -> None:
+    """`decide_own_plan` is the plan and the SE model of the writer's own whole-component
+    measurements, whatever the bands and workers, and each pass reads a cell once."""
+    monkeypatch.setattr(own_plan, "ASSOCIATION_SEQUENCE_CHUNK", 500)
+    set_reader_constant(monkeypatch, store_layout, "ASSOCIATION_SEQUENCE_CHUNK", 500)
+    whole = _model_writer(_SIZES)
+    encoding = _residual_se_encoding(whole, len(_SIZES))
+    monkeypatch.setattr(own_plan, "BAND_CELLS", 1000)
+    read: list[int] = []
+    cells = RaggedCSRWriter.cells
+
+    def counted(self, offsets, lo, hi):
+        read.append(hi - lo)
+        return cells(self, offsets, lo, hi)
+
+    monkeypatch.setattr(RaggedCSRWriter, "cells", counted)
+    banded = _model_writer(_SIZES)
+    plan = own_plan.decide_own_plan(banded, n_plane=False, n_workers=workers)
+    assert plan.encoding == encoding
+    assert plan.se_coefficients is not None
+    if workers == 1:  # a forked worker counts in its own memory
+        assert len(read) > 3 * 2, "the fixture is more than one band a pass"
+        assert sum(read) == 3 * banded.n_associations  # frequencies, the fit, the measurement
+
+
+def test_spilled_cells_flush_as_held_ones_do(tmp_path) -> None:
+    """Two writers' cells, spilled on their own axes and adopted on a joined one, are what
+    one writer given them all there holds; one put off the axis is refused."""
+    parts = [_model_writer([1500, 1800], seed=1), _model_writer([900, 1900], seed=2)]
+    # Each part's axis within a joined one: every even row, then every third.
+    joined = [2 * np.arange(_N_VARIANTS), 3 * np.arange(_N_VARIANTS)]
+    n_joined = 3 * _N_VARIANTS
+    together, adopted = RaggedCSRWriter(n_joined), RaggedCSRWriter(n_joined)
+    for i, (part, rows) in enumerate(zip(parts, joined, strict=True)):
+        directory = tmp_path / str(i)
+        directory.mkdir()
+        part.spill(directory)
+        zarr_csr.remap_spilled_variants(directory, rows.astype(np.int32))
+        adopted.adopt_spill(directory)
+        for a, b in pairwise(part.offsets.tolist()):
+            held = part.cells(part.offsets, a, b)
+            together.add_analysis(
+                rows[held.variant_index].astype(np.int32), held.z, held.se, held.eaf,
+                phenotype_sd=PhenotypeSd.APPLIED,
+            )
+    assert adopted.offsets.tolist() == together.offsets.tolist() and adopted.n_analyses == 4
+    plan = own_plan.decide_own_plan(together, n_plane=False)
+    assert own_plan.decide_own_plan(adopted, n_plane=False).encoding == plan.encoding
+    together.flush(tmp_path / "together", plan.encoding)
+    adopted.flush(tmp_path / "adopted", plan.encoding)
+    want, got = _stored(tmp_path / "together"), _stored(tmp_path / "adopted")
+    assert sorted(got) == sorted(want)
+    for name in want:
+        np.testing.assert_array_equal(got[name], want[name], err_msg=name)
+    with pytest.raises(ValueError, match="at no variant of this axis"):
+        RaggedCSRWriter(_N_VARIANTS).adopt_spill(tmp_path / "1")
+    with pytest.raises(ValueError, match="do not keep their order"):
+        zarr_csr.remap_spilled_variants(tmp_path / "1", np.arange(n_joined)[::-1])

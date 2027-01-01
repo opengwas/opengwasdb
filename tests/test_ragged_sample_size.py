@@ -588,16 +588,16 @@ def test_a_besd_build_with_an_n_plane_still_keeps_se_float16(
 ) -> None:
     """The BESD builder's own choice now that the format allows a residual beside `n`
     (ADR 0067 §4, ADR 0117): it measures no SE residual for a release with a plane."""
-    from opengwasdb.layouts.ragged.zarr_csr import RaggedCSRWriter
+    from opengwasdb.layouts.ragged import own_plan
 
     measured: list[bool] = []
-    real = RaggedCSRWriter.se_measurements
+    real = own_plan._measure_band
 
-    def spy(self: RaggedCSRWriter, encoding: StoreEncoding) -> SeMeasurements:
+    def spy(*args: Any) -> Any:
         measured.append(True)
-        return real(self, encoding)
+        return real(*args)
 
-    monkeypatch.setattr(RaggedCSRWriter, "se_measurements", spy)
+    monkeypatch.setattr(own_plan, "_measure_band", spy)
     reference = _reference(tmp_path)
     _build_frequencies(tmp_path, eaf_reference=reference, name="without.opengwasdb")
     assert measured, "a build without a plane measures the residual"

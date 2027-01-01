@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
+from itertools import pairwise
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 
@@ -33,6 +34,7 @@ from opengwasdb.encoding.association_codec import (
     storable,
 )
 from opengwasdb.encoding.codec import (
+    DEFAULT_BASELINE_CELL_BUDGET,
     SideTables,
     require_parallel,
     table_end_to_end,
@@ -283,6 +285,54 @@ def _sorted_variant_indices(variant_index: np.ndarray) -> np.ndarray:
             "each Analysis's CSR segment and cannot be correct on unsorted rows (#252)"
         )
     return vi
+
+
+class HeldCells(NamedTuple):
+    """A flat range of a writer's cells, parallel arrays (`RaggedCSRWriter.cells`)."""
+
+    variant_index: np.ndarray
+    z: np.ndarray
+    se: np.ndarray
+    eaf: np.ndarray
+    analysis_index: np.ndarray
+
+
+_SPILLED_OFFSETS = "offsets.npy"
+_SPILLED_OUT_OF_RANGE = "se_out_of_range.npy"
+#: Cells of a spilled plane read at a time.
+_SPILL_BAND_CELLS = 1 << 24
+
+
+def mapped_plane(directory: Path, name: str, total: int, *, writable: bool = False) -> np.ndarray:
+    """The plane ``name`` `RaggedCSRWriter.spill` wrote to ``directory``, mapped; refused
+    unless it holds ``total`` cells. Each plane's cells are 4 bytes."""
+    dtype = np.dtype(np.int32 if name == "variant_index" else np.float32)
+    path = directory / f"{name}.bin"
+    if path.stat().st_size != total * dtype.itemsize:
+        raise ValueError(f"{path}: {path.stat().st_size} bytes, not {total} cells of {dtype}")
+    if total == 0:  # an empty file cannot be mapped
+        return np.empty(0, dtype=dtype)
+    # A plain array over the map: slicing a memmap makes another, which costs more.
+    return np.asarray(np.memmap(path, dtype=dtype, mode="r+" if writable else "r"))
+
+
+def remap_spilled_variants(directory: Path, variant_of: np.ndarray) -> None:
+    """Rewrite a spill's variant indices, in place, as the rows of another axis:
+    ``variant_of[i]`` is where the spill's variant ``i`` is on it. It must ascend, so each
+    Analysis's cells stay sorted by variant (#252)."""
+    if len(variant_of) > 1 and not bool(np.all(np.diff(variant_of) > 0)):
+        raise ValueError(f"{directory}: its variants do not keep their order on the new axis")
+    total = int(np.load(directory / _SPILLED_OFFSETS)[-1])
+    plane = mapped_plane(directory, "variant_index", total, writable=True)
+    for lo in range(0, total, _SPILL_BAND_CELLS):
+        plane[lo : lo + _SPILL_BAND_CELLS] = variant_of[plane[lo : lo + _SPILL_BAND_CELLS]]
+
+
+def _require_on_axis(plane: np.ndarray, n_variants: int, directory: Path) -> None:
+    for lo in range(0, len(plane), _SPILL_BAND_CELLS):
+        band = plane[lo : lo + _SPILL_BAND_CELLS]
+        if int(band.min()) < 0 or int(band.max()) >= n_variants:
+            raise ValueError(f"{directory}: a cell is at no variant of this axis ({n_variants})")
 
 
 class RaggedCSRWriter:
@@ -648,9 +698,78 @@ class RaggedCSRWriter:
         if first < self.n_analyses:
             yield first, self.n_analyses
 
-    def _derive_eaf_baseline(self) -> np.ndarray:
+    def _derive_eaf_baseline(self, n_workers: int = 1) -> np.ndarray:
         """One pass over the per-Analysis runs, bounded in cells (issue #226)."""
-        return eaf_baseline_from_sorted_runs(self._variant_indices, self._eafs, self._n_variants)
+        return eaf_baseline_from_sorted_runs(
+            self._variant_indices, self._eafs, self._n_variants, n_workers=n_workers
+        )
+
+    def derive_eaf_baseline(self, n_workers: int) -> np.ndarray:
+        """The one held baseline (`_eaf_baseline`), derived across ``n_workers``, as many as
+        a quarter of `MemAvailable` holds a block for."""
+        if self._derived_baseline is None:
+            self._derived_baseline = self._derive_eaf_baseline(pool_workers(
+                n_workers, _BASELINE_BYTES_PER_CELL * DEFAULT_BASELINE_CELL_BUDGET,
+                what="EAF baselines", unit="block of variants",
+                units=-(-self.n_associations // DEFAULT_BASELINE_CELL_BUDGET),
+                result_bytes=8 * self._n_variants,
+            ))
+        return self._derived_baseline
+
+    @property
+    def n_variants(self) -> int:
+        """The length of the axis the cells are on."""
+        return self._n_variants
+
+    @property
+    def offsets(self) -> np.ndarray:
+        """The sequence's CSR offsets so far."""
+        return np.asarray(self._offsets, dtype=np.int64)
+
+    def cells(self, offsets: np.ndarray, lo: int, hi: int) -> HeldCells:
+        """Flat cells ``[lo, hi)`` as held, before any is coded; ``offsets`` is `offsets`,
+        which a caller reading many ranges asks for once."""
+        indices, scores, errors, frequencies = self._gather_region(offsets, lo, hi)
+        return HeldCells(
+            indices, scores, errors, frequencies, self._region_analysis_indices(offsets, lo, hi)
+        )
+
+    def spill(self, directory: Path) -> None:
+        """Write every Analysis held to ``directory``, a plane a file, for `adopt_spill` to read in
+        another process. A writer given an N or a mask has more than it writes: refused."""
+        if self._mask_kind is not None or any(n is not None for n in self._ns):
+            raise ValueError("a spill holds no sample sizes and no imputed mask")
+        np.save(directory / _SPILLED_OFFSETS, self.offsets)
+        np.save(directory / _SPILLED_OUT_OF_RANGE, self.se_out_of_range)
+        for name, runs in self._spilled_planes().items():
+            with (directory / f"{name}.bin").open("wb") as handle:
+                for run in runs:
+                    run.tofile(handle)
+
+    def adopt_spill(self, directory: Path) -> None:
+        """Append every Analysis `spill` wrote to ``directory``, in its order. Their cells
+        were judged as `add_analysis` held them; they stay on disk, mapped, so what a writer
+        of many spills holds in memory is a view an Analysis, not its cells (#644)."""
+        offsets = np.load(directory / _SPILLED_OFFSETS)
+        n_analyses, total = len(offsets) - 1, int(offsets[-1])
+        for name, runs in self._spilled_planes().items():
+            plane = mapped_plane(directory, name, total)
+            if name == "variant_index":
+                _require_on_axis(plane, self._n_variants, directory)
+            runs.extend(plane[a:b] for a, b in pairwise(offsets.tolist()))
+        nothing: list[np.ndarray | None] = [None] * n_analyses
+        for lazily_held in (self._ns, self._imputed, self._r2_codes):
+            lazily_held.extend(nothing)
+        self._se_out_of_range.extend(np.load(directory / _SPILLED_OUT_OF_RANGE).tolist())
+        self._imputed_out_of_range.extend([0] * n_analyses)
+        self._offsets.extend((offsets[1:] + self._offsets[-1]).tolist())
+        self._derived_baseline = None
+
+    def _spilled_planes(self) -> dict[str, list[np.ndarray]]:
+        return {
+            "variant_index": self._variant_indices, "z": self._zscores,
+            "se": self._ses, "eaf": self._eafs,
+        }
 
     def _eaf_baseline(self, encoding: StoreEncoding) -> np.ndarray | None:
         """The per-variant Effect Allele Frequency Baseline, or None.
@@ -1372,6 +1491,9 @@ class RaggedCSRWriter:
 #: region and 0.55 GB for a 5.3 M-cell one: 103 bytes a cell, with next to
 #: nothing fixed (#321). Rounded up by a sixth.
 _REGION_BYTES_PER_CELL = 120
+#: What one baseline block's worker holds a cell, at its peak (`_fill_median_logits`): its
+#: index and logit, gathered, filtered and sorted, and the sort's order.
+_BASELINE_BYTES_PER_CELL = 64
 #: What the parent holds of one region's result until it takes it: the
 #: region's four per-Analysis counts, and its table entries
 #: (`EXCEPTION_CELLS_PER_RESULT_BYTE`).

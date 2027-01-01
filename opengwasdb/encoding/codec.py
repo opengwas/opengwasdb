@@ -14,10 +14,11 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, ClassVar, TypeVar, cast
+from typing import Any, ClassVar, NamedTuple, TypeVar, cast
 
 import numpy as np
 
+from opengwasdb.build.ordered_pool import ordered_map
 from opengwasdb.model.sample_size import WholeSampleSizes as WholeSampleSizes
 from opengwasdb.model.sample_size import whole_sample_sizes as whole_sample_sizes
 from opengwasdb.store.arrays import create_array
@@ -438,6 +439,7 @@ def eaf_baseline_from_sorted_runs(
     n_variants: int,
     *,
     cell_budget: int = DEFAULT_BASELINE_CELL_BUDGET,
+    n_workers: int = 1,
 ) -> np.ndarray:
     """Per-variant baselines from per-Analysis runs, in bounded blocks.
 
@@ -457,6 +459,9 @@ def eaf_baseline_from_sorted_runs(
     arithmetic over the same sorted values. Peak memory is `cell_budget`-bounded
     rather than proportional to the plane (issue #226), so it is the path a
     billion-cell Ragged Overflow can actually take.
+
+    The blocks share no variant, so they run across ``n_workers`` forked workers, each
+    block's medians its own (#644): the same baselines whatever the count.
     """
     if len(index_runs) != len(value_runs):
         raise EafBaselineError(
@@ -472,11 +477,32 @@ def eaf_baseline_from_sorted_runs(
     bounds = np.empty((len(runs), len(edges)), dtype=np.int64)
     for position, (run_index, _) in enumerate(runs):
         bounds[position] = np.searchsorted(run_index, edges, side="left")
-    for block in range(len(edges) - 1):
-        vi, lv = _gather_block(runs, bounds[:, block], bounds[:, block + 1])
-        if len(vi):
-            _fill_median_logits(baseline, vi, lv)
+    blocks = range(len(edges) - 1)
+    medians = ordered_map(
+        _block_medians, blocks, min(n_workers, max(len(blocks), 1)),
+        shared=_BaselineBlocks(runs, bounds, edges),
+    )
+    for block, found in zip(blocks, medians, strict=True):
+        baseline[edges[block] : edges[block + 1]] = found
     return _as_baseline(baseline)
+
+
+class _BaselineBlocks(NamedTuple):
+    """What every block of a baseline reads, inherited by the forked workers."""
+
+    runs: list[tuple[np.ndarray, np.ndarray]]
+    bounds: np.ndarray
+    edges: np.ndarray
+
+
+def _block_medians(blocks: _BaselineBlocks, block: int) -> np.ndarray:
+    """One block's variants' median logits, NaN where a variant has no usable one."""
+    first, last = int(blocks.edges[block]), int(blocks.edges[block + 1])
+    medians = np.full(last - first, np.nan, dtype=np.float64)
+    vi, lv = _gather_block(blocks.runs, blocks.bounds[:, block], blocks.bounds[:, block + 1])
+    if len(vi):
+        _fill_median_logits(medians, vi - first, lv)
+    return medians
 
 
 def _checked_runs(

@@ -1400,6 +1400,16 @@ undeclared (`n_esi_rows_declared`, `n_esi_rows_undeclared`), are recorded in
 `manifest.json`'s `provenance.indel_references`. A reader treats the release's
 indels as any other's.
 
+A 0.4.0 Ragged release MAY be built from several BESD file sets (`build-ragged-besd
+--file-sets`, ADR 0130), each one tissue's, on GRCh38. Each set is admitted by this
+section's rules on its own, and the release's axis is the union of the sets'. A cell's
+frequency is its own set's, checked once a set (§9.1), and an Analysis id two sets hold
+MUST be refused. `provenance.source_besd_file_sets` then replaces `source_besd_prefix`:
+one entry a set, in the order given, with its `prefix`, `tissue`, `sha256` (of `esi`,
+`epi` and `besd`), `n_variants`, `n_analyses`, `n_associations`, `n_collisions` and
+`n_collision_groups`, `indel_references` (as above, or `null`) and, where frequencies are
+stored, `eaf_orientation` (`outcome`, `r`, `n_overlap`, `n_sites`).
+
 A lift that lands two ESI entries on one canonical variant is ambiguous, and
 MUST be dropped, not resolved: a source of 9,000,000 rows cannot fail the way
 one Analysis can, and nothing in the file set says which of the two entries a

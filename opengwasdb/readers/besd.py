@@ -51,6 +51,7 @@ __all__ = [
     "BesdProbeReader",
     "BesdSource",
     "besd_member_files",
+    "forget_besd_sources",
     "load_besd_source",
 ]
 
@@ -176,6 +177,12 @@ def load_besd_source(
     esi, epi, _besd = besd_member_files(prefix)
     stamps = tuple((member.stat().st_size, member.stat().st_mtime_ns) for member in (esi, epi))
     return _load(Path(prefix).resolve(), liftover, indel_references, stamps)
+
+
+def forget_besd_sources() -> None:
+    """Let go of every file set `load_besd_source` holds, each several GB for a tissue: for
+    a process that reads one after another."""
+    _load.cache_clear()
 
 
 @lru_cache(maxsize=4)

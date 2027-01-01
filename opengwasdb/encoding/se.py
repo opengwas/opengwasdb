@@ -182,7 +182,7 @@ def _packed(compressor: Any, value: np.ndarray) -> int:
     return len(compressor.encode(data)) if compressor is not None else data.nbytes
 
 
-def _packed_coefficients(compressor: Any, coefficients: np.ndarray) -> int:
+def packed_coefficients(compressor: Any, coefficients: np.ndarray) -> int:
     """Coefficient-array bytes as `write_se_coefficients` will store them.
 
     The writer declares a (min(n_analyses, 1024), 2) chunk with the numeric
@@ -198,7 +198,7 @@ def _packed_coefficients(compressor: Any, coefficients: np.ndarray) -> int:
     )
 
 
-class _SideTableCost:
+class SideTableCost:
     """Compressed bytes for one sorted side table, bounded to one chunk.
 
     The rewrite's arrays are pre-sized with a chunk of
@@ -335,7 +335,7 @@ def _candidate_codes(
 
 
 def _charged(
-    sides: dict[float, _SideTableCost], code_bytes: dict[float, int]
+    sides: dict[float, SideTableCost], code_bytes: dict[float, int]
 ) -> tuple[dict[float, np.ndarray], dict[float, int]]:
     """Per-Analysis exception counts and total compressed bytes, per candidate."""
     counts: dict[float, np.ndarray] = {}
@@ -444,7 +444,7 @@ def _measure_one_band(r0: int) -> _BandMeasurement:
 
 def _accumulate_measurement(
     band: _BandMeasurement,
-    sides: dict[float, _SideTableCost],
+    sides: dict[float, SideTableCost],
     code_bytes: dict[float, int],
     chunk_timer: PhaseTimer | None,
 ) -> tuple[int, np.ndarray]:
@@ -468,7 +468,7 @@ class _MeasureAccumulators:
 
     float_bytes: int
     finite: np.ndarray
-    sides: dict[float, _SideTableCost]
+    sides: dict[float, SideTableCost]
     code_bytes: dict[float, int]
 
     @classmethod
@@ -477,7 +477,7 @@ class _MeasureAccumulators:
             float_bytes=0,
             finite=np.zeros(n_analyses, dtype=np.int64),
             sides={
-                candidate: _SideTableCost(compressor, n_analyses)
+                candidate: SideTableCost(compressor, n_analyses)
                 for candidate in SE_RANGE_CANDIDATES
             },
             code_bytes=dict.fromkeys(SE_RANGE_CANDIDATES, 0),
@@ -654,7 +654,7 @@ def _measure_overflow(
     # which chunks and charges exactly as it did before the streaming split.
     batches = _as_batches(overflow)
     assert batches is not None
-    sides = {candidate: _SideTableCost(compressor, n_analyses) for candidate in SE_RANGE_CANDIDATES}
+    sides = {candidate: SideTableCost(compressor, n_analyses) for candidate in SE_RANGE_CANDIDATES}
     code_bytes = dict.fromkeys(SE_RANGE_CANDIDATES, 0)
     float_bytes = 0
     finite_per_analysis = np.zeros(n_analyses, dtype=np.int64)
@@ -1448,7 +1448,7 @@ def _measure_overflow_component(
         return _ComponentCost.empty(n_analyses), 0
     return (
         _measure_overflow(overflow, coefficients, compressor, chunk, n_analyses, timer, n_workers),
-        _packed_coefficients(compressor, coefficients),
+        packed_coefficients(compressor, coefficients),
     )
 
 
@@ -1541,7 +1541,7 @@ def _measure_candidates(
         n_analyses,
         dense,
         overflow_cost,
-        dense_coefficient_bytes=_packed_coefficients(measuring_codec, coefficients),
+        dense_coefficient_bytes=packed_coefficients(measuring_codec, coefficients),
         overflow_coefficient_bytes=overflow_coefficient_bytes,
     )
 

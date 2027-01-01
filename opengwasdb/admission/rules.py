@@ -282,7 +282,10 @@ class SourceRows:
     standardisation, and ``z`` the row's z, NaN where the source reports no
     effect; either is ``None`` from a caller whose reader has already judged
     it. ``chromosome`` and ``position`` place each row, for an Analysis whose
-    rules judge positions (`AnalysisRules.sequence`). ``keys_at`` names rows for
+    rules judge positions (`AnalysisRules.sequence`); ``sequence_codes`` stands in for
+    them where the caller has already judged each row's site by those rules' own table
+    (`AssemblySequence.reason_codes`): a BESD file set's sites are its `.esi`'s, judged
+    once, never once an association (#644). ``keys_at`` names rows for
     the log; a batch that can drop a logged row must carry it.
     """
 
@@ -294,13 +297,14 @@ class SourceRows:
     keys_at: KeysAt | None = field(default=None, compare=False)
     chromosome: np.ndarray | None = field(default=None, compare=False)
     position: np.ndarray | None = field(default=None, compare=False)
+    sequence_codes: np.ndarray | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         # One row judged against another row's statistics would keep the wrong
         # rows in silence, so a ragged batch is refused (stores #175).
         columns = (
             self.eaf, self.imputation_score, self.imputation_status, self.se, self.z,
-            self.chromosome, self.position,
+            self.chromosome, self.position, self.sequence_codes,
         )
         lengths = {len(values) for values in columns if values is not None}
         if len(lengths) != 1:
@@ -513,12 +517,14 @@ def _judge_placement(codes: np.ndarray, rows: SourceRows, rules: AnalysisRules) 
     sequence = rules.sequence
     if sequence is None or not len(rows):
         return
-    if rows.chromosome is None or rows.position is None:
-        raise ValueError(
-            f"Analysis {rules.analysis_id}: its rules judge positions on {sequence.assembly}, "
-            "and a batch of its rows carries none"
-        )
-    found = sequence.reason_codes(rows.chromosome, np.asarray(rows.position, dtype=np.int64))
+    found = rows.sequence_codes
+    if found is None:
+        if rows.chromosome is None or rows.position is None:
+            raise ValueError(
+                f"Analysis {rules.analysis_id}: its rules judge positions on "
+                f"{sequence.assembly}, and a batch of its rows carries none"
+            )
+        found = sequence.reason_codes(rows.chromosome, np.asarray(rows.position, dtype=np.int64))
     codes[found == assembly_gaps.IN_GAP_CODE] = _CODE[Reason.IN_ASSEMBLY_GAP]
     codes[found == assembly_gaps.PAST_END_CODE] = _CODE[Reason.PAST_CONTIG_END]
 

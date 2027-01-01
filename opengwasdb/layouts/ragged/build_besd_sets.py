@@ -1,0 +1,384 @@
+"""Build one Ragged Observed-Only Store from several BESD file sets (ADR 0130).
+
+A QTL release is often one BESD file set a tissue: the same probes, mostly the same
+variants, and each tissue's own samples, so its own allele frequencies and its own indels'
+references. Each set is read by exactly the phases a build of it alone runs
+(`build_besd`): its own axis, its own collisions dropped, its own `.esi` frequencies
+checked, and its own probes judged onto it. What is new is only what joins them:
+
+1. The sets are read side by side in forked workers, each leaving its associations on
+   disk (`RaggedCSRWriter.spill`), so the parent never holds them.
+2. The Store's axis is the union of the sets' axes, and each set's Variant Indexes are
+   rewritten as the union's. A variant one set drops is dropped for that set alone.
+3. Everything is then written once, as any Ragged build writes what it holds.
+
+So an Analysis holds the associations, frequencies and top hits it would hold in a Store
+built from its set alone.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import shutil
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any, NamedTuple
+
+import numpy as np
+
+from opengwasdb.admission import AdmissionRecord, AnalysisRules, admission_record_for
+from opengwasdb.build.cpra_build import named_build
+from opengwasdb.build.eaf_orientation import EafOrientationReport
+from opengwasdb.build.ordered_pool import ordered_map, owned_pools
+from opengwasdb.encoding.memory import pool_workers, release_freed_heap
+from opengwasdb.layouts.ragged import RaggedBuildResult
+from opengwasdb.layouts.ragged.besd_file_sets import (
+    BesdFileSet,
+    BesdFileSetError,
+    read_file_sets,
+)
+from opengwasdb.layouts.ragged.besd_reader import read_epi
+from opengwasdb.layouts.ragged.build_besd import (
+    BesdBuildRequest,
+    ProbeScopes,
+    analysis_id,
+    analysis_records,
+    annotation_provenance,
+    axis_and_sources,
+    ingest_besd,
+    probe_orientation,
+    sequence_rules,
+    stamp_probe_scopes,
+    summarise,
+    verify_eaf,
+    write_associations,
+    write_besd_outputs,
+    write_manifest,
+)
+from opengwasdb.layouts.ragged.zarr_csr import RaggedCSRWriter, remap_spilled_variants
+from opengwasdb.model.analyses import Analysis
+from opengwasdb.model.enums import coverage_for_layout
+from opengwasdb.readers.besd import BESD_SUFFIXES, besd_member_files, forget_besd_sources
+from opengwasdb.store.open import OpenGWASDBStore, StagedRelease
+from opengwasdb.store_reader.enums import AssociationCoverage, PrimaryStorageLayout
+from opengwasdb.variants.axis import CPRA_AXIS, AxisRows, sorted_alids, write_variant_axis
+
+#: What a worker holds to read one file set, a byte of its `.esi` and of its `.besd`. Its
+#: axis is built from a Python object a variant: GTEx's 440 MB `.esi`s peak at 20 GB. Its
+#: associations are held at 16 bytes each, as the `.besd` holds them, and copied once.
+_BYTES_PER_ESI_BYTE = 48
+_BYTES_PER_BESD_BYTE = 2
+#: What a worker holds a variant of the joined axis, to rewrite one set's indexes onto it.
+_BYTES_PER_JOINED_VARIANT = 400
+_KEYS = "variants.txt"
+
+
+def build_ragged_from_besd_sets(
+    file_sets: str | Path,
+    output_path: str | Path,
+    *,
+    store_id: str,
+    release_id: str,
+    association_coverage: AssociationCoverage | str,
+    byte_genome: str | Path,
+    dbsnp: str | Path,
+    analyses_path: str | Path | None = None,
+    overwrite: bool = False,
+    store_esi_eaf: bool = False,
+    eaf_reference: str | Path | None = None,
+    eaf_reference_ancestry: str | None = None,
+    allow_unverified_eaf: bool = False,
+    admission_record: str | Path | None = None,
+    n_workers: int = 1,
+) -> RaggedBuildResult:
+    """Build one Ragged Observed-Only Store from the file sets ``file_sets`` names.
+
+    ``file_sets`` is a table (`besd_file_sets`) giving each set's tissue and indel
+    references. Every set is on GRCh38, and the Store is a 0.4.0 one. The other options
+    are `build_ragged_from_besd`'s, each applied to every set: ``analyses_path`` names
+    every set's Analyses, and with ``store_esi_eaf`` each set's own `.esi` frequencies are
+    checked against ``eaf_reference`` and stored on its own associations.
+    ``n_workers`` is how many sets are read at once, and how many workers write, each
+    capped by memory; the Store is the same whatever the count.
+    """
+    sets = read_file_sets(file_sets)
+    out = Path(output_path)
+    with named_build(byte_genome, dbsnp) as (cpra, dbsnp_input):
+        request = BesdBuildRequest(
+            cpra=cpra, dbsnp=dbsnp_input, store_id=store_id, release_id=release_id,
+            coverage=coverage_for_layout(association_coverage, PrimaryStorageLayout.RAGGED),
+            analyses_path=analyses_path, tissue=None, source_build="hg38", chain_file=None,
+            variant_reference=None, store_esi_eaf=store_esi_eaf, eaf_reference=eaf_reference,
+            eaf_reference_ancestry=eaf_reference_ancestry,
+            allow_unverified_eaf=allow_unverified_eaf,
+            admission_record=admission_record_for(output_path, admission_record),
+            n_workers=n_workers,
+        )
+        with OpenGWASDBStore.staging(out, overwrite=overwrite) as staged:
+            with _spill_beside(staged.path) as spill, owned_pools():
+                csr = _build_release(staged, sets, request, spill)
+                return summarise(out, csr, request.coverage)
+
+
+@contextmanager
+def _spill_beside(staged: Path) -> Iterator[Path]:
+    """A directory beside the staged release, on its disk, gone when the build ends."""
+    spill = staged.parent / f"{staged.name}.besd-spill"
+    spill.mkdir()
+    try:
+        yield spill
+    finally:
+        shutil.rmtree(spill, ignore_errors=True)
+
+
+@dataclass(frozen=True)
+class _SetsPlan:
+    """What reading every file set shares, inherited by the forked workers."""
+
+    sets: Sequence[BesdFileSet]
+    #: Each set's Analysis ids, in its `.epi`'s order.
+    ids: Sequence[Sequence[str]]
+    request: BesdBuildRequest
+    record: AdmissionRecord
+    rules: Mapping[str, AnalysisRules]
+    se_divisors: Mapping[str, float]
+    spill: Path
+
+    def directory(self, i: int) -> Path:
+        return self.spill / str(i)
+
+
+class _ReadSet(NamedTuple):
+    """What a worker returns of a set it read; its associations and axis are on disk."""
+
+    scopes: list[ProbeScopes]
+    orientation: EafOrientationReport | None
+    provenance: dict[str, Any]
+
+
+def _build_release(
+    staged: StagedRelease, sets: list[BesdFileSet], request: BesdBuildRequest, spill: Path
+) -> RaggedCSRWriter:
+    probes = [read_epi(besd_member_files(file_set.prefix)[1]) for file_set in sets]
+    ids = [
+        [analysis_id(probe, file_set.tissue) for probe in found]
+        for file_set, found in zip(sets, probes, strict=True)
+    ]
+    _refuse_shared_ids(sets, ids)
+    analyses, se_divisors = analysis_records(
+        [(probe, file_set.tissue) for file_set, found in zip(sets, probes, strict=True)
+         for probe in found],
+        request.analyses_path,
+    )
+    _require_own_tissues(analyses, sets, ids, request.analyses_path)
+    record = AdmissionRecord.open(
+        request.admission_record, [a.analysis_id for a in analyses], command="build-ragged-besd"
+    )
+    # `verify_eaf` refuses a set with no frequency, so all hold them or none is asked to.
+    rules = sequence_rules(request, analyses, stores_frequencies=request.store_esi_eaf)
+    plan = _SetsPlan(sets, ids, request, record, rules, se_divisors, spill)
+    read = list(ordered_map(_read_set, range(len(sets)), _set_workers(plan), shared=plan))
+    counts = record.finish().counts
+    joined = _join_axes(plan)
+    dbsnp = write_variant_axis(
+        staged.path, AxisRows(joined), {}, joined, series=CPRA_AXIS, dbsnp=request.dbsnp,
+        n_workers=request.n_workers,
+    )
+    csr = RaggedCSRWriter(len(joined))
+    for i in range(len(sets)):
+        csr.adopt_spill(plan.directory(i))
+    encoding = write_associations(
+        csr, staged.path, n_plane=False, n_workers=request.n_workers
+    )
+    orientation = _joined_orientation(read, ids)
+    analyses = stamp_probe_scopes(
+        analyses, [scope for found in read for scope in found.scopes],
+        stores_frequencies=request.store_esi_eaf, orientation=orientation,
+    )
+    write_besd_outputs(staged, csr.counted(analyses), encoding, request)
+    assert request.cpra is not None  # `named_build` was given a Byte Genome
+    write_manifest(
+        staged, request.store_id, request.release_id,
+        n_variants=csr.n_variants, n_analyses=csr.n_analyses, n_associations=csr.n_associations,
+        source={"source_besd_file_sets": [found.provenance for found in read]},
+        source_build=request.source_build, association_coverage=request.coverage,
+        encoding=encoding,
+        annotations=annotation_provenance(orientation, request, None, None),
+        cpra=request.cpra.declared(counts), dbsnp=dbsnp,
+    )
+    return csr
+
+
+def _refuse_shared_ids(sets: Sequence[BesdFileSet], ids: Sequence[Sequence[str]]) -> None:
+    """An Analysis is one probe in one tissue: two sets that name one are never merged."""
+    held: dict[str, BesdFileSet] = {}
+    for file_set, named in zip(sets, ids, strict=True):
+        for name in named:
+            if name in held:
+                raise BesdFileSetError(
+                    f"Analysis {name!r} is in {held[name]} and again in {file_set}"
+                )
+            held[name] = file_set
+
+
+def _require_own_tissues(
+    analyses: Sequence[Analysis], sets: Sequence[BesdFileSet], ids: Sequence[Sequence[str]],
+    analyses_path: str | Path | None,
+) -> None:
+    """Each Analysis's `tissue` is its file set's: an ``analyses_path`` row that says another
+    would label one tissue's statistics as another's, beside an id that names the first."""
+    tissues = [s.tissue for s, named in zip(sets, ids, strict=True) for _ in named]
+    for analysis, tissue in zip(analyses, tissues, strict=True):
+        if analysis.tissue != tissue:
+            raise BesdFileSetError(
+                f"{analyses_path}: Analysis {analysis.analysis_id!r} has tissue "
+                f"{analysis.tissue!r}, and its BESD file set's is {tissue!r}"
+            )
+
+
+def _set_workers(plan: _SetsPlan) -> int:
+    def unit_bytes(file_set: BesdFileSet) -> int:
+        esi, _epi, besd = besd_member_files(file_set.prefix)
+        return (
+            _BYTES_PER_ESI_BYTE * esi.stat().st_size + _BYTES_PER_BESD_BYTE * besd.stat().st_size
+        )
+
+    return pool_workers(
+        plan.request.n_workers, max(map(unit_bytes, plan.sets)), what="BESD file sets",
+        unit="file set", units=len(plan.sets), result_bytes=1 << 24,
+    )
+
+
+def _read_set(plan: _SetsPlan, i: int) -> _ReadSet:
+    """Read one file set onto its own axis, and spill both; runs in a worker. Whatever
+    stops it is raised naming the set: the message of a build of one names no set."""
+    try:
+        return _read(plan, i)
+    except (ValueError, RuntimeError, OSError) as exc:
+        raise BesdFileSetError(f"{plan.sets[i]}: {exc}") from exc
+    finally:
+        # The worker reads another set next: what it holds of this one would be added to it.
+        forget_besd_sources()
+        release_freed_heap()
+
+
+def _read(plan: _SetsPlan, i: int) -> _ReadSet:
+    file_set = plan.sets[i]
+    request = replace(
+        plan.request, tissue=file_set.tissue, indel_references=file_set.indel_references
+    )
+    members = _Members.of(file_set.prefix)
+    axis, sources = axis_and_sources(file_set.prefix, request)
+    if [analysis_id(probe, file_set.tissue) for probe in axis.probes] != list(plan.ids[i]):
+        raise BesdFileSetError("its .epi changed while the build read it")
+    orientation = verify_eaf(axis, request)
+    csr, scopes = ingest_besd(
+        sources, axis, plan.ids[i], None, plan.record, plan.rules, plan.se_divisors
+    )
+    directory = plan.directory(i)
+    directory.mkdir()
+    csr.spill(directory)
+    (directory / _KEYS).write_text(
+        "".join(f"{variant.alid}\n" for variant in axis.variants), encoding="utf-8"
+    )
+    members.require_unchanged()
+    provenance: dict[str, Any] = {
+        "prefix": str(file_set.prefix),
+        "tissue": file_set.tissue,
+        "sha256": members.sha256,
+        "n_variants": csr.n_variants,
+        "n_analyses": csr.n_analyses,
+        "n_associations": csr.n_associations,
+        "n_collisions": axis.collisions.n_entries,
+        "n_collision_groups": axis.collisions.n_groups,
+        "indel_references": axis.indel_references,
+    }
+    if orientation is not None:
+        (shared,) = orientation.evidence
+        evidence = shared.to_dict()
+        provenance["eaf_orientation"] = {
+            "n_sites": orientation.n_sites,
+            **{name: evidence[name] for name in ("outcome", "n_overlap", "r")},
+        }
+    return _ReadSet(scopes, orientation, provenance)
+
+
+class _Members(NamedTuple):
+    """A file set's three files as the build first saw them, each by its extension."""
+
+    prefix: Path
+    sha256: dict[str, str]
+    stamps: list[tuple[int, int]]
+
+    @classmethod
+    def of(cls, prefix: Path) -> _Members:
+        stamps = _stamps(prefix)
+        digests = {}
+        for suffix, member in zip(BESD_SUFFIXES, besd_member_files(prefix), strict=True):
+            with member.open("rb") as handle:
+                digests[suffix.removeprefix(".")] = hashlib.file_digest(
+                    handle, "sha256"
+                ).hexdigest()
+        return cls(prefix, digests, stamps)
+
+    def require_unchanged(self) -> None:
+        if _stamps(self.prefix) != self.stamps:
+            raise BesdFileSetError("its files changed while the build read them")
+
+
+def _stamps(prefix: Path) -> list[tuple[int, int]]:
+    found = [member.stat() for member in besd_member_files(prefix)]
+    return [(stat.st_size, stat.st_mtime_ns) for stat in found]
+
+
+def _keys(directory: Path) -> list[str]:
+    return (directory / _KEYS).read_text(encoding="utf-8").splitlines()
+
+
+def _join_axes(plan: _SetsPlan) -> list[str]:
+    """The union of the sets' axes, in spec §4.0's order, and each set's spilled Variant
+    Indexes rewritten as its rows."""
+    keys: set[str] = set()
+    for i in range(len(plan.sets)):
+        keys.update(_keys(plan.directory(i)))
+    joined = sorted_alids(keys)
+    row_of = {key: row for row, key in enumerate(joined)}
+    print(f"Joined axis: {len(joined):,} variants of {len(plan.sets)} file sets")
+    workers = pool_workers(
+        plan.request.n_workers, _BYTES_PER_JOINED_VARIANT * len(joined), what="joining axes",
+        unit="file set", units=len(plan.sets), result_bytes=64,
+    )
+    for _done in ordered_map(
+        _rewrite_indexes, range(len(plan.sets)), workers, shared=(plan, row_of)
+    ):
+        pass
+    return joined
+
+
+def _rewrite_indexes(shared: tuple[_SetsPlan, Mapping[str, int]], i: int) -> None:
+    plan, row_of = shared
+    directory = plan.directory(i)
+    keys = _keys(directory)
+    remap_spilled_variants(
+        directory, np.fromiter(map(row_of.__getitem__, keys), dtype=np.int32, count=len(keys))
+    )
+
+
+def _joined_orientation(
+    read: Sequence[_ReadSet], ids: Sequence[Sequence[str]]
+) -> EafOrientationReport | None:
+    """Every probe's evidence, each its own set's outcome; None where no frequency is
+    stored. Each set was compared with the one reference, over its own sites."""
+    reports = [
+        report for found, named in zip(read, ids, strict=True)
+        if (report := probe_orientation(found.orientation, named, found.scopes)) is not None
+    ]
+    if not reports:
+        return None
+    return replace(
+        reports[0],
+        evidence=tuple(evidence for report in reports for evidence in report.evidence),
+        n_sites=sum(report.n_sites for report in reports),
+    )
