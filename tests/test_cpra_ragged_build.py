@@ -24,6 +24,7 @@ from ogquery.genome import ByteGenome
 
 from opengwasdb.admission.record import admission_record_for
 from opengwasdb.layouts.ragged.build_besd import build_ragged_from_besd
+from opengwasdb.readers.indel_references import IndelReferences
 from opengwasdb.variants.routing.lift_rsid import LiftRsidCheck
 from tests.admission_helpers import lift_collision_ledger
 from tests.besd_fixtures import write_besd_sparse_3f, write_epi, write_esi
@@ -47,6 +48,7 @@ from tests.dbsnp_writer_fixtures import genome as genome
 from tests.extraction_fixtures import cpra_artifact_preamble
 from tests.liftover_fixtures import (
     STRAND_CHAIN_SIZE,
+    write_alt_target_chain,
     write_collision_chain,
     write_two_strand_chain,
 )
@@ -503,19 +505,28 @@ def test_a_lifted_besd_indel_is_placed_by_its_reference_span(tmp_path: Path) -> 
         # Named TA at a genome TT.
         (("3", 100_019, "T", "TA", "0.5"), (0.2, 0.1)),
         (("3", 100_015, "C", "CAA", "0.5"), (0.2, 0.1)),
+        # The other role of a1 on each strand: a1 G the reference, and a1 AA the ALT of
+        # hg19 2:899991:A:AA, GRCh38's 2:100009:G:GT.
+        (("3", 100_009, "G", "GT", "0.4"), (0.3, 0.1)),
+        (("2", first - 1, "AA", "A", "0.2"), (0.6, 0.1)),
     ]
     store = _build_besd(
         tmp_path / "lifted", genome, rows, build="hg19", indels=_indel_table(
             tmp_path / "indels.tsv",
-            [("3", 100_007, "AA", "A"), ("2", first, "CT", "C"), ("3", 100_019, "TA", "T")],
+            [("3", 100_007, "AA", "A"), ("2", first, "CT", "C"), ("3", 100_019, "TA", "T"),
+             ("3", 100_009, "G", "GT"), ("2", first - 1, "A", "AA")],
         ),
     )
     assert_values(values(store), {
         "2:100004:CA:C": ("p1", -4.0, 0.75),
         "2:100011:C:T": ("p1", 5.0, 0.1),
         "3:100004:CA:C": ("p1", 2.0, 0.3),
+        "3:100009:G:GT": ("p1", -3.0, 0.6),
+        "2:100009:G:GT": ("p1", 6.0, 0.2),
     })
     assert source_cpras(store) == {
+        "3:100009:G:GT": "3:100009:G:GT",
+        "2:100009:G:GT": "2:899991:A:AA",
         "2:100004:CA:C": "2:899992:CT:C",
         "2:100011:C:T": "2:899990:G:A",
         "3:100004:CA:C": "3:100007:AA:A",
@@ -523,6 +534,20 @@ def test_a_lifted_besd_indel_is_placed_by_its_reference_span(tmp_path: Path) -> 
     assert dropped(store) == {
         "p1": {"lift_reference_mismatch": 1, "indel_reference_undeclared": 1}
     }
+    # An indel the chain puts on an alt contig is counted there, in both records.
+    prefix = _file_set(tmp_path / "alt", [
+        (("3", 100_011, "T", "C", "0.5"), (0.2, 0.1)), (("5", 1_000, "G", "GA", "0.5"), (0.2, 0.1)),
+    ])
+    away = tmp_path / "away.opengwasdb"
+    build_ragged_from_besd(
+        prefix, away, store_id="cpra", release_id="r1", association_coverage="cis",
+        source_build="hg19", chain_file=write_alt_target_chain(tmp_path / "alt.chain"),
+        byte_genome=genome, dbsnp=dbsnp_writer_table(tmp_path / "dbsnp", genome),
+        indel_references=_indel_table(tmp_path / "alt.tsv", [("5", 1_000, "G", "GA")]),
+    )
+    assert dropped(away) == {"p1": {"lift_off_primary": 1}}
+    lift = json.loads((away / "manifest.json").read_text())["provenance"]["lift"]
+    assert (lift["n_lifted"], lift["n_off_primary"]) == (2, 1)
 
 
 @pytest.mark.parametrize(("rows", "said"), [
@@ -530,6 +555,7 @@ def test_a_lifted_besd_indel_is_placed_by_its_reference_span(tmp_path: Path) -> 
     ([("1", 100_007, "A", "C")], "is no indel"),
     ([("1", 100_007, "A", "<DEL>")], ":2: "),
     ([("1", 0, "AA", "A")], "is not a position"),
+    ([("1", 100_007, "AA", "A "), ("1", 100_007, "A", "AA")], "a cell holds a space"),
     ([("1", 100_008, "AA", "A")], "names none of the .esi's 1 indels"),
 ])
 def test_an_indel_reference_table_that_cannot_be_trusted_is_refused(
@@ -545,4 +571,7 @@ def test_an_indel_reference_table_that_cannot_be_trusted_is_refused(
         build(byte_genome=genome, dbsnp=dbsnp_writer_table(tmp_path / "dbsnp", genome))
     with pytest.raises(ValueError, match="indel_references needs byte_genome"):
         build()
+    table.write_text("chromosome\tposition\tref\talt\tref\n1\t100007\tA\tAA\tAA\n")
+    with pytest.raises(ValueError, match="lacks or repeats"):
+        IndelReferences(table)
     assert not (tmp_path / "out").exists()

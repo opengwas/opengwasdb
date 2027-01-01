@@ -47,6 +47,7 @@ from opengwasdb.build.effect_consistency import (
     skipped_effect_consistency,
 )
 from opengwasdb.build.liftover import (
+    LiftBatch,
     LiftedRow,
     lift_hg19_to_hg38_spans,
     require_lifted_alleles_match_reference,
@@ -128,6 +129,7 @@ from opengwasdb.variants.routing.lift import (
     LiftCollisions,
     LiftDrops,
     LiftedAwayReason,
+    LiftSplit,
     away_counts,
     collided_sites,
     drop_lift_collisions,
@@ -790,7 +792,7 @@ def _lifted_coordinates(
         failure_threshold=_LIFTOVER_FAILURE_THRESHOLD,
         sequence=genome,
     )
-    split = split_lifted(batch.rows)
+    split = _split_batch(batch)
     away_rows = _away_esi_rows(rows, split.away)
     collided = _EsiLiftCollisions.dropped_from(
         split.primary, rows, snps, genome=genome, declared=declared
@@ -801,8 +803,19 @@ def _lifted_coordinates(
         source_build, chain_file, variant_reference, split.primary, away=split.away,
         cpras=genome is not None,
     )
-    away = {**away_rows, **_dropped_indels(rows, batch.dropped, declared)}
+    away = {**_dropped_indels(rows, batch.dropped, declared), **away_rows}
     return _Lift(lifted, away, provenance, collided.rows, collided.drops, collided.collisions)
+
+
+def _split_batch(batch: LiftBatch) -> LiftSplit:
+    """`split_lifted`, with each indel whose projection dropped it for landing off the
+    primary assembly among the rows lifted away, as `place_sites` counts it."""
+    split = split_lifted(batch.rows)
+    split.away.update(
+        (site, LiftedAwayReason.OFF_PRIMARY) for site, reason in batch.dropped.items()
+        if reason is SpanDrop.LIFT_OFF_PRIMARY
+    )
+    return split
 
 
 def _lift_rows(
@@ -824,6 +837,8 @@ def _dropped_indels(
     """Each ``declared`` indel's row whose reference span the lift could not project, with
     the reason (ADR 0108 §3): `lift_reference_mismatch` where GRCh38 does not carry the
     reference the build was told. A lost SNV's rows stay counted as `off_axis`."""
+    if not declared:
+        return {}
     return {
         row_idx: str(dropped[chrom, bp, ref, alt])
         for row_idx, chrom, bp, ref, alt in rows
@@ -1140,7 +1155,9 @@ def _canonical_variants(
     at stake rather than the chain's.
     """
     candidate = _axis_candidates(snps, lifted, declared)
-    settled = _settled_candidates(candidate, snps, settlement, lifted=lifted is not None)
+    settled = _settled_candidates(
+        candidate, snps, settlement, lifted=lifted is not None, declared=declared
+    )
     candidate = candidate if settled is None else settled.candidates
     # Every entry that forms a CPRA claims it, a far rsid's too (#543), so a contested
     # group drops whole (spec §4.1). Each lifted entry's rsid was already looked up when
@@ -1185,12 +1202,12 @@ def _uncontested_far(
 
 def _settled_candidates(
     candidate: list[_Candidate], snps: list[SnpRecord], settlement: HeldSettlement | None,
-    *, lifted: bool,
+    *, lifted: bool, declared: _Declared,
 ) -> _CpraCandidates | None:
     """``candidate`` settled to CPRAs on a 0.4.0 build (`_cpra_candidates`), else None."""
     if settlement is None:
         return None
-    return _cpra_candidates(candidate, snps, settlement, lifted=lifted)
+    return _cpra_candidates(candidate, snps, settlement, lifted=lifted, declared=declared)
 
 
 def _unformed(settled: _CpraCandidates | None) -> dict[int, str]:
@@ -1227,6 +1244,7 @@ def _cpra_candidates(
     settlement: HeldSettlement,
     *,
     lifted: bool,
+    declared: _Declared,
 ) -> _CpraCandidates:
     """A 0.4.0 build's axis entries: each ESI row's site, on GRCh38's strand, settled once
     through the core's owner (`HeldSettlement`, spec §4.0). A `.esi`'s A1 and A2 declare
@@ -1235,11 +1253,13 @@ def _cpra_candidates(
     statistics are for its `a1`, the effect allele, so its flip is `flipped_for_alt`, the
     one orientation rule; its `.esi` frequency follows it (`_axis_frequencies`). No
     source's rsid is kept (#524)."""
-    settled = _settled_entries(candidate, settlement, lifted=lifted)
+    settled, effects_are_alt = _settled_entries(
+        candidate, settlement, lifted=lifted, declared=declared
+    )
     from_site = _lifted_from(snps) if lifted else None
     out = _CpraCandidates([], {}, {})
     for entry, cpra, reason, is_alt in zip(
-        candidate, settled.cpra, settled.reason, _effects_are_alt(candidate, settled), strict=True
+        candidate, settled.cpra, settled.reason, effects_are_alt, strict=True
     ):
         if cpra is None or is_alt is None:
             out.unformed[entry[1]] = str(reason)
@@ -1265,33 +1285,35 @@ def _rows_placed_far(
 
 
 def _settled_entries(
-    candidate: list[_Candidate], settlement: HeldSettlement, *, lifted: bool
-) -> SettledRows:
-    """Each axis entry's site on GRCh38's strand (`_projected_site`) settled, undeclared;
-    an indel's as its reference and then its alternate, the reference declared."""
-    indels = [_is_indel(entry[2]) for entry in candidate]
+    candidate: list[_Candidate], settlement: HeldSettlement, *, lifted: bool,
+    declared: _Declared,
+) -> tuple[SettledRows, list[bool | None]]:
+    """Each axis entry's site on GRCh38's strand (`_projected_site`) settled, undeclared,
+    and whether its `a1` is ALT; a ``declared`` indel as its reference and then its
+    alternate, the reference declared."""
+    indels = [entry[1] in declared for entry in candidate] if declared else None
     sites = [
-        _projected_site(entry[2], indel or entry[3])
-        for entry, indel in zip(candidate, indels, strict=True)
+        _projected_site(entry[2], entry[3] or entry[1] in declared) for entry in candidate
     ]
-    return settlement.rows(
+    settled = settlement.rows(
         sites, [entry[2].alid for entry in candidate],
-        [indel or BesdProbeReader.reference_declared for indel in indels],
+        indels or [BesdProbeReader.reference_declared] * len(candidate),
         lifted=sites if lifted else (),
     )
+    return settled, _effects_are_alt(candidate, settled, indels)
 
 
-def _is_indel(variant: CanonicalVariant) -> bool:
-    return len(variant.effect_allele) != len(variant.other_allele)
-
-
-def _effects_are_alt(candidate: list[_Candidate], settled: SettledRows) -> list[bool | None]:
-    """Whether each entry's `a1` is ALT. An indel is settled as its alternate's row
-    (`_settled_entries`), so its `a1` is ALT where the entry is flipped from its
+def _effects_are_alt(
+    candidate: list[_Candidate], settled: SettledRows, indels: list[bool] | None
+) -> list[bool | None]:
+    """Whether each entry's `a1` is ALT. One of ``indels`` is settled as its alternate's
+    row (`_settled_entries`), so its `a1` is ALT where the entry is flipped from its
     reference."""
+    if indels is None:
+        return settled.effect_is_alt
     return [
-        entry[3] if is_alt is not None and _is_indel(entry[2]) else is_alt
-        for entry, is_alt in zip(candidate, settled.effect_is_alt, strict=True)
+        entry[3] if indel and is_alt is not None else is_alt
+        for entry, is_alt, indel in zip(candidate, settled.effect_is_alt, indels, strict=True)
     ]
 
 

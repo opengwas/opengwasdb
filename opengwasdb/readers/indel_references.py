@@ -9,7 +9,8 @@ names a table of them: a tab-separated file, gzipped or not, whose header names 
   `.esi` spells them, with the reference allele under `ref`.
 * An indel whose reference is not known is **omitted**, and stays dropped.
 * A row that is no indel, or that contradicts another about one pair of alleles, fails the
-  read naming the line: the table decides an effect's sign, so it is never guessed at.
+  read naming the line, as do a column named twice and a cell with a space in it: the table
+  decides an effect's sign, so it is never guessed at.
 
 The table says which allele the reference is and nothing else. The build still checks that
 allele against GRCh38, and drops the row where the genome does not carry it.
@@ -19,10 +20,11 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import io
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import IO, Any
+from typing import Any
 
 from opengwasdb.store_reader.identity import (
     VariantNormalisationError,
@@ -52,8 +54,9 @@ class IndelReferences:
 
     def __post_init__(self) -> None:
         self.path = Path(self.path)
-        self._sha256 = _sha256(self.path)
-        for line_no, chromosome, position, ref, alt in _iter_rows(self.path):
+        content = self.path.read_bytes()  # read once, so the digest is of what is parsed
+        self._sha256 = hashlib.sha256(content).hexdigest()
+        for line_no, chromosome, position, ref, alt in _iter_rows(self.path, content):
             key = _key(chromosome, position, ref, alt)
             if self._references.setdefault(key, ref) != ref:
                 raise IndelReferenceError(
@@ -99,28 +102,13 @@ def _key(chromosome: str, position: int, one: str, other: str) -> _IndelKey:
     return chromosome, position, min(one, other), max(one, other)
 
 
-def _sha256(path: Path) -> str:
-    with path.open("rb") as handle:
-        return hashlib.file_digest(handle, "sha256").hexdigest()
-
-
-def _open_text(path: Path) -> IO[str]:
-    if path.name.endswith(".gz"):
-        return gzip.open(path, "rt", encoding="utf-8", newline="")
-    return path.open("r", encoding="utf-8", newline="")
-
-
-def _iter_rows(path: Path) -> Iterator[tuple[int, str, int, str, str]]:
-    """`(line number, chromosome, position, ref, alt)` for every row, checked as it is read."""
-    with _open_text(path) as handle:
+def _iter_rows(path: Path, content: bytes) -> Iterator[tuple[int, str, int, str, str]]:
+    """`(line number, chromosome, position, ref, alt)` for every row of ``path``, whose
+    bytes are ``content``, checked as it is read."""
+    text = gzip.decompress(content) if path.name.endswith(".gz") else content
+    with io.TextIOWrapper(io.BytesIO(text), encoding="utf-8", newline="") as handle:
         names = handle.readline().rstrip("\r\n").split("\t")
-        missing = [name for name in INDEL_REFERENCE_COLUMNS if name not in names]
-        if missing:
-            raise IndelReferenceError(
-                f"{path}: header lacks {missing}; an indel reference table names "
-                f"{', '.join(INDEL_REFERENCE_COLUMNS)} (ADR 0129)"
-            )
-        columns = [names.index(name) for name in INDEL_REFERENCE_COLUMNS]
+        columns = _columns(names, path)
         for line_no, line in enumerate(handle, start=2):
             fields = line.rstrip("\r\n").split("\t")
             if len(fields) != len(names):
@@ -130,21 +118,38 @@ def _iter_rows(path: Path) -> Iterator[tuple[int, str, int, str, str]]:
             yield line_no, *_parsed([fields[column] for column in columns], path, line_no)
 
 
+def _columns(names: list[str], path: Path) -> list[int]:
+    wrong = [name for name in INDEL_REFERENCE_COLUMNS if names.count(name) != 1]
+    if wrong:
+        raise IndelReferenceError(
+            f"{path}: header lacks or repeats {wrong}; an indel reference table names each "
+            f"of {', '.join(INDEL_REFERENCE_COLUMNS)} once (ADR 0129)"
+        )
+    return [names.index(name) for name in INDEL_REFERENCE_COLUMNS]
+
+
 def _parsed(cells: list[str], path: Path, line_no: int) -> tuple[str, int, str, str]:
     """One row's cells, or the build stops naming the line."""
     chromosome, position, ref, alt = cells
-    fault = allele_fault(ref, alt)
-    if fault is not None:
-        raise IndelReferenceError(f"{path}:{line_no}: {fault}")
-    ref, alt = identity_allele(ref), identity_allele(alt)
-    if len(ref) == len(alt):
-        raise IndelReferenceError(
-            f"{path}:{line_no}: {ref}/{alt} is no indel; the genome itself says which of two "
-            "alleles of one length is the reference"
-        )
+    if any(cell != "".join(cell.split()) for cell in cells):
+        raise IndelReferenceError(f"{path}:{line_no}: a cell holds a space: {cells}")
+    ref, alt = _indel_alleles(ref, alt, path, line_no)
     if not (position.isascii() and position.isdigit()) or int(position) < 1:
         raise IndelReferenceError(f"{path}:{line_no}: position {position!r} is not a position")
     try:
         return normalise_chromosome(chromosome), int(position), ref, alt
     except VariantNormalisationError as refused:
         raise IndelReferenceError(f"{path}:{line_no}: {refused}") from refused
+
+
+def _indel_alleles(ref: str, alt: str, path: Path, line_no: int) -> tuple[str, str]:
+    """One row's alleles as identity spells them, refused unless they are an indel's."""
+    fault = allele_fault(ref, alt)
+    if fault is not None:
+        raise IndelReferenceError(f"{path}:{line_no}: {fault}")
+    if len(ref) == len(alt):
+        raise IndelReferenceError(
+            f"{path}:{line_no}: {ref}/{alt} is no indel; the genome itself says which of two "
+            "alleles of one length is the reference"
+        )
+    return identity_allele(ref), identity_allele(alt)

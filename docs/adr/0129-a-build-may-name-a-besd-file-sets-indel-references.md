@@ -16,8 +16,8 @@ ADR 0108 §5 declined to orient such indels from the genome: it settles 6–14% 
 insertions, and a both-fit indel cannot be settled by its flanks. Other evidence does settle them.
 Of the two variants an indel's alleles could spell, usually only one is known in the population the
 source studied, and its frequency there is the source's. On BrainMeta's 1,082,106 indels,
-gnomAD's common European variants settle 83.2% and the EUR LD panel's frequencies a further 3.4%.
-On chromosome 10, where both could decide, they agreed on 28,295 of 28,301.
+gnomAD's common European variants and the EUR LD panel's frequencies settle 86%. On chromosome
+10, where both could decide, they agreed on 28,295 of 28,301.
 
 How good such evidence is depends on the source: its ancestry, whether it reports frequencies, what
 panel it was imputed to. That is a judgement about one source collection, not a rule of the engine.
@@ -45,6 +45,9 @@ panel it was imputed to. That is a judgement about one source collection, not a 
 - The check cannot catch a wrong reading that also fits the genome, which at a repeat is most of
   them. Such an indel is stored as another variant, its sign reversed. The table must therefore
   leave out what its evidence does not settle, and an omission costs only that indel.
+- Two rows that are one indel spelt at two places in a repeat claim one CPRA, and both are
+  dropped (spec §4.1, a file set that lists one variant twice), counted as `off_axis`.
+  BrainMeta chromosome 10 has none.
 - An rsid is not such evidence. On BrainMeta chromosome 10, dbSNP settled 16% of indels by rsid,
   and about a quarter of those disagreed with the frequencies.
 - A Store can now hold indels whose reference its source did not state. Its provenance says so.
