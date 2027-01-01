@@ -1390,6 +1390,16 @@ and `n_outside_sequence` (those it placed in a GRCh38 gap or past a contig's end
 counted as `in_assembly_gap` or `past_contig_end`, #410): `n_lifted` is the sites it
 placed plus those two.
 
+A `.esi` names an effect allele and another, and neither the reference, so its
+indels are undeclared and dropped (§4.0). A 0.4.0 build MAY be given a table that
+names the reference of some (`--indel-references`, ADR 0129): each is then a
+declared indel, checked against GRCh38 and normalised as §4.0's table says, and
+an indel the table omits stays dropped as `indel_reference_undeclared`. The
+table's `path`, `sha256` and `n_indels`, and the `.esi` rows it declared and left
+undeclared (`n_esi_rows_declared`, `n_esi_rows_undeclared`), are recorded in
+`manifest.json`'s `provenance.indel_references`. A reader treats the release's
+indels as any other's.
+
 A lift that lands two ESI entries on one canonical variant is ambiguous, and
 MUST be dropped, not resolved: a source of 9,000,000 rows cannot fail the way
 one Analysis can, and nothing in the file set says which of the two entries a
