@@ -54,6 +54,7 @@ no surgery.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sys
 import time
@@ -92,6 +93,7 @@ from opengwasdb.clumps import (
     open_ld_stores,
 )
 from opengwasdb.completion.ancestry_filter import imputes_every_analysis
+from opengwasdb.completion.schema import N_OBSERVED, R2_PRED_SCORING
 from opengwasdb.encoding.codec import StoreCodec, write_exact_table
 from opengwasdb.layouts.dense.indexed_subsets import (
     VariantList,
@@ -214,6 +216,11 @@ from opengwasdb.store_reader.manifest import StoreManifest, release_spaces
 from opengwasdb.store_reader.release import release_arrays
 from opengwasdb.variants.legacy_table import open_legacy_variant_table
 from opengwasdb.version import __version__
+
+log = logging.getLogger(__name__)
+
+#: The `completion_quality` columns a completion before #587 wrote neither of.
+_AUDIT_COLUMNS = frozenset({N_OBSERVED, R2_PRED_SCORING})
 
 #: The base `format_version` splice supports (ADR 0112 §9, §11).
 SPLICE_FORMAT_VERSION = ALID_SIDECAR_FORMAT_VERSION
@@ -663,6 +670,7 @@ def plan_splice(
     ids = tuple(row["analysis_id"] for row in table.rows)
     _refuse_uncarried_records(read, ProvenanceSide("SOURCE", ids, adding=add is not None))
     inputs, increment = _with_increment(read, add, root)
+    _refuse_quality_tables(*(held.grid for held in inputs))
     side = _added(root, table, increment, drop, source_record, fingerprint)
     dropped = _refuse_drop(ids, drop, adding=side is not None)
     admission = _plan_admission(root, ids, dropped, increment, side, admission_records)
@@ -2372,13 +2380,16 @@ def _splice_quality(plan: SplicePlan, staged: Path) -> None:
     """Write the staged release's `index.sqlite`: the source's `completion_quality`, read
     through the Store Reader, with the dropped rows removed and the kept renumbered (§4),
     by the rewrite's writer (`write_completion_quality`). The copy left the file out.
-    A row is a block's attempts (#362), so no count is restated from the rows."""
+    A row is a block's attempts (#362), so no count is restated from the rows. The table keeps
+    SOURCE's columns, by name: the plan found each in the Increment's as SOURCE defines it
+    (`_refuse_quality_tables`)."""
     schema, rows = _quality_rows(plan.grid(plan.source))
     added_rows: list[tuple[Any, ...]] = []
     if plan.add is not None:
-        added_schema, added_rows = _quality_rows(plan.grid(plan.add.path))
-        if added_schema != schema:
-            raise SpliceError(f"{plan.add.path}: its completion_quality schema is not SOURCE's")
+        grid = plan.grid(plan.add.path)
+        held = list(_quality_table(grid))
+        at = [held.index(name) for name in _quality_table(plan.grid(plan.source))]
+        added_rows = [tuple(row[i] for i in at) for row in _quality_rows(grid)[1]]
     mapped = plan.analysis_map.old_to_new
 
     def renumber(columns: list[str], rows: list[tuple[Any, ...]]) -> list[tuple[Any, ...]]:
@@ -2391,6 +2402,53 @@ def _splice_quality(plan: SplicePlan, staged: Path) -> None:
     write_completion_quality(plan.grid(staged) / INDEX_FILENAME, schema, rows, edit=renumber)
 
 
+def _quality_table(grid: Path) -> dict[str, tuple[Any, ...]]:
+    """A grid's `completion_quality` columns and their definitions, in its rows' order;
+    refused where no completion writes such a table: none at all, a CHECK, a hidden or
+    generated column, or one audit column without the other (spec §12.2)."""
+    from opengwasdb.index.release_index import ReleaseIndex
+
+    with ReleaseIndex(grid) as index:
+        columns, checked = index.completion_quality_definitions(), index.completion_quality_checks()
+    if not columns:
+        raise _no_quality_table(grid)
+    if checked or any(definition[-1] for definition in columns.values()):
+        raise SpliceError(f"{grid / INDEX_FILENAME}: completion_quality has a CHECK, or a "
+                          "hidden or generated column, which no completion writes")
+    if len(_AUDIT_COLUMNS & set(columns)) == 1:
+        raise SpliceError(f"{grid / INDEX_FILENAME}: completion_quality holds one of "
+                          f"{N_OBSERVED} and {R2_PRED_SCORING} without the other (spec §12.2)")
+    return columns
+
+
+def _refuse_quality_tables(source: Path, increment: Path | None = None) -> None:
+    """Refuse, before the plan reads a plane, a `completion_quality` the splice could not
+    write: SOURCE's, which the spliced table keeps, or an Increment's that does not define
+    each of its columns as it does. A SOURCE completed before #587 has neither audit column,
+    and the added rows' are left out with a warning: no value would be true of its own rows,
+    and a table holds both for every row or neither (spec §12.2)."""
+    held = _quality_table(source)
+    if increment is None:
+        return
+    added = _quality_table(increment)
+    extra = set(added) - set(held)
+    differing = sorted(name for name in held if added.get(name) != held[name])
+    if differing or extra not in (set(), _AUDIT_COLUMNS):
+        raise SpliceError(
+            f"{increment / INDEX_FILENAME}: its completion_quality cannot be joined to "
+            f"SOURCE's: it lacks or defines otherwise {differing}, and adds {sorted(extra)} "
+            "(ADR 0112 §4)")
+    if extra:
+        log.warning("SOURCE was completed before completion_quality recorded %s, so the added "
+                    "Analyses' are left out of the spliced table", " and ".join(sorted(extra)))
+
+
+def _no_quality_table(grid: Path) -> SpliceError:
+    return SpliceError(
+        f"{grid / INDEX_FILENAME} holds no completion_quality, which a "
+        "Reference-Completed release holds; its counts cannot be restated")
+
+
 def _quality_rows(grid: Path) -> tuple[list[str], list[tuple[Any, ...]]]:
     """A grid's `completion_quality`, read through the Store Reader; refused where it
     holds none, as a Reference-Completed release does."""
@@ -2399,10 +2457,7 @@ def _quality_rows(grid: Path) -> tuple[list[str], list[tuple[Any, ...]]]:
     with ReleaseIndex(grid) as index:
         schema, rows = index.completion_quality_copy()
     if not schema:
-        raise SpliceError(
-            f"{grid / INDEX_FILENAME} holds no completion_quality, which a "
-            "Reference-Completed release holds; its counts cannot be restated"
-        )
+        raise _no_quality_table(grid)
     return schema, rows
 
 
