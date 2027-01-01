@@ -577,9 +577,13 @@ def test_an_indel_spelt_elsewhere_in_its_repeat_shares_its_lift_collision(
             tmp_path / "indels.tsv", [("1", p, "AA", "A") for p in (504, 1_004, 506)]
         ),
     )
-    assert lift_collision_ledger(store)[1].startswith("1:5503:CA:C\t")
+    assert lift_collision_ledger(store)[1:] == [
+        "1:5503:CA:C\t1:504:A:AA\trs1", "1:5503:CA:C\t1:1004:A:AA\trs2",
+    ]
     assert set(values(store)) == {"1:6001:T:G"}
     assert dropped(store) == {"p1": {"lift_collision": 2, "off_axis": 1}}
+    lift = json.loads((store / "manifest.json").read_text())["provenance"]["lift"]
+    assert (lift["n_collisions"], lift["n_collision_groups"]) == (3, 1)
 
 
 @pytest.mark.parametrize(("rows", "said"), [

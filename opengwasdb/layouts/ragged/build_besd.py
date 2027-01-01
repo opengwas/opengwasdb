@@ -22,7 +22,7 @@ import csv
 import logging
 import math
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -743,6 +743,8 @@ class _Lift(NamedTuple):
     collided_rows: frozenset[int] = frozenset()
     drops: LiftDrops = LiftDrops()
     collisions: LiftCollisions = {}
+    #: `_EsiLiftCollisions.indel_cpras`: an indel at one of these is contested (ADR 0129).
+    indel_cpras: frozenset[str] = frozenset()
 
 
 #: A build that lifts nothing.
@@ -808,7 +810,7 @@ def _lifted_coordinates(
         cpras=genome is not None,
     )
     away = {**_dropped_indels(rows, batch.dropped, declared), **away_rows}
-    return _Lift(lifted, away, provenance, collided.rows, collided.drops, collided.collisions)
+    return _Lift(lifted, away, provenance, *collided[1:])
 
 
 def _split_batch(batch: LiftBatch) -> LiftSplit:
@@ -871,6 +873,8 @@ class _EsiLiftCollisions(NamedTuple):
     rows: frozenset[int]
     drops: LiftDrops
     collisions: LiftCollisions
+    #: The indel CPRAs the ledger names as collided, which another spelling may reach.
+    indel_cpras: frozenset[str]
 
     @classmethod
     def dropped_from(
@@ -893,9 +897,34 @@ class _EsiLiftCollisions(NamedTuple):
         return cls(
             {key: row for key, row in primary.items() if key in placed},
             frozenset(row for row, *site in rows if tuple(site) in collided),
-            LiftDrops.of(targets, _esi_rsids(snps, declared)),
-            targets,
+            LiftDrops.of(_as_spelt(targets, snps, declared), _esi_rsids(snps)),
+            collisions,
+            _indel_cpras(targets, declared),
         )
+
+
+def _as_spelt(
+    targets: LiftCollisions, snps: list[SnpRecord], declared: _Declared
+) -> LiftCollisions:
+    """``targets`` with each ``declared`` indel named as its first ESI row spells it, not
+    reference first (`_lift_key`): the ledger names a source's own spelling."""
+    if not declared:
+        return targets
+    spelt = {
+        _lift_key(snp, declared): _lift_key(snp, {})
+        for snp in reversed(snps) if snp.row_idx in declared
+    }
+    return {to: tuple(spelt.get(key, key) for key in keys) for to, keys in targets.items()}
+
+
+def _indel_cpras(targets: Iterable[str], declared: _Declared) -> frozenset[str]:
+    """The indels among ``targets``, CPRAs or ``.`` where none formed: none for a build
+    told of no reference."""
+    alleles = {target: target.split(":")[2:] for target in targets} if declared else {}
+    return frozenset(
+        target for target, pair in alleles.items()
+        if len(pair) == 2 and len(pair[0]) != len(pair[1])
+    )
 
 
 def _esi_collision_cpras(
@@ -920,15 +949,13 @@ def _esi_collision_cpras(
     return {target: tuple(keys) for target, keys in targets.items()}
 
 
-def _esi_rsids(
-    snps: list[SnpRecord], declared: _Declared = MappingProxyType({})
-) -> Callable[[tuple[str, int, str, str]], str]:
+def _esi_rsids(snps: list[SnpRecord]) -> Callable[[tuple[str, int, str, str]], str]:
     """Each source site's rsid, by its first ESI row's SNP ID; ``""`` where that is no
     rsid or no row has the site."""
     by_site: dict[tuple[str, int, str, str], str] = {}
     for snp in snps:
         if snp.a1 is not None and snp.a2 is not None and snp.snp_id.startswith("rs"):
-            by_site.setdefault(_lift_key(snp, declared), snp.snp_id)
+            by_site.setdefault((snp.chromosome, snp.bp, snp.a1, snp.a2), snp.snp_id)
     return lambda site: by_site.get(site, "")
 
 
@@ -1119,22 +1146,20 @@ def _axis_candidates(
 def _contested_variants(
     candidate: list[_Candidate], lift: _Lift
 ) -> tuple[set[str], _VariantCollisions]:
-    """The ALIDs more than one entry claims, or one entry claims and a lift collision
-    already did (on a 0.4.0 build, another spelling of the indel whose CPRA its ledger
-    names), and the collision counts, which also count
+    """The ALIDs more than one entry claims, or an indel's that a lift collision already
+    did under another spelling (`_Lift.indel_cpras`), and the collision counts, which also count
     the entries a lift collision already dropped (#325): those never reach the
     candidates, being off the lift's placement, but are entries another entry's
     variant claimed all the same."""
     claims = Counter(entry[2].alid for entry in candidate)
-    lifted_away = lift.collisions
     contested = {
-        alid for alid, n_claims in claims.items() if n_claims > 1 or alid in lifted_away
+        alid for alid, n_claims in claims.items() if n_claims > 1 or alid in lift.indel_cpras
     }
-    examples = contested | set(lifted_away)
+    examples = contested | set(lift.collisions)
     return contested, _VariantCollisions(
         n_entries=sum(claims[alid] for alid in contested)
         + len(lift.collided_rows),
-        n_groups=len(examples),
+        n_groups=len(contested - lift.indel_cpras) + len(lift.collisions),
         example=min(examples) if examples else None,
     )
 
