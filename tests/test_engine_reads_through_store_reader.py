@@ -155,6 +155,7 @@ COMPLIANT_ARRAYS_CALLS = frozenset(
         ("opengwasdb/layouts/dense/rho.py", "_open_grid"),
         ("opengwasdb/layouts/dense/rho.py", "_RhoBand._open"),
         ("opengwasdb/layouts/dense/rho.py", "_thinned_statistics"),
+        ("opengwasdb/splice/release.py", "_carry_tier_se"),
         ("opengwasdb/store/exception_runs.py", "_ChunkRead._open"),
         ("opengwasdb/store/implied_sd.py", "_Window._open"),
         ("opengwasdb/store/implied_sd.py", "measure_implied_sds"),
