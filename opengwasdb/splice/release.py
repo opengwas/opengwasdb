@@ -214,7 +214,7 @@ from opengwasdb.store_reader.hybrid import dense_to_shared_path
 from opengwasdb.store_reader.layout import ArrayRole
 from opengwasdb.store_reader.manifest import StoreManifest, release_spaces
 from opengwasdb.store_reader.release import release_arrays
-from opengwasdb.store_reader.top_hits import index_group
+from opengwasdb.store_reader.top_hits import has_index, index_group
 from opengwasdb.variants.legacy_table import open_legacy_variant_table
 from opengwasdb.version import __version__
 
@@ -2861,38 +2861,46 @@ def _rebuild_tiers(plan: SplicePlan, staged: Path, n_workers: int) -> None:
     build_top_hit_indexes(dense.path, n_workers=n_workers)
     if overflow is not dense:
         build_ragged_top_hit_indexes(staged, n_workers=n_workers)
-    kept = plan.analysis_map.kept.astype(np.int64)
-    pairs = zip(_components(open_store(plan.source)), (dense, overflow), strict=True)
-    for theirs, mine in list(pairs)[: 2 if plan.hybrid else 1]:
-        _carry_tier_se(theirs, mine, kept)
+    sources = _components(open_store(plan.source))
+    _carry_tier_se(sources[0], dense, plan.analysis_map.kept, None)
+    if overflow is not dense:
+        _carry_tier_se(sources[1], overflow, plan.analysis_map.kept, plan.shared_map.old_to_new)
 
 
-def _carry_tier_se(source: OpenGWASDBStore, staged: OpenGWASDBStore, kept: np.ndarray) -> None:
+def _carry_tier_se(source: OpenGWASDBStore, staged: OpenGWASDBStore, kept: np.ndarray,
+                   row_map: np.ndarray | None) -> None:
     """Give the ``kept`` Analyses' rows of a component's rebuilt tiers SOURCE's own `se`.
 
     A tier copies its plane, so a rebuilt one is SOURCE's bit for bit, except where
     `rescale-effects` wrote SOURCE: it scaled each copy in place, and a tier's `float32` SE is
     then rounded apart from the plane's, by up to 4e-7 on OGS-00009. A kept Analysis answers as
-    it did, so its copy is carried. Refused, before the hours of proof, where the rebuilt rows
-    are not SOURCE's or an SE is further than `top_hits.se` allows."""
-    theirs = index_group(source.arrays(mode="r"))
-    mine = index_group(staged.arrays(mode="r+"))
-    for key in sorted(mine):
+    it did, so its copy is carried, a whole tier at a time and only where every kept row is
+    SOURCE's own hit: the same Analysis and variant (``row_map`` takes an Overflow's onto the
+    new axis), `z` the same and `se` within `top_hits.se`'s bound. Any other tier is left as
+    rebuilt, with a warning, for the proof to judge."""
+    source_root, root = source.arrays(mode="r"), staged.arrays(mode="r+")
+    if not len(kept) or not has_index(source_root):
+        return
+    theirs, mine = index_group(source_root), index_group(root)
+    for key in sorted(set(theirs) & set(mine)):
         old, new = theirs[key], mine[key]
-        bounds = np.asarray(old["analysis_offsets"][:]).astype(np.int64)
-        after = np.asarray(new["analysis_offsets"][: len(kept) + 1]).astype(np.int64)
-        counts, end = np.diff(bounds)[kept], int(after[-1])  # an add's hits come after them
-        same = np.array_equal(np.diff(after), counts)
-        if same:
-            rows = np.repeat(bounds[kept] - after[:-1], counts) + np.arange(end)
-            was, now = np.asarray(old["se"][:])[rows], np.asarray(new["se"][:])
-            same = np.array_equal(np.asarray(old["z"][:])[rows], np.asarray(new["z"][:end])) and (
-                np.isclose(now[:end], was, rtol=_TIER_SE_RTOL, atol=0.0, equal_nan=True).all())
-        if not same:
-            raise SpliceError(
-                f"{staged.path}: the kept Analyses' rows of Top-Hit tier {key}, rebuilt from their "
-                f"planes, are not SOURCE's (z the same, se within {_TIER_SE_RTOL:g})")
-        if was.tobytes() != now[:end].tobytes():
+        held = np.asarray(old["analysis_index"][:])
+        after = np.asarray(new["analysis_index"][:])
+        end = int(np.searchsorted(after, len(kept)))  # an add's Analyses come after the kept
+        rows = np.flatnonzero(np.isin(held, kept))
+        variants = np.asarray(old["variant_index"][:])[rows]
+        now = np.asarray(new["se"][:])
+        was = np.asarray(old["se"][:])[rows]
+        if not (
+            np.array_equal(np.searchsorted(kept, held[rows]), after[:end])
+            and np.array_equal(variants if row_map is None else row_map[variants],
+                               np.asarray(new["variant_index"][:end]))
+            and np.array_equal(np.asarray(old["z"][:])[rows], np.asarray(new["z"][:end]))
+            and np.isclose(now[:end], was, rtol=_TIER_SE_RTOL, atol=0.0, equal_nan=True).all()
+        ):
+            log.warning("%s: Top-Hit tier %s, rebuilt from its planes, does not hold SOURCE's "
+                        "hits for the kept Analyses, so its SEs stand as rebuilt", staged.path, key)
+        elif was.tobytes() != now[:end].tobytes():
             now[:end] = was
             new["se"][:] = now
 

@@ -487,17 +487,21 @@ def test_a_kept_analysis_s_tier_ses_are_a_rescaled_source_s(
                    if key.startswith(component + "/")), f"fixture: {component} holds a kept hit"
 
 
-def test_a_tier_that_is_not_its_plane_s_copy_is_refused_before_the_proof(
-    splice_seed: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("edit", ["se", "variant_index"])
+def test_a_tier_that_is_not_its_plane_s_copy_is_left_for_the_proof_to_judge(
+    splice_seed: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture, edit: str,
 ) -> None:
-    from opengwasdb.splice import release
-
+    """An SE past `top_hits.se`'s bound, or one of another variant, is never carried."""
     source = copied(splice_seed, tmp_path)
-    _scaled_tier_se(source, 1e-4)
-    monkeypatch.setattr(release, "_proved", lambda *_: pytest.fail("the proof began"))
-    with pytest.raises(SpliceError, match="are not SOURCE's"):
+    _scaled_tier_se(source, 1e-4 if edit == "se" else 2e-7)
+    if edit == "variant_index":
+        for tier in _tiers(source, "r+").values():
+            tier["variant_index"][:] = np.asarray(tier["variant_index"][:])[::-1].copy()
+    with pytest.raises(SpliceProofError) as found:
         splice_release(source, tmp_path / "out", drop=DROPPED, ld_stores=EUR,
-                       indexed_subsets=_subsets(source))
+                       indexed_subsets=_subsets(splice_seed))
+    assert any("top_hits" in difference for difference in found.value.differences)
+    assert "its SEs stand as rebuilt" in caplog.text
     assert not (tmp_path / "out").exists()
 
 
