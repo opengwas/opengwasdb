@@ -448,6 +448,59 @@ def test_tiers_and_counts_are_recounted_for_the_kept_analyses(
             assert group["analysis_offsets"].shape == (4,)
 
 
+def _tiers(release: Path, mode: str = "r") -> dict[str, Any]:
+    """Each component's tiers."""
+    return {f"{component}/{key}": zarr.open_group(
+        str(release / component / "data.zarr" / "top_hits" / key), mode=mode)
+        for component in (".", "dense") for key in ("p_5e_08", "p_5e_06", "p_5e_04")}
+
+
+def _scaled_tier_se(release: Path, by: float) -> None:
+    """Every tier's `se` off its plane's by ``by``: `rescale-effects` leaves it a last bit off."""
+    for tier in _tiers(release, "r+").values():
+        tier["se"][:] = (np.asarray(tier["se"][:]) * np.float64(1 + by)).astype(np.float32)
+
+
+def _tier_ses(release: Path, analysis_id: str) -> dict[str, bytes]:
+    at = _ids(release).index(analysis_id)
+    return {key: np.asarray(tier["se"][:])[np.asarray(tier["analysis_index"][:]) == at].tobytes()
+            for key, tier in _tiers(release).items()}
+
+
+@pytest.mark.parametrize("adding", [False, True])
+def test_a_kept_analysis_s_tier_ses_are_a_rescaled_source_s(
+    splice_seed: Path, splice_increment: Path, tmp_path: Path, adding: bool,
+) -> None:
+    """OGS-00009's third stop (opengwasdb-stores#647): `rescale-effects` had rounded each tier's
+    `float32` SE apart from its plane's, so tiers rebuilt from the planes were not SOURCE's and
+    the proof refused them. Both components' are carried, past dropped Analyses on either side."""
+    source = copied(splice_seed, tmp_path)
+    _scaled_tier_se(source, 2e-7)
+    assert _tier_ses(source, "b") != _tier_ses(splice_seed, "b"), "fixture: a last bit moved"
+    result = CliRunner().invoke(app, _command(
+        source, tmp_path / "out", *(["--add", str(splice_increment)] if adding else [])))
+    assert result.exit_code == 0, result.output
+    kept = {analysis: _tier_ses(tmp_path / "out", analysis) for analysis in KEPT}
+    assert kept == {analysis: _tier_ses(source, analysis) for analysis in KEPT}
+    for component in (".", "dense"):
+        assert any(ses for held in kept.values() for key, ses in held.items()
+                   if key.startswith(component + "/")), f"fixture: {component} holds a kept hit"
+
+
+def test_a_tier_that_is_not_its_plane_s_copy_is_refused_before_the_proof(
+    splice_seed: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from opengwasdb.splice import release
+
+    source = copied(splice_seed, tmp_path)
+    _scaled_tier_se(source, 1e-4)
+    monkeypatch.setattr(release, "_proved", lambda *_: pytest.fail("the proof began"))
+    with pytest.raises(SpliceError, match="are not SOURCE's"):
+        splice_release(source, tmp_path / "out", drop=DROPPED, ld_stores=EUR,
+                       indexed_subsets=_subsets(source))
+    assert not (tmp_path / "out").exists()
+
+
 def test_clumps_are_recomputed_for_the_kept_analyses(
     splice_seed: Path, spliced: dict[str, Any]
 ) -> None:
