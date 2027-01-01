@@ -27,8 +27,9 @@ A declared INFO filter is refused for BESD, as for every non-GWAS-SSF format.
 the frequency of `a1`, the effect allele. Before any worker starts, the parent
 reads each file set's `.esi` once, aligns every row to the reference build
 (lifting GRCh37 rows by the GWAS-VCF projection: one unique mapping per variant,
-alleles complemented on a reverse-strand mapping, indels and ambiguous mappings
-refused), orients each frequency to canonical A1, and fits the Ancestry
+alleles complemented on a reverse-strand mapping, ambiguous mappings refused; an
+SNV spelt in several bases is lifted as the SNV, and an indel or a substitution of
+several bases is left out), orients each frequency to canonical A1, and fits the Ancestry
 Reference Panel. A row contributes a site when its frequency is usable
 (`stats.parse_af`: inside (0, 1)), its alleles are not a palindromic pair, and
 its ALID is on the panel; a later row wins a repeated ALID. Unlike a tabular
@@ -71,7 +72,8 @@ passes or not (stores ADR 0036). When the file set's measurement itself failed,
 
 - **No frequencies.** A `.esi` with no usable frequency on any row — no seventh
   column, or `NA` throughout — fails every probe in its file set. A file whose
-  frequencies are partly `NA` is measured from the rows that have one.
+  frequencies are partly `NA` is measured from the rows that have one, and under a
+  lift only from those the reference build places: a file with none of those fails too.
 - **No sample size.** A probe whose `original_sd_method` estimates an SD
   (`estimated_from_*`, on a quantitative scale) and whose row has no usable
   `sample_size`. BESD records no per-variant N, so nothing can stand in for it.
@@ -79,7 +81,7 @@ passes or not (stores ADR 0036). When the file set's measurement itself failed,
   `source_provided` or case-control probe needs no N.
 - **A file set that cannot be read or aligned**: a missing member, a malformed
   `.esi`/`.epi` row (`BESDMetadataError`), a repeated probe ID, an unsupported
-  build pair, or an indel under a lift. Every probe in it fails with the reason.
+  build pair, or an ambiguous mapping under a lift. Every probe in it fails with the reason.
 - **A probe the `.epi` does not list**, corrupt column offsets for it (a
   negative start, or an SE block before the beta block), or a `.besd` slice
   past the end of the file or naming a row past the end of the `.esi`. That

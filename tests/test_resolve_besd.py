@@ -31,6 +31,8 @@ from besd_fixtures import (
 import opengwasdb.build.resolve_manifest as resolve_manifest_module
 from opengwasdb.build.resolve_manifest import resolve_analyses_manifest
 from opengwasdb.layouts.ragged.besd_reader import BESDReader, read_besd_probe
+from opengwasdb.readers.besd import load_besd_source
+from opengwasdb.readers.gwas_vcf import load_liftover
 
 N_SITES = 60
 STUDY_N = 20_000
@@ -204,6 +206,16 @@ def _two_probe_file(tmp_path: Path, **kwargs: Any) -> Path:
     )
 
 
+def _respell_in_several_bases(esi: Path) -> None:
+    """As BrainMeta's `.esi` spells some: two SNVs with a shared base before or after, which
+    stay the sites they were, and a substitution of two bases, which is no site."""
+    rows = [line.split("\t") for line in esi.read_text(encoding="utf-8").splitlines()]
+    rows[0][3:6] = str(int(rows[0][3]) - 1), "T" + rows[0][4], "T" + rows[0][5]
+    rows[1][4:6] = rows[1][4] + "C", rows[1][5] + "C"
+    rows.append(["2", "rs_two_bases", "0", "200000", "AA", "GC", "0.3"])
+    esi.write_text("".join("\t".join(row) + "\n" for row in rows), encoding="utf-8")
+
+
 # ── Seam 1: a Resolution Record per probe ────────────────────────────────────
 
 
@@ -213,6 +225,7 @@ def test_each_besd_probe_gets_ancestry_orientation_and_phenotype_sd(
 ) -> None:
     lifted = build == "GRCh37"
     prefix = _two_probe_file(tmp_path, offset=LIFT_OFFSET if lifted else 0)
+    _respell_in_several_bases(Path(f"{prefix}.esi"))
     manifest = _write_manifest(tmp_path / "analyses.tsv", [
         _besd_row("eqtl_p1", prefix, _P1, build=build),
         _besd_row("eqtl_p2", prefix, _P2, build=build),
@@ -234,6 +247,24 @@ def test_each_besd_probe_gets_ancestry_orientation_and_phenotype_sd(
         assert estimate["sd"] == pytest.approx(expected_sd, rel=1e-5)
         assert record["phenotype_sd"]["n_estimate_inputs"] == 30
         assert record["diagnostics"]["rows_read"] == 30
+
+
+def test_a_lifted_esi_row_names_the_snv_it_spells_or_nothing(tmp_path: Path) -> None:
+    """Shared bases are trimmed in either case, and a palindrome is judged without them."""
+    prefix = tmp_path / "spelt"
+    write_esi(prefix.with_suffix(".esi"), [
+        {"chr": "2", "snp_id": f"rs{i}", "bp": bp, "a1": a1, "a2": a2, "freq": 0.2}
+        for i, (bp, a1, a2) in enumerate([
+            (100, "tA", "TG"), (100, "TA", "TT"), (100, "AA", "GC"), (0, "TA", "TG"),
+            (101, "A", "G"),
+        ])
+    ])
+    write_epi(prefix.with_suffix(".epi"), [{"chr": "2", "probe_id": _P1, "bp": 100}])
+    source = load_besd_source(
+        prefix, liftover=load_liftover("hg19", "hg38", str(_write_chain(tmp_path / "lift.chain")))
+    )
+    assert source.alid.tolist() == ["2:1101:A:G", "2:1101:A:T", "", "", "2:1101:A:G"]
+    assert source.palindromic.tolist() == [False, True, False, False, False]
 
 
 # ── Seam 2: no frequencies is a controlled failure ───────────────────────────

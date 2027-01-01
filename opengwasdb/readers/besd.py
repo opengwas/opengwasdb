@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import ClassVar
 
 import numpy as np
+from ogquery.cpra import trim_alleles
 
 from opengwasdb.layouts.ragged.besd_reader import iter_esi, read_besd_probe, read_epi
 from opengwasdb.model.enums import StoredEffectScale
@@ -234,7 +235,7 @@ class _EsiColumns:
             )
         self.alid.append(alid)
         self.flipped.append(flipped)
-        self.palindromic.append(is_palindromic(a1, a2))
+        self.palindromic.append(is_palindromic(*_trimmed(bp, a1, a2)[1:]))
         af = parse_af(freq)
         self.af.append(math.nan if af is None else af)
         self.made_absent.append(af is None and freq is not None)
@@ -282,10 +283,7 @@ def _oriented(
     so its `a1` is A1 where it is the reference.
     """
     if liftover is not None:
-        orientation = oriented_variant(liftover, chrom, str(bp), a1, a2, other_is_reference=False)
-        return ("", False) if orientation is None else (
-            orientation.variant.alid, orientation.flipped
-        )
+        return _lifted(liftover, chrom, bp, a1, a2)
     if bp <= 0:
         return "", False
     if a1_is_reference is not None:
@@ -293,6 +291,24 @@ def _oriented(
         return canonical_alid(chromosome, bp, ref, alt), not a1_is_reference
     oriented = oriented_alid(chromosome, bp, a1, a2, other_is_reference=False)
     return ("", False) if oriented is None else oriented
+
+
+def _lifted(
+    liftover: object, chrom: str, bp: int, a1: str, a2: str
+) -> tuple[str, bool]:
+    """`_oriented` on the reference build. An SNV spelt in more than one base (``TTT``/``CTT``)
+    is lifted as the SNV it is; a substitution of several bases names none, because one
+    position's lift does not place it."""
+    at, a1, a2 = _trimmed(bp, a1, a2)
+    if bp <= 0 or len(a1) > 1 or len(a2) > 1:
+        return "", False
+    orientation = oriented_variant(liftover, chrom, str(at), a1, a2, other_is_reference=False)
+    return ("", False) if orientation is None else (orientation.variant.alid, orientation.flipped)
+
+
+def _trimmed(bp: int, a1: str, a2: str) -> tuple[int, str, str]:
+    """The pair without the bases its alleles share, in either case, and where it then starts."""
+    return trim_alleles(bp, a1.upper(), a2.upper())
 
 
 def _probe_rows(epi: Path) -> dict[str, int]:
