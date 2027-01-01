@@ -255,6 +255,7 @@ class _Measured:
         for se, eaf, analysis_index, imputed in batches:
             codes = out._add(encoding, coefficients, se, eaf, np.asarray(analysis_index, np.int64))
             if imputed is not None:
+                _refuse_flags(imputed)
                 out.dense.add(codes, np.asarray(analysis_index, np.int64), imputed)
         return out
 
@@ -304,6 +305,15 @@ class _Measured:
                    "se_observed_exceptions": int(observed_exceptions[i]),
                    "se_observed_exception_fraction": float(observed_fractions[i]),
                    "se_worst_relative_error": float(self.worst[i])}
+
+
+def _refuse_flags(imputed: np.ndarray) -> None:
+    """A mask value other than 0 and 1, which `validate` refuses but a plan runs without: it
+    would count as observed, and widen the share the exception budget holds."""
+    if imputed.size and imputed.max() > 1:
+        raise AddRefused(
+            f"the Increment's imputed mask holds {int(imputed.max())}, which is neither 0 "
+            "(observed) nor 1 (imputed), so its observed SEs cannot be counted (ADR 0112 §5)")
 
 
 def _refuse_gates(ids: Sequence[str], measured: _Measured, residual_range: float) -> None:

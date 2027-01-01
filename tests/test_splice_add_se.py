@@ -408,6 +408,56 @@ def test_the_exception_budget_counts_observed_ses_alone(
     assert entry["se_observed_exceptions"] == 30 - imputed_exceptions
 
 
+def _raised_in_block(analysis_id: str, eaf: float, row: Any) -> float:
+    """An SE that rises with `2f(1 - f)`, 1.55 times over in the LD panel block: within the
+    release's range (0.5 in the log) of the Analysis's fit. The block's imputed SEs take its
+    scale but fall with `2f(1 - f)`, which puts them just beyond it."""
+    from clump_stores import _block_ld
+
+    het = 2.0 * eaf * (1.0 - eaf)
+    return round(0.5 * het**2 * (1.55 if row.alid in _block_ld()[0] else 1.0), 6)
+
+
+def test_an_add_whose_imputed_ses_alone_exceed_the_budget_publishes_them_exactly(
+    seed: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """More than the budget of the added Analysis's SEs are exact exceptions, none of them
+    observed: the splice publishes and validates, records both counts as the Increment's
+    mask gives them, and holds every exception as the Increment's exact SE, bit for bit."""
+    from clump_stores import _block_ld
+
+    from opengwasdb.store_reader.encoding import plan
+
+    left_out = set(_block_ld()[0][1::4])
+    rows = [r for r in increment_rows()["f"] if r.alid not in left_out]
+    increment = build_increment(tmp_path / "i", seed, {"f": rows}, se=_raised_in_block)
+    # The panel imputes 3 cells beside the 1,063 observed, so the budget is lowered to suit.
+    budget = 0.002
+    monkeypatch.setattr(plan, "SE_EXCEPTION_BUDGET", budget)
+    run = _splice(seed, increment, tmp_path / "out.opengwasdb", [])
+    assert run.report["validate"]["ok"] is True
+
+    (entry,) = _manifest(run.destination)["provenance"]["lineage"][-1]["se_fit"]["analyses"]
+    assert entry["se_exception_fraction"] > budget
+    assert entry["se_observed_exceptions"] == 0
+    observed = tmp_path / "i" / "observed" / "observed.opengwasdb"
+    assert entry["se_observed_cells"] == len(_exact_se(observed, "f"))
+    assert entry["se_cells"] == len(_exact_se(increment, "f"))
+    pairs = _added_exceptions(run.destination, increment, n_kept=len(_ids(seed)))
+    assert len(pairs["dense"]) == entry["se_exceptions"] and not pairs["ragged"]
+    assert all(stored.tobytes() == exact.tobytes() for stored, exact in pairs["dense"])
+
+
+def test_a_mask_value_that_is_neither_observed_nor_imputed_is_refused() -> None:
+    """It would count as observed, and dilute one exception among 49 to within the budget."""
+    from opengwasdb.splice.add import AddRefused
+    from opengwasdb.splice.se import _refuse_flags
+
+    _refuse_flags(np.array([[0, 1]], dtype=np.uint8))
+    with pytest.raises(AddRefused, match="imputed mask holds 2"):
+        _refuse_flags(np.array([[0, 2]], dtype=np.uint8))
+
+
 def test_a_nan_relative_error_fails_its_gate() -> None:
     """A gate passes a value within its budget and nothing else: a NaN worst error fails,
     as a build's `_decide_se` fails one, and the refusal names it."""
@@ -561,12 +611,11 @@ def _outlying_se(analysis_id: str, eaf: float, row: Any) -> float:
 JUDGED = 5
 
 
-def _added_exceptions(spliced: Path, increment: Path
+def _added_exceptions(spliced: Path, increment: Path, n_kept: int = len(KEPT)
                       ) -> dict[str, list[tuple[np.float32, np.float32]]]:
     """Per component, every SE exception the splice stored for an added cell, never a
     kept one's, beside the Increment's exact SE there (`se_exact`): Dense by grid key,
     Overflow by ordinal."""
-    n_kept: int = len(KEPT)
     out: dict[str, list[tuple[np.float32, np.float32]]] = {"dense": [], "ragged": []}
     dense = release_arrays(spliced / "dense")
     n = int(dense["z"].shape[1])
