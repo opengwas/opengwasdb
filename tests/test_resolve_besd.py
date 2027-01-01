@@ -204,6 +204,16 @@ def _two_probe_file(tmp_path: Path, **kwargs: Any) -> Path:
     )
 
 
+def _respell_in_several_bases(esi: Path) -> None:
+    """As BrainMeta's `.esi` spells some: two SNVs with a shared base before or after, which
+    stay the sites they were, and a substitution of two bases, which is no site."""
+    rows = [line.split("\t") for line in esi.read_text(encoding="utf-8").splitlines()]
+    rows[0][3:6] = str(int(rows[0][3]) - 1), "T" + rows[0][4], "T" + rows[0][5]
+    rows[1][4:6] = rows[1][4] + "C", rows[1][5] + "C"
+    rows.append(["2", "rs_two_bases", "0", "200000", "AA", "GC", "0.3"])
+    esi.write_text("".join("\t".join(row) + "\n" for row in rows), encoding="utf-8")
+
+
 # ── Seam 1: a Resolution Record per probe ────────────────────────────────────
 
 
@@ -213,9 +223,7 @@ def test_each_besd_probe_gets_ancestry_orientation_and_phenotype_sd(
 ) -> None:
     lifted = build == "GRCh37"
     prefix = _two_probe_file(tmp_path, offset=LIFT_OFFSET if lifted else 0)
-    # One SNV spelt in three bases, as BrainMeta's .esi has: it refuses no Analysis.
-    with open(f"{prefix}.esi", "a", encoding="utf-8") as esi:
-        esi.write("2\trs_padded\t0\t200000\tTTT\tCTT\t0.03\n")
+    _respell_in_several_bases(Path(f"{prefix}.esi"))
     manifest = _write_manifest(tmp_path / "analyses.tsv", [
         _besd_row("eqtl_p1", prefix, _P1, build=build),
         _besd_row("eqtl_p2", prefix, _P2, build=build),

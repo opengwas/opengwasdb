@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import ClassVar
 
 import numpy as np
+from ogquery.cpra import trim_alleles
 
 from opengwasdb.layouts.ragged.besd_reader import iter_esi, read_besd_probe, read_epi
 from opengwasdb.model.enums import StoredEffectScale
@@ -234,7 +235,7 @@ class _EsiColumns:
             )
         self.alid.append(alid)
         self.flipped.append(flipped)
-        self.palindromic.append(is_palindromic(a1, a2))
+        self.palindromic.append(is_palindromic(*trim_alleles(bp, a1, a2)[1:]))
         af = parse_af(freq)
         self.af.append(math.nan if af is None else af)
         self.made_absent.append(af is None and freq is not None)
@@ -280,16 +281,9 @@ def _oriented(
     is, by `oriented_alid`; lifted, by `oriented_variant` on the reference build.
     An indel whose reference is known (``a1_is_reference``) is spelt reference first,
     so its `a1` is A1 where it is the reference.
-    Lifted, a pair spelt in more than one base (``TTT``/``CTT``) names none: one position's
-    lift does not place it, and the SNV reference sites a lift is for never hold it.
     """
     if liftover is not None:
-        if len(a1) > 1 or len(a2) > 1:
-            return "", False
-        orientation = oriented_variant(liftover, chrom, str(bp), a1, a2, other_is_reference=False)
-        return ("", False) if orientation is None else (
-            orientation.variant.alid, orientation.flipped
-        )
+        return _lifted(liftover, chrom, bp, a1, a2)
     if bp <= 0:
         return "", False
     if a1_is_reference is not None:
@@ -297,6 +291,19 @@ def _oriented(
         return canonical_alid(chromosome, bp, ref, alt), not a1_is_reference
     oriented = oriented_alid(chromosome, bp, a1, a2, other_is_reference=False)
     return ("", False) if oriented is None else oriented
+
+
+def _lifted(
+    liftover: object, chrom: str, bp: int, a1: str, a2: str
+) -> tuple[str, bool]:
+    """`_oriented` on the reference build. An SNV spelt in more than one base (``TTT``/``CTT``)
+    is lifted as the SNV it is; a substitution of several bases names none, because one
+    position's lift does not place it."""
+    bp, a1, a2 = trim_alleles(bp, a1, a2)
+    if len(a1) > 1 or len(a2) > 1:
+        return "", False
+    orientation = oriented_variant(liftover, chrom, str(bp), a1, a2, other_is_reference=False)
+    return ("", False) if orientation is None else (orientation.variant.alid, orientation.flipped)
 
 
 def _probe_rows(epi: Path) -> dict[str, int]:

@@ -27,8 +27,9 @@ A declared INFO filter is refused for BESD, as for every non-GWAS-SSF format.
 the frequency of `a1`, the effect allele. Before any worker starts, the parent
 reads each file set's `.esi` once, aligns every row to the reference build
 (lifting GRCh37 rows by the GWAS-VCF projection: one unique mapping per variant,
-alleles complemented on a reverse-strand mapping, indels and ambiguous mappings
-refused), orients each frequency to canonical A1, and fits the Ancestry
+alleles complemented on a reverse-strand mapping, ambiguous mappings refused; an
+SNV spelt in several bases is lifted as the SNV, and an indel or a substitution of
+several bases is left out), orients each frequency to canonical A1, and fits the Ancestry
 Reference Panel. A row contributes a site when its frequency is usable
 (`stats.parse_af`: inside (0, 1)), its alleles are not a palindromic pair, and
 its ALID is on the panel; a later row wins a repeated ALID. Unlike a tabular
