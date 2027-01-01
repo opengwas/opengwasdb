@@ -63,24 +63,30 @@ def _require_columns(path: Path, names: list[str]) -> None:
         )
 
 
-def _file_set(table: Path, line: int, row: dict[str, str | None]) -> BesdFileSet:
+def _cells(table: Path, line: int, row: dict[str, str | None]) -> dict[str, str]:
+    """A row's cells by column, trimmed: one for each, and no required one blank."""
     if None in row or None in row.values():
         raise BesdFileSetError(f"{table}:{line}: its cells are not one for each column")
     cells = {name: (value or "").strip() for name, value in row.items()}
     blank = [name for name in FILE_SET_COLUMNS if not cells[name]]
     if blank:
         raise BesdFileSetError(f"{table}:{line}: {blank[0]} is blank")
+    return cells
+
+
+def _file_set(table: Path, line: int, row: dict[str, str | None]) -> BesdFileSet:
+    cells = _cells(table, line, row)
     indels = cells.get(_INDELS, "")
-    found = BesdFileSet(
-        table.parent / cells["besd_prefix"], cells["tissue"],
-        table.parent / indels if indels else None,
-    )
-    named = [*besd_member_files(found.prefix)]
-    named += [] if found.indel_references is None else [found.indel_references]
-    absent = [str(file) for file in named if not file.is_file()]
-    if absent:
-        raise BesdFileSetError(f"{table}:{line}: {absent[0]} is not a file")
-    return found
+    named = table.parent / indels if indels else None
+    prefix = table.parent / cells["besd_prefix"]
+    for file in (*besd_member_files(prefix), *([named] if named else [])):
+        _require_file(table, line, file)
+    return BesdFileSet(prefix, cells["tissue"], named)
+
+
+def _require_file(table: Path, line: int, file: Path) -> None:
+    if not file.is_file():
+        raise BesdFileSetError(f"{table}:{line}: {file} is not a file")
 
 
 def _refuse_repeats(table: Path, sets: list[BesdFileSet]) -> None:

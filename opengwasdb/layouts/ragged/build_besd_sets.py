@@ -179,28 +179,9 @@ class _ReadSet(NamedTuple):
 def _build_release(
     staged: StagedRelease, sets: list[BesdFileSet], request: BesdBuildRequest, spill: Path
 ) -> RaggedCSRWriter:
-    stamps = [_stamps(file_set.prefix) for file_set in sets]
-    probes = [read_epi(besd_member_files(file_set.prefix)[1]) for file_set in sets]
-    named = [
-        named_probes(found, file_set.tissue, request.id_separator)
-        for file_set, found in zip(sets, probes, strict=True)
-    ]
-    ids = [[probe.analysis_id for probe in found] for found in named]
-    _refuse_shared_ids(sets, ids)
-    analyses, se_divisors = analysis_records(
-        [probe for found in named for probe in found], request.analyses_path
-    )
-    _require_own_tissues(analyses, sets, ids, request.analyses_path)
-    record = AdmissionRecord.open(
-        request.admission_record, [a.analysis_id for a in analyses], command="build-ragged-besd"
-    )
-    # `verify_eaf` refuses a set with no frequency, so all hold them or none is asked to.
-    rules = sequence_rules(request, analyses, stores_frequencies=request.store_esi_eaf)
-    plan = _SetsPlan(
-        sets, ids, request, record, rules, se_divisors, spill, stamps, _whole_reference(request)
-    )
+    plan, analyses = _planned(sets, request, spill)
     read = list(ordered_map(_read_set, range(len(sets)), _set_workers(plan), shared=plan))
-    counts = record.finish().counts
+    counts = plan.record.finish().counts
     joined = _join_axes(plan, [found.chromosomes for found in read])
     dbsnp = write_variant_axis(
         staged.path, AxisRows(joined), {}, joined, series=CPRA_AXIS, dbsnp=request.dbsnp,
@@ -212,7 +193,7 @@ def _build_release(
     encoding = write_associations(
         csr, staged.path, n_plane=False, n_workers=request.n_workers
     )
-    orientation = _joined_orientation(read, ids)
+    orientation = _joined_orientation(read, plan.ids)
     analyses = stamp_probe_scopes(
         analyses, [scope for found in read for scope in found.scopes],
         stores_frequencies=request.store_esi_eaf, orientation=orientation,
@@ -229,6 +210,33 @@ def _build_release(
         cpra=request.cpra.declared(counts), dbsnp=dbsnp,
     )
     return csr
+
+
+def _planned(
+    sets: list[BesdFileSet], request: BesdBuildRequest, spill: Path
+) -> tuple[_SetsPlan, list[Analysis]]:
+    """What the workers share, and every set's Analyses, in the sets' order."""
+    stamps = [_stamps(file_set.prefix) for file_set in sets]  # before any `.epi` is read
+    named = [
+        named_probes(
+            read_epi(besd_member_files(file_set.prefix)[1]), file_set.tissue, request.id_separator
+        )
+        for file_set in sets
+    ]
+    ids = [[probe.analysis_id for probe in found] for found in named]
+    _refuse_shared_ids(sets, ids)
+    analyses, se_divisors = analysis_records(
+        [probe for found in named for probe in found], request.analyses_path
+    )
+    _require_own_tissues(analyses, sets, ids, request.analyses_path)
+    record = AdmissionRecord.open(
+        request.admission_record, [a.analysis_id for a in analyses], command="build-ragged-besd"
+    )
+    # `verify_eaf` refuses a set with no frequency, so all hold them or none is asked to.
+    rules = sequence_rules(request, analyses, stores_frequencies=request.store_esi_eaf)
+    return _SetsPlan(
+        sets, ids, request, record, rules, se_divisors, spill, stamps, _whole_reference(request)
+    ), analyses
 
 
 def _whole_reference(request: BesdBuildRequest) -> EafReference | None:

@@ -2384,6 +2384,22 @@ def ld_panel_digest_command(
     typer.echo(digest)
 
 
+_FILE_SETS_OPTION = Annotated[bool, typer.Option(
+    "--file-sets",
+    help="BESD_PREFIX is a table of file sets to build one Store from (ADR 0130): a TSV "
+    "with besd_prefix and tissue columns and, where its indels' references are known, "
+    "indel_references",
+)]
+_BESD_WORKERS_OPTION = Annotated[int | None, typer.Option(
+    help="Forked workers (default: every usable CPU): the file sets read at once, and "
+    "those the Store is written across; each pool is capped by a quarter of available "
+    "memory",
+)]
+_ID_SEPARATOR_OPTION = Annotated[str, typer.Option(
+    help="What joins a probe and its tissue in an Analysis id, <probe>::<tissue>",
+)]
+
+
 @app.command("build-ragged-besd")
 def build_ragged_besd_command(
     besd_prefix: Path,
@@ -2408,21 +2424,9 @@ def build_ragged_besd_command(
     byte_genome: Path | None = _BYTE_GENOME_OPTION,
     dbsnp: _BUILD_DBSNP_OPTION = None,
     indel_references: _INDEL_REFERENCES_OPTION = None,
-    file_sets: bool = typer.Option(
-        False, "--file-sets",
-        help="BESD_PREFIX is a table of file sets to build one Store from (ADR 0130): a TSV "
-        "with besd_prefix and tissue columns and, where its indels' references are known, "
-        "indel_references",
-    ),
-    n_workers: int | None = typer.Option(
-        None,
-        help="Forked workers (default: every usable CPU): the file sets read at once, and "
-        "those the Store is written across; each pool is capped by a quarter of available "
-        "memory",
-    ),
-    id_separator: str = typer.Option(
-        "::", help="What joins a probe and its tissue in an Analysis id, <probe>::<tissue>"
-    ),
+    file_sets: _FILE_SETS_OPTION = False,
+    n_workers: _BESD_WORKERS_OPTION = None,
+    id_separator: _ID_SEPARATOR_OPTION = "::",
 ) -> None:
     """Build a Ragged Observed-Only store from BESD files.
 
@@ -2436,9 +2440,6 @@ def build_ragged_besd_command(
     Format 0.4.0 needs --byte-genome and its derived --dbsnp table, and drops an indel
     --indel-references does not name (ADR 0129).
     """
-    from opengwasdb.layouts.ragged.build_besd import build_ragged_from_besd
-    from opengwasdb.layouts.ragged.build_besd_sets import build_ragged_from_besd_sets
-
     shared: dict[str, Any] = {
         "store_id": store_id, "release_id": release_id,
         "association_coverage": association_coverage, "analyses_path": analyses,
@@ -2454,14 +2455,21 @@ def build_ragged_besd_command(
     }
     if file_sets:
         _refuse_one_set_options(one_set, source_build, byte_genome, dbsnp)
+    else:
+        shared |= {"source_build": source_build, **one_set}
+    _echo_ragged_summary(_build_besd(besd_prefix, output_path, shared, file_sets=file_sets))
+
+
+def _build_besd(
+    source: Path, output_path: Path, options: dict[str, Any], *, file_sets: bool
+) -> RaggedBuildResult:
+    from opengwasdb.layouts.ragged.build_besd import build_ragged_from_besd
+    from opengwasdb.layouts.ragged.build_besd_sets import build_ragged_from_besd_sets
+
     with _ragged_dbsnp_errors():
-        result = (
-            build_ragged_from_besd_sets(besd_prefix, output_path, **shared) if file_sets
-            else build_ragged_from_besd(
-                besd_prefix, output_path, source_build=source_build, **one_set, **shared
-            )
-        )
-    _echo_ragged_summary(result)
+        if file_sets:
+            return build_ragged_from_besd_sets(source, output_path, **options)
+        return build_ragged_from_besd(source, output_path, **options)
 
 
 def _refuse_one_set_options(

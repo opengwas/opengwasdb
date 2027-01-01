@@ -185,27 +185,22 @@ def build_ragged_from_besd(
 
     besd_prefix: path without extension (.esi, .epi, .besd are appended).
     source_build: input assembly, "hg38" or "hg19" (hg19 is lifted inline).
-    chain_file: the hg19→hg38 chain to lift by; the downloaded UCSC chain for
-        the build pair when omitted. The resolver requires one explicitly, so a
-        pilot can name the same chain its Resolution Records were made with.
-    variant_reference: a Variant Reference on the target assembly -- a plain
-        ALID list, a ``*.variant-ref.tsv.gz`` artifact, or a Store Variant
-        Table -- that every lifted variant's alleles are checked against. A
-        disagreement fails the build naming the variant (issue #284); with none
-        supplied the lift is recorded as unchecked, and the build warns.
-    When analyses_path is supplied, Analytical and Attribution Metadata are overlaid
-    onto the EPI-derived analyses while keeping BESD coordinates authoritative (issue #173).
-    BESD files do not record ``association_coverage`` (#298, ADR 0064).
-    sample_size_table: per-pair N (`probe_id`, `snp_id`, `n`, in `.epi` probe order).
-        Omitted pairs are missing. None omits the `n` plane (ADR 0067).
-    store_esi_eaf: store the `.esi` frequency per association (ADR 0067). The
-        EAF reference and verification options require this flag.
-    admission_record: Association Admission's record (#357). For a 0.4.0 build,
-    supply byte_genome and the dbSNP table derived against it together (ADR 0110).
-    indel_references: the `.esi`'s indels' references, for a 0.4.0 build (ADR 0129).
-    n_workers: the forked workers the axis, the associations' planes, their indexes and the
-        floors are written across; the Store is the same whatever the count.
-    id_separator: joins a probe and ``tissue`` in an Analysis id, ``<probe>::<tissue>``.
+    chain_file: the hg19→hg38 chain to lift by; the downloaded UCSC chain when omitted.
+        The resolver requires one, so a pilot can name its Resolution Records' chain.
+    variant_reference: a Variant Reference on the target assembly -- a plain ALID list, a
+        ``*.variant-ref.tsv.gz`` artifact, or a Store Variant Table -- that every lifted
+        variant's alleles are checked against (issue #284). None is recorded, and warned of.
+    analyses_path: Analytical and Attribution Metadata, overlaid onto the EPI-derived
+        analyses; the BESD's coordinates stay authoritative (issue #173).
+    association_coverage: BESD files do not record it (#298, ADR 0064).
+    sample_size_table: per-pair N (`probe_id`, `snp_id`, `n`, in `.epi` probe order). An
+        omitted pair is missing; None omits the `n` plane (ADR 0067).
+    store_esi_eaf: store the `.esi` frequency per association, which the EAF reference and
+        verification options require (ADR 0067).
+    admission_record: Association Admission's record (#357).
+    byte_genome, dbsnp: given together, for a 0.4.0 build (ADR 0110), which may also take
+        indel_references, its `.esi`'s indels' (ADR 0129).
+    n_workers: how many write it; id_separator: what joins a probe and ``tissue`` in an id.
     """
     with named_build(byte_genome, dbsnp, variant_reference) as (cpra, dbsnp_input):
         request = BesdBuildRequest(

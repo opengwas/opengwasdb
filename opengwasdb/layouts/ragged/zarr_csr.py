@@ -741,13 +741,8 @@ class RaggedCSRWriter:
 
     def spill(self, directory: Path) -> None:
         """Write every Analysis held to ``directory``, a plane a file, for `adopt_spill` to read in
-        another process. A writer given an N or a mask has more than it writes: refused."""
-        if self._mask_kind is not None or any(n is not None for n in self._ns):
-            raise ValueError("a spill holds no sample sizes and no imputed mask")
-        # Each run ascends (`_sorted_variant_indices`), so its ends bound it.
-        for run in self._variant_indices:
-            if len(run) and not (0 <= int(run[0]) and int(run[-1]) < self._n_variants):
-                raise ValueError(f"a cell is at no variant of this axis of {self._n_variants}")
+        another process."""
+        self._require_spillable()
         np.save(directory / _SPILLED_OFFSETS, self.offsets)
         np.save(directory / _SPILLED_OUT_OF_RANGE, self.se_out_of_range)
         np.save(directory / _SPILLED_AXIS, np.int64(self._n_variants))
@@ -755,6 +750,16 @@ class RaggedCSRWriter:
             with (directory / f"{name}.bin").open("wb") as handle:
                 for run in runs:
                     run.tofile(handle)
+
+    def _require_spillable(self) -> None:
+        """A writer given an N or a mask has more than `spill` writes: refused, as is a cell
+        off the axis."""
+        if self._mask_kind is not None or any(n is not None for n in self._ns):
+            raise ValueError("a spill holds no sample sizes and no imputed mask")
+        # Each run ascends (`_sorted_variant_indices`), so its ends bound it.
+        for run in self._variant_indices:
+            if len(run) and not (0 <= int(run[0]) and int(run[-1]) < self._n_variants):
+                raise ValueError(f"a cell is at no variant of this axis of {self._n_variants}")
 
     def adopt_spill(self, directory: Path) -> None:
         """Append every Analysis `spill` wrote to ``directory``, in its order. Their cells
