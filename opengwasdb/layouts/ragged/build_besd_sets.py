@@ -30,7 +30,11 @@ import numpy as np
 
 from opengwasdb.admission import AdmissionRecord, AnalysisRules, admission_record_for
 from opengwasdb.build.cpra_build import named_build
-from opengwasdb.build.eaf_orientation import EafOrientationReport
+from opengwasdb.build.eaf_orientation import (
+    EafOrientationReport,
+    EafReference,
+    load_eaf_reference,
+)
 from opengwasdb.build.ordered_pool import ordered_map, owned_pools
 from opengwasdb.encoding.memory import pool_workers, release_freed_heap
 from opengwasdb.layouts.ragged import RaggedBuildResult
@@ -73,6 +77,9 @@ _BYTES_PER_BESD_BYTE = 2
 #: What a worker holds a variant of the joined axis, to rewrite one set's indexes onto it.
 _BYTES_PER_JOINED_VARIANT = 400
 _KEYS = "variants.txt"
+
+#: A file set's three files, each one's inode, size and time of change.
+_Stamps = list[tuple[int, int, int]]
 
 
 def build_ragged_from_besd_sets(
@@ -145,6 +152,10 @@ class _SetsPlan:
     rules: Mapping[str, AnalysisRules]
     se_divisors: Mapping[str, float]
     spill: Path
+    #: Each set's files as they were before its `.epi` was read for ``ids`` and the analyses.
+    stamps: Sequence[_Stamps]
+    #: The Reference EAFs every set's check reads, whole: read once, before the first set.
+    reference: EafReference | None
 
     def directory(self, i: int) -> Path:
         return self.spill / str(i)
@@ -161,6 +172,7 @@ class _ReadSet(NamedTuple):
 def _build_release(
     staged: StagedRelease, sets: list[BesdFileSet], request: BesdBuildRequest, spill: Path
 ) -> RaggedCSRWriter:
+    stamps = [_stamps(file_set.prefix) for file_set in sets]
     probes = [read_epi(besd_member_files(file_set.prefix)[1]) for file_set in sets]
     ids = [
         [analysis_id(probe, file_set.tissue) for probe in found]
@@ -178,7 +190,9 @@ def _build_release(
     )
     # `verify_eaf` refuses a set with no frequency, so all hold them or none is asked to.
     rules = sequence_rules(request, analyses, stores_frequencies=request.store_esi_eaf)
-    plan = _SetsPlan(sets, ids, request, record, rules, se_divisors, spill)
+    plan = _SetsPlan(
+        sets, ids, request, record, rules, se_divisors, spill, stamps, _whole_reference(request)
+    )
     read = list(ordered_map(_read_set, range(len(sets)), _set_workers(plan), shared=plan))
     counts = record.finish().counts
     joined = _join_axes(plan)
@@ -209,6 +223,16 @@ def _build_release(
         cpra=request.cpra.declared(counts), dbsnp=dbsnp,
     )
     return csr
+
+
+def _whole_reference(request: BesdBuildRequest) -> EafReference | None:
+    """``--eaf-reference`` whole. Each set samples its own sites of it, so one read for all
+    keeps every row, where a build of one set keeps its sample's; the workers inherit it."""
+    if not request.store_esi_eaf or request.eaf_reference is None:
+        return None
+    return load_eaf_reference(
+        request.eaf_reference, None, ancestry=request.eaf_reference_ancestry
+    )
 
 
 def _refuse_shared_ids(sets: Sequence[BesdFileSet], ids: Sequence[Sequence[str]]) -> None:
@@ -269,11 +293,9 @@ def _read(plan: _SetsPlan, i: int) -> _ReadSet:
     request = replace(
         plan.request, tissue=file_set.tissue, indel_references=file_set.indel_references
     )
-    members = _Members.of(file_set.prefix)
+    members = _Members.of(file_set.prefix, plan.stamps[i])
     axis, sources = axis_and_sources(file_set.prefix, request)
-    if [analysis_id(probe, file_set.tissue) for probe in axis.probes] != list(plan.ids[i]):
-        raise BesdFileSetError("its .epi changed while the build read it")
-    orientation = verify_eaf(axis, request)
+    orientation = verify_eaf(axis, request, reference=plan.reference)
     csr, scopes = ingest_besd(
         sources, axis, plan.ids[i], None, plan.record, plan.rules, plan.se_divisors
     )
@@ -306,15 +328,15 @@ def _read(plan: _SetsPlan, i: int) -> _ReadSet:
 
 
 class _Members(NamedTuple):
-    """A file set's three files as the build first saw them, each by its extension."""
+    """A file set's three files, each's checksum by its extension, and what they were before
+    the build read any (``stamps``)."""
 
     prefix: Path
     sha256: dict[str, str]
-    stamps: list[tuple[int, int]]
+    stamps: _Stamps
 
     @classmethod
-    def of(cls, prefix: Path) -> _Members:
-        stamps = _stamps(prefix)
+    def of(cls, prefix: Path, stamps: _Stamps) -> _Members:
         digests = {}
         for suffix, member in zip(BESD_SUFFIXES, besd_member_files(prefix), strict=True):
             with member.open("rb") as handle:
@@ -328,9 +350,9 @@ class _Members(NamedTuple):
             raise BesdFileSetError("its files changed while the build read them")
 
 
-def _stamps(prefix: Path) -> list[tuple[int, int]]:
+def _stamps(prefix: Path) -> _Stamps:
     found = [member.stat() for member in besd_member_files(prefix)]
-    return [(stat.st_size, stat.st_mtime_ns) for stat in found]
+    return [(stat.st_ino, stat.st_size, stat.st_mtime_ns) for stat in found]
 
 
 def _keys(directory: Path) -> list[str]:
@@ -361,9 +383,8 @@ def _rewrite_indexes(shared: tuple[_SetsPlan, Mapping[str, int]], i: int) -> Non
     plan, row_of = shared
     directory = plan.directory(i)
     keys = _keys(directory)
-    remap_spilled_variants(
-        directory, np.fromiter(map(row_of.__getitem__, keys), dtype=np.int32, count=len(keys))
-    )
+    rows = np.fromiter(map(row_of.__getitem__, keys), dtype=np.int32, count=len(keys))
+    remap_spilled_variants(directory, rows, len(row_of))
 
 
 def _joined_orientation(

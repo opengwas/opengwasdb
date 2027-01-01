@@ -28,6 +28,7 @@ import numpy as np
 
 from opengwasdb.build.eaf_orientation import (
     EafOrientationReport,
+    EafReference,
     OrientationEvidence,
     check_eaf_orientation,
     enforce_eaf_orientation,
@@ -50,7 +51,7 @@ def verify_esi_orientation(
     esi_to_variant: dict[int, tuple[int, bool]],
     eaf_by_esi: np.ndarray,
     *,
-    eaf_reference: str | Path | None,
+    eaf_reference: str | Path | EafReference | None,
     eaf_reference_ancestry: str | None,
     allow_unverified: bool,
     keys_are_cpras: bool = False,

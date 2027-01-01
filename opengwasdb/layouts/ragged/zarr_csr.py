@@ -298,6 +298,7 @@ class HeldCells(NamedTuple):
 
 
 _SPILLED_OFFSETS = "offsets.npy"
+_SPILLED_AXIS = "n_variants.npy"
 _SPILLED_OUT_OF_RANGE = "se_out_of_range.npy"
 #: Cells of a spilled plane read at a time.
 _SPILL_BAND_CELLS = 1 << 24
@@ -316,23 +317,21 @@ def mapped_plane(directory: Path, name: str, total: int, *, writable: bool = Fal
     return np.asarray(np.memmap(path, dtype=dtype, mode="r+" if writable else "r"))
 
 
-def remap_spilled_variants(directory: Path, variant_of: np.ndarray) -> None:
-    """Rewrite a spill's variant indices, in place, as the rows of another axis:
+def remap_spilled_variants(directory: Path, variant_of: np.ndarray, n_variants: int) -> None:
+    """Rewrite a spill's variant indices, in place, as the rows of an axis of ``n_variants``:
     ``variant_of[i]`` is where the spill's variant ``i`` is on it. It must ascend, so each
     Analysis's cells stay sorted by variant (#252)."""
     if len(variant_of) > 1 and not bool(np.all(np.diff(variant_of) > 0)):
         raise ValueError(f"{directory}: its variants do not keep their order on the new axis")
+    if len(variant_of) and not (0 <= int(variant_of[0]) and int(variant_of[-1]) < n_variants):
+        raise ValueError(f"{directory}: a variant is at no row of an axis of {n_variants}")
     total = int(np.load(directory / _SPILLED_OFFSETS)[-1])
+    if int(np.load(directory / _SPILLED_AXIS)) != len(variant_of):
+        raise ValueError(f"{directory}: its cells are on another axis than {len(variant_of)} rows")
     plane = mapped_plane(directory, "variant_index", total, writable=True)
     for lo in range(0, total, _SPILL_BAND_CELLS):
         plane[lo : lo + _SPILL_BAND_CELLS] = variant_of[plane[lo : lo + _SPILL_BAND_CELLS]]
-
-
-def _require_on_axis(plane: np.ndarray, n_variants: int, directory: Path) -> None:
-    for lo in range(0, len(plane), _SPILL_BAND_CELLS):
-        band = plane[lo : lo + _SPILL_BAND_CELLS]
-        if int(band.min()) < 0 or int(band.max()) >= n_variants:
-            raise ValueError(f"{directory}: a cell is at no variant of this axis ({n_variants})")
+    np.save(directory / _SPILLED_AXIS, np.int64(n_variants))
 
 
 class RaggedCSRWriter:
@@ -739,8 +738,13 @@ class RaggedCSRWriter:
         another process. A writer given an N or a mask has more than it writes: refused."""
         if self._mask_kind is not None or any(n is not None for n in self._ns):
             raise ValueError("a spill holds no sample sizes and no imputed mask")
+        # Each run ascends (`_sorted_variant_indices`), so its ends bound it.
+        for run in self._variant_indices:
+            if len(run) and not (0 <= int(run[0]) and int(run[-1]) < self._n_variants):
+                raise ValueError(f"a cell is at no variant of this axis of {self._n_variants}")
         np.save(directory / _SPILLED_OFFSETS, self.offsets)
         np.save(directory / _SPILLED_OUT_OF_RANGE, self.se_out_of_range)
+        np.save(directory / _SPILLED_AXIS, np.int64(self._n_variants))
         for name, runs in self._spilled_planes().items():
             with (directory / f"{name}.bin").open("wb") as handle:
                 for run in runs:
@@ -750,12 +754,14 @@ class RaggedCSRWriter:
         """Append every Analysis `spill` wrote to ``directory``, in its order. Their cells
         were judged as `add_analysis` held them; they stay on disk, mapped, so what a writer
         of many spills holds in memory is a view an Analysis, not its cells (#644)."""
+        # `add_analysis` and `spill` held each index to its order and its axis, and a remap keeps
+        # both, so which axis they are on is all there is to ask: not another pass of the plane.
+        if int(np.load(directory / _SPILLED_AXIS)) != self._n_variants:
+            raise ValueError(f"{directory}: its cells are not on this axis of {self._n_variants}")
         offsets = np.load(directory / _SPILLED_OFFSETS)
         n_analyses, total = len(offsets) - 1, int(offsets[-1])
         for name, runs in self._spilled_planes().items():
             plane = mapped_plane(directory, name, total)
-            if name == "variant_index":
-                _require_on_axis(plane, self._n_variants, directory)
             runs.extend(plane[a:b] for a, b in pairwise(offsets.tolist()))
         nothing: list[np.ndarray | None] = [None] * n_analyses
         for lazily_held in (self._ns, self._imputed, self._r2_codes):

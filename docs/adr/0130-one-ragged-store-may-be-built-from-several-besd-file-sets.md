@@ -25,7 +25,8 @@ frequency a variant, and each tissue's is its own.
    its own indels' references, its own probes admitted. So what one set drops, another may keep.
    The Store's axis is the union of the sets'.
 3. **Each association stores its own set's frequency.** The orientation check runs once a set,
-   over that set's frequencies, and a set that fails it stops the build, by name. Each Analysis's
+   over that set's frequencies, against a reference read once for all of them, and a set that
+   fails it stops the build, by name. Each Analysis's
    evidence is its own set's.
 4. **An Analysis is `<probe>::<tissue>`.** An id two sets hold is refused, naming both: they are
    never merged. One `--analyses` table covers every set, and a row whose `tissue` is not its
@@ -44,8 +45,9 @@ frequency a variant, and each tissue's is its own.
 - `z`, the variants and the Top Hits of an Analysis are exactly those of its set's own Store.
   Its SE and frequency are the same to the encoding's stated precision (spec §6a) and not bit for
   bit: a variant's `eaf_baseline` is the median over every tissue, where one set's is the
-  frequency itself, so a frequency becomes a coded residual. On chromosome 22 of four GTEx tissues
-  the largest differences were 0.0005 in a frequency and 0.4% of an SE.
+  frequency itself, so a frequency becomes a coded residual. Over GTEx Whole_Blood's
+  153,132,976 associations, in a Store shared with Liver, the largest differences were 0.001 in
+  a frequency and 0.8% of an SE; `z` and all 3,349,513 Top Hits were equal.
 - The build needs scratch space beside the Store: 16 bytes an association, 150 GB for the 50
   eQTL sets.
 - One Analysis with too few associations to fit an SE model puts the whole Store's `se` in

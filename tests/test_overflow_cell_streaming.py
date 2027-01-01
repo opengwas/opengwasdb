@@ -15,6 +15,8 @@ chosen plan must all be the ones the per-ask path produces.
 
 from __future__ import annotations
 
+from dataclasses import replace
+from functools import partial
 from itertools import pairwise
 from pathlib import Path
 from types import MethodType
@@ -259,7 +261,7 @@ def test_an_analysis_added_after_a_derivation_drops_the_baseline() -> None:
 
 
 @pytest.mark.parametrize("workers", [1, 3])
-def test_a_plan_decided_in_bands_is_the_whole_component_s(monkeypatch, workers) -> None:
+def test_a_plan_decided_in_bands_is_the_whole_component_s(tmp_path, monkeypatch, workers) -> None:
     """`decide_own_plan` is the plan and the SE model of the writer's own whole-component
     measurements, whatever the bands and workers, and each pass reads a cell once."""
     monkeypatch.setattr(own_plan, "ASSOCIATION_SEQUENCE_CHUNK", 500)
@@ -278,10 +280,40 @@ def test_a_plan_decided_in_bands_is_the_whole_component_s(monkeypatch, workers) 
     banded = _model_writer(_SIZES)
     plan = own_plan.decide_own_plan(banded, n_plane=False, n_workers=workers)
     assert plan.encoding == encoding
-    assert plan.se_coefficients is not None
+    whole.flush(tmp_path, encoding)
+    np.testing.assert_array_equal(plan.se_coefficients, _stored(tmp_path)["se_coefficients"])
     if workers == 1:  # a forked worker counts in its own memory
         assert len(read) > 3 * 2, "the fixture is more than one band a pass"
         assert sum(read) == 3 * banded.n_associations  # frequencies, the fit, the measurement
+
+
+def test_a_plan_rules_out_a_range_as_the_whole_component_does(monkeypatch) -> None:
+    """An Analysis whose SEs no model predicts puts the plane in `float16`, as the
+    whole-component measurement does, and no band hands back the cells it cannot code."""
+    writers = [_model_writer(_SIZES) for _ in range(2)]
+    for writer in writers:
+        rows = np.arange(0, _N_VARIANTS, 2, dtype=np.int32)
+        writer.add_analysis(
+            rows, np.zeros(len(rows), np.float32),
+            np.where(rows % 4 == 0, 0.001, 20).astype(np.float32),
+            np.full(len(rows), 0.3, np.float32), phenotype_sd=PhenotypeSd.APPLIED,
+        )
+    whole, banded = writers
+    measured = EncodingMeasurements(n_analyses=5, eaf=whole.eaf_measurements())
+    preliminary = StoreEncoding.decide(measured)
+    want = StoreEncoding.decide(replace(measured, se=whole.se_measurements(preliminary)))
+    assert not want.se.is_residual, "the fixture's last Analysis fits no candidate"
+    returned: list[int] = []
+    measure = own_plan._measure_band
+
+    def counted(*args):
+        cost = measure(*args)
+        returned.append(sum(len(at) for at, _, _ in cost.exceptions.values()))
+        return cost
+
+    monkeypatch.setattr(own_plan, "_measure_band", counted)
+    assert own_plan.decide_own_plan(banded, n_plane=False).encoding == want
+    assert sum(returned) == 0
 
 
 def test_spilled_cells_flush_as_held_ones_do(tmp_path) -> None:
@@ -296,7 +328,7 @@ def test_spilled_cells_flush_as_held_ones_do(tmp_path) -> None:
         directory = tmp_path / str(i)
         directory.mkdir()
         part.spill(directory)
-        zarr_csr.remap_spilled_variants(directory, rows.astype(np.int32))
+        zarr_csr.remap_spilled_variants(directory, rows.astype(np.int32), n_joined)
         adopted.adopt_spill(directory)
         for a, b in pairwise(part.offsets.tolist()):
             held = part.cells(part.offsets, a, b)
@@ -313,7 +345,12 @@ def test_spilled_cells_flush_as_held_ones_do(tmp_path) -> None:
     assert sorted(got) == sorted(want)
     for name in want:
         np.testing.assert_array_equal(got[name], want[name], err_msg=name)
-    with pytest.raises(ValueError, match="at no variant of this axis"):
+    with pytest.raises(ValueError, match="not on this axis"):
         RaggedCSRWriter(_N_VARIANTS).adopt_spill(tmp_path / "1")
+    remap = partial(zarr_csr.remap_spilled_variants, tmp_path / "1")
     with pytest.raises(ValueError, match="do not keep their order"):
-        zarr_csr.remap_spilled_variants(tmp_path / "1", np.arange(n_joined)[::-1])
+        remap(np.arange(n_joined)[::-1], n_joined)
+    with pytest.raises(ValueError, match="at no row of an axis"):
+        remap(np.arange(n_joined), n_joined - 1)
+    with pytest.raises(ValueError, match="on another axis"):
+        remap(np.arange(_N_VARIANTS), n_joined)

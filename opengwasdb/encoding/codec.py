@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import Any, ClassVar, NamedTuple, TypeVar, cast
 
 import numpy as np
@@ -468,87 +469,114 @@ def eaf_baseline_from_sorted_runs(
             f"{len(index_runs)} index runs does not match {len(value_runs)} value runs"
         )
     baseline = np.full(int(n_variants), np.nan, dtype=np.float64)
-    runs = _checked_runs(index_runs, value_runs)
-    if not runs or n_variants <= 0:
+    if not len(index_runs) or n_variants <= 0:
         return _as_baseline(baseline)
-    edges = _variant_block_edges(runs, int(n_variants), max(1, int(cell_budget)))
-    # One searchsorted per run for every edge at once: the per-block slice
-    # bounds are then lookups, not a binary search per block per run.
-    bounds = np.empty((len(runs), len(edges)), dtype=np.int64)
-    for position, (run_index, _) in enumerate(runs):
-        bounds[position] = np.searchsorted(run_index, edges, side="left")
-    blocks = range(len(edges) - 1)
+    runs = _checked_runs(index_runs, value_runs, int(n_variants), n_workers)
+    edges = _variant_block_edges(runs, max(1, int(cell_budget)))
+    blocks = list(pairwise(edges.tolist()))
     medians = ordered_map(
-        _block_medians, blocks, min(n_workers, max(len(blocks), 1)),
-        shared=_BaselineBlocks(runs, bounds, edges),
+        _block_medians, blocks, min(n_workers, max(len(blocks), 1)), shared=runs
     )
-    for block, found in zip(blocks, medians, strict=True):
-        baseline[edges[block] : edges[block + 1]] = found
+    for (first, last), found in zip(blocks, medians, strict=True):
+        baseline[first:last] = found
     return _as_baseline(baseline)
 
 
-class _BaselineBlocks(NamedTuple):
-    """What every block of a baseline reads, inherited by the forked workers."""
-
-    runs: list[tuple[np.ndarray, np.ndarray]]
-    bounds: np.ndarray
-    edges: np.ndarray
+#: Runs one worker checks at a time: an Analysis each, a few thousand cells of a cis one.
+_RUNS_PER_GROUP = 4096
 
 
-def _block_medians(blocks: _BaselineBlocks, block: int) -> np.ndarray:
+class _CheckedRuns(NamedTuple):
+    """Every run, verified parallel and sorted, and where on the axis each one lies."""
+
+    indices: Sequence[np.ndarray]
+    values: Sequence[np.ndarray]
+    #: Each run's first and last variant; an empty run's are after every variant and -1.
+    first: np.ndarray
+    last: np.ndarray
+    #: A fixed grid over the axis, and how many cells lie below each of its variants.
+    grid: np.ndarray
+    cells_before: np.ndarray
+
+
+def _checked_runs(
+    index_runs: Sequence[np.ndarray], value_runs: Sequence[np.ndarray], n_variants: int,
+    n_workers: int,
+) -> _CheckedRuns:
+    """The runs, each verified parallel and sorted by variant index, in one pass of them.
+
+    Sortedness is the contract the whole bounded walk rests on, and a run that
+    quietly broke it would return wrong baselines rather than fail, so it is
+    checked rather than assumed. The check reads the index plane, 37 GB of it for GTEx's
+    cis-eQTLs, so it is spread over the workers the medians are (#644).
+    """
+    grid = np.unique(np.linspace(0, n_variants, min(n_variants, 4096) + 1).astype(np.int64))
+    groups = [
+        (lo, min(lo + _RUNS_PER_GROUP, len(index_runs)))
+        for lo in range(0, len(index_runs), _RUNS_PER_GROUP)
+    ]
+    first = np.full(len(index_runs), n_variants, dtype=np.int64)
+    last = np.full(len(index_runs), -1, dtype=np.int64)
+    cells_before = np.zeros(len(grid), dtype=np.int64)
+    checked = ordered_map(
+        _check_group, groups, min(n_workers, len(groups)), shared=(index_runs, value_runs, grid)
+    )
+    for (lo, hi), (firsts, lasts, before) in zip(groups, checked, strict=True):
+        held = lasts >= 0
+        first[lo:hi][held], last[lo:hi] = firsts[held], lasts
+        cells_before += before
+    return _CheckedRuns(index_runs, value_runs, first, last, grid, cells_before)
+
+
+def _check_group(
+    shared: tuple[Sequence[np.ndarray], Sequence[np.ndarray], np.ndarray], group: tuple[int, int]
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Runs ``[lo, hi)``'s first and last variants (-1 for an empty one), and how many of
+    their cells lie below each variant of the grid."""
+    index_runs, value_runs, grid = shared
+    lo, hi = group
+    ends = np.full((2, hi - lo), -1, dtype=np.int64)
+    before = np.zeros(len(grid), dtype=np.int64)
+    for position in range(lo, hi):
+        run = np.asarray(index_runs[position])
+        if run.shape != np.shape(value_runs[position]):
+            raise EafBaselineError(
+                f"run {position}: variant_index shape {run.shape} does not match "
+                f"values shape {np.shape(value_runs[position])}"
+            )
+        if run.size == 0:
+            continue
+        if np.any(run[1:] < run[:-1]):
+            raise EafBaselineError(f"run {position} is not sorted by variant index")
+        ends[:, position - lo] = run[0], run[-1]
+        # Nothing of the run is below a grid point at or before its first variant, and all
+        # of it below one past its last: only those between are looked up.
+        inner = slice(*np.searchsorted(grid, (run[0], run[-1]), side="right"))
+        before[inner] += np.searchsorted(run, grid[inner], side="left")
+        before[inner.stop :] += run.size
+    return ends[0], ends[1], before
+
+
+def _block_medians(runs: _CheckedRuns, block: tuple[int, int]) -> np.ndarray:
     """One block's variants' median logits, NaN where a variant has no usable one."""
-    first, last = int(blocks.edges[block]), int(blocks.edges[block + 1])
+    first, last = block
     medians = np.full(last - first, np.nan, dtype=np.float64)
-    vi, lv = _gather_block(blocks.runs, blocks.bounds[:, block], blocks.bounds[:, block + 1])
+    vi, lv = _gather_block(runs, first, last)
     if len(vi):
         _fill_median_logits(medians, vi - first, lv)
     return medians
 
 
-def _checked_runs(
-    index_runs: Sequence[np.ndarray], value_runs: Sequence[np.ndarray]
-) -> list[tuple[np.ndarray, np.ndarray]]:
-    """The non-empty runs, each verified parallel and sorted by variant index.
-
-    Sortedness is the contract the whole bounded walk rests on, and a run that
-    quietly broke it would return wrong baselines rather than fail, so it is
-    checked rather than assumed. Each run is one Analysis, so the check is a
-    diff over thousands of elements, not over the plane.
-    """
-    runs: list[tuple[np.ndarray, np.ndarray]] = []
-    for position, (run_index, run_values) in enumerate(zip(index_runs, value_runs, strict=True)):
-        run_index = np.asarray(run_index)
-        run_values = np.asarray(run_values)
-        if run_index.shape != run_values.shape:
-            raise EafBaselineError(
-                f"run {position}: variant_index shape {run_index.shape} does not match "
-                f"values shape {run_values.shape}"
-            )
-        if run_index.size == 0:
-            continue
-        if np.any(np.diff(run_index) < 0):
-            raise EafBaselineError(f"run {position} is not sorted by variant index")
-        runs.append((run_index, run_values))
-    return runs
-
-
-def _variant_block_edges(
-    runs: Sequence[tuple[np.ndarray, np.ndarray]], n_variants: int, cell_budget: int
-) -> np.ndarray:
+def _variant_block_edges(runs: _CheckedRuns, cell_budget: int) -> np.ndarray:
     """Variant-aligned block edges, each block holding about `cell_budget` cells.
 
     Cell counts are read off a fixed grid over the variant axis rather than per
-    variant, so choosing the edges costs one `searchsorted` per run and no pass
-    over the cells. A block is therefore bounded by the budget *or* by the
-    densest single grid interval, whichever is larger -- with a grid this fine
-    that interval is a few thousand variants, so the bound holds in practice
-    while the edge choice stays cheap.
+    variant, so choosing the edges costs no pass over the cells. A block is
+    therefore bounded by the budget *or* by the densest single grid interval,
+    whichever is larger -- with a grid this fine that interval is a few thousand
+    variants, so the bound holds in practice while the edge choice stays cheap.
     """
-    grid = np.unique(np.linspace(0, n_variants, min(n_variants, 4096) + 1).astype(np.int64))
-    # cells_before[i] = cells whose variant index is below grid[i]
-    cells_before = np.zeros(len(grid), dtype=np.int64)
-    for run_index, _ in runs:
-        cells_before += np.searchsorted(run_index, grid, side="left")
+    grid, cells_before = runs.grid, runs.cells_before
     edges = [int(grid[0])]
     anchor = 0
     for i in range(1, len(grid)):
@@ -560,16 +588,16 @@ def _variant_block_edges(
     return np.array(edges, dtype=np.int64)
 
 
-def _gather_block(
-    runs: Sequence[tuple[np.ndarray, np.ndarray]], starts: np.ndarray, stops: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
-    """One block's `(variant_index, logit)` for the cells with a usable logit."""
+def _gather_block(runs: _CheckedRuns, first: int, last: int) -> tuple[np.ndarray, np.ndarray]:
+    """One block's `(variant_index, logit)` for the cells with a usable logit, from the runs
+    that reach it: a cis Analysis's reaches one block, or two."""
     index_parts: list[np.ndarray] = []
     value_parts: list[np.ndarray] = []
-    for (run_index, run_values), start, stop in zip(runs, starts, stops, strict=True):
-        if stop > start:
-            index_parts.append(run_index[start:stop])
-            value_parts.append(run_values[start:stop])
+    for position in np.flatnonzero((runs.first < last) & (runs.last >= first)).tolist():
+        run = np.asarray(runs.indices[position])
+        start, stop = np.searchsorted(run, (first, last), side="left")
+        index_parts.append(run[start:stop])
+        value_parts.append(np.asarray(runs.values[position])[start:stop])
     if not index_parts:
         return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64)
     vi = np.concatenate(index_parts)

@@ -25,6 +25,7 @@ from ogquery.genome import ByteGenome, write_byte_genome
 from ogquery.release import open_release
 
 from opengwasdb.admission.record import admission_record_for
+from opengwasdb.build import eaf_orientation
 from opengwasdb.build.eaf_orientation import DEFAULT_MIN_OVERLAP
 from opengwasdb.layouts.ragged import build_besd_sets
 from opengwasdb.layouts.ragged.besd_file_sets import BesdFileSetError, read_file_sets
@@ -764,10 +765,10 @@ def _refused(table: Path, genome: Path, **options: Any) -> str:
 
 
 def test_a_set_whose_frequencies_run_against_the_reference_is_refused_by_name(
-    genome: Path, tmp_path: Path
+    genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Each set's frequencies are checked on their own: one that reports the other allele's
-    stops the build naming that set, however many agree."""
+    stops the build naming that set, however many agree. The reference is read once."""
     # 600 T>C sites on the genome's background, whose reference frequencies vary.
     freqs = {30_001 + 4 * i: 0.05 + 0.9 * ((i * 37) % 600) / 600 for i in range(600)}
     assert len(freqs) >= DEFAULT_MIN_OVERLAP
@@ -788,12 +789,24 @@ def test_a_set_whose_frequencies_run_against_the_reference_is_refused_by_name(
         {"chr": c, "snp_id": f"rs{i}", "bp": bp, "a1": a1, "a2": a2, "freq": f}
         for i, ((c, bp, a1, a2, f), _) in enumerate(agreeing)
     ])
+    reads: list[str] = []
+    rows = eaf_orientation.iter_eaf_reference
+
+    def counted(path: Path, **options: Any) -> Any:
+        reads.append(str(path))
+        return rows(path, **options)
+
+    monkeypatch.setattr(eaf_orientation, "iter_eaf_reference", counted)
     built = build_ragged_from_besd_sets(
         table, tmp_path / "built.opengwasdb", store_id="cpra", release_id="r1",
         association_coverage="cis", byte_genome=genome, store_esi_eaf=True,
         dbsnp=dbsnp_writer_table(tmp_path / "dbsnp", genome), eaf_reference=reference,
     )
     assert (built.n_analyses, built.n_associations) == (2, 1_200)
+    assert reads == [str(reference)]
+    assert set(analyses_column(tmp_path / "built.opengwasdb", "eaf_orientation").values()) == {
+        "passed"
+    }
 
 
 def test_an_analysis_two_file_sets_hold_is_refused_naming_both(
@@ -828,19 +841,25 @@ def test_an_analyses_table_covers_every_file_set_in_its_own_tissue(
     assert analyses_column(store, "tissue") == {"p1::liver": "liver", "p1::blood": "blood"}
 
 
+@pytest.mark.parametrize(("phase", "suffix"), [
+    ("ingest_besd", "esi"),
+    # After the parent took each probe's gene and position from it, and before a worker
+    # reads it: the same probes, so only the file itself says it is another.
+    ("analysis_records", "epi"),
+])
 def test_a_file_set_that_changes_while_it_is_read_is_refused(
-    genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str, suffix: str
 ) -> None:
     table = _file_sets(tmp_path)
-    real = build_besd_sets.ingest_besd
+    real = getattr(build_besd_sets, phase)
 
     def rewritten(*args: Any) -> Any:
         found = real(*args)
-        with (tmp_path / "blood" / "test.esi").open("a") as handle:
+        with (tmp_path / "blood" / f"test.{suffix}").open("a") as handle:
             handle.write("\n")
         return found
 
-    monkeypatch.setattr(build_besd_sets, "ingest_besd", rewritten)
+    monkeypatch.setattr(build_besd_sets, phase, rewritten)
     assert "its files changed while the build read them" in _refused(table, genome)
 
 

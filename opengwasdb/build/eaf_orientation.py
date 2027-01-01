@@ -574,7 +574,7 @@ def iter_eaf_reference(
 
 def load_eaf_reference(
     path: str | Path,
-    sites: Iterable[str],
+    sites: Iterable[str] | None,
     *,
     ancestry: str | None = None,
     min_rows_for_orientation_check: int = DEFAULT_MIN_OVERLAP,
@@ -586,7 +586,8 @@ def load_eaf_reference(
     `eaf` column. The whole reference is streamed — every row contributes to
     the checksum and to the fraction-above-0.5 check — but only the sites the
     Analyses' samples actually name are retained, so a 9-million-variant panel
-    costs a dict the size of the sample rather than of the panel.
+    costs a dict the size of the sample rather than of the panel. ``sites`` None keeps
+    every row, for a caller with more samples to check than one.
 
     Raises `EafReferenceError` when the reference is empty, or when only a
     negligible fraction of its rows report a frequency above 0.5. That second
@@ -596,7 +597,7 @@ def load_eaf_reference(
     a maximum, so one rounded row cannot wave a MAF column through.
     """
     reference_path = Path(path)
-    wanted = set(sites)
+    wanted = None if sites is None else set(sites)
     rows = iter_eaf_reference(reference_path, ancestry=ancestry)
     reference_id = (
         f"{reference_path}#{ancestry}" if reference_path.is_dir() else str(reference_path)
@@ -612,7 +613,7 @@ def load_eaf_reference(
             digest.update(f"{alid}\t{eaf:.6f}\n".encode())
             if eaf > 0.5:
                 n_above_half += 1
-            if alid in wanted:
+            if wanted is None or alid in wanted:
                 kept[alid] = eaf
     fraction_above_half = n_above_half / n_variants if n_variants else 0.0
 
@@ -631,7 +632,8 @@ def load_eaf_reference(
     log.info(
         "EAF reference %s: %d variants read, %d of %d sampled sites present, "
         "%.2f%% above 0.5",
-        reference_id, n_variants, len(kept), len(wanted), 100.0 * fraction_above_half,
+        reference_id, n_variants, len(kept), len(kept if wanted is None else wanted),
+        100.0 * fraction_above_half,
     )
     return EafReference(
         reference_id=reference_id,
@@ -1112,7 +1114,7 @@ def alt_reference(reference: EafReference, cpras: Iterable[str]) -> EafReference
 
 
 def load_check_reference(
-    path: str | Path,
+    path: str | Path | EafReference,
     sites: Sequence[str],
     *,
     ancestry: str | None,
@@ -1120,11 +1122,13 @@ def load_check_reference(
 ) -> EafReference:
     """The reference EAFs a check compares ``sites`` with: by ALID, its A1 frequencies; by
     CPRA (``keys_are_cpras``, a 0.4.0 build's), each CPRA's ALT frequency
-    (`alt_reference`, spec §9.1)."""
-    if not keys_are_cpras:
-        return load_eaf_reference(path, sites, ancestry=ancestry)
-    alids = sorted({panel_view(cpra)[0] for cpra in sites})
-    return alt_reference(load_eaf_reference(path, alids, ancestry=ancestry), sites)
+    (`alt_reference`, spec §9.1). ``path`` is the reference, or one read already."""
+    alids = sorted({panel_view(cpra)[0] for cpra in sites}) if keys_are_cpras else sites
+    if isinstance(path, EafReference):
+        reference = replace(path, eaf={a: path.eaf[a] for a in alids if a in path.eaf})
+    else:
+        reference = load_eaf_reference(path, alids, ancestry=ancestry)
+    return alt_reference(reference, sites) if keys_are_cpras else reference
 
 
 def verify_eaf_orientation(

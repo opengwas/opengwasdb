@@ -113,6 +113,12 @@ class BesdSource:
         present: np.ndarray = self.alid != ""
         return present
 
+    @cached_property
+    def rsid(self) -> np.ndarray:
+        """Each row's SNP ID where it is an rsid, else blank; worked out once per file set,
+        as `has_canonical_variant` is, where a probe's read did it for each association."""
+        return np.array([s if s.startswith("rs") else "" for s in self.snp_id], dtype=object)
+
     def a1_frequencies(self) -> np.ndarray:
         """Each row's frequency of its canonical A1, the orientation ancestry reads."""
         return a1_frequencies(self.flipped, self.af)
@@ -410,7 +416,6 @@ class BesdProbeReader:
             z = np.where((se > 0) & np.isfinite(se), beta / se, np.nan)
         flipped = source.flipped[rows]
         z, eaf = swap(flipped, z, source.af[rows])
-        snp_ids = source.snp_id[rows].tolist()
         yield ReaderBatch(
             alid=source.alid[rows],
             source_row=rows,
@@ -420,7 +425,7 @@ class BesdProbeReader:
             eaf=eaf,
             imputation_score=np.full(len(rows), np.nan),
             imputation_status=np.full(len(rows), _UNDECLARED_SCORE, dtype=object),
-            rsid=np.array([s if s.startswith("rs") else "" for s in snp_ids], dtype=object),
+            rsid=source.rsid[rows],
             ref=source.a2[rows],
             alt=source.a1[rows],
             key_prefix="esi:",

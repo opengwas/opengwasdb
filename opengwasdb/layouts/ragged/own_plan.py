@@ -34,6 +34,7 @@ from opengwasdb.encoding.se import SideTableCost, fit_sums, packed_coefficients
 from opengwasdb.layouts.ragged.zarr_csr import RaggedCSRWriter
 from opengwasdb.store import arrays as store_arrays
 from opengwasdb.store_reader.encoding.plan import (
+    SE_EXCEPTION_BUDGET,
     SE_RANGE_CANDIDATES,
     EafMeasurements,
     EncodingMeasurements,
@@ -47,8 +48,8 @@ from opengwasdb.store_reader.layout import ASSOCIATION_SEQUENCE_CHUNK
 #: frequency's round trip, and the candidates' codes and masks.
 BAND_CELLS = 1 << 24
 _BYTES_PER_CELL = 160
-#: The exceptions a band returns, in cells per byte: a candidate too narrow for the data
-#: gives many, each a position, a value and an Analysis.
+#: The exceptions a band returns, in cells per byte: a candidate no whole Analysis of the band
+#: rules out has the exceptions budget's share, each a position, a value and an Analysis.
 _CELLS_PER_RESULT_BYTE = 4
 
 
@@ -99,6 +100,13 @@ class _Bands:
         step = max(BAND_CELLS // ASSOCIATION_SEQUENCE_CHUNK, 1) * ASSOCIATION_SEQUENCE_CHUNK
         total = self.csr.n_associations
         return [(lo, min(lo + step, total)) for lo in range(0, total, step)]
+
+    def whole_analyses(self, lo: int, hi: int, first: int, n: int) -> np.ndarray:
+        """Which of Analyses ``[first, first + n)`` have every cell in ``[lo, hi)``."""
+        whole: np.ndarray = (self.offsets[first : first + n] >= lo) & (
+            self.offsets[first + 1 : first + n + 1] <= hi
+        )
+        return whole
 
     def analyses(self) -> list[tuple[int, int]]:
         """Runs of whole Analyses, each about a band of cells, or one Analysis if larger."""
@@ -202,13 +210,16 @@ def _fit_run(shared: tuple[_Bands, AssociationCodec], run: tuple[int, int]) -> _
 
 
 class _BandCost(NamedTuple):
-    """One band's `float16` bytes, and each candidate's code bytes and exceptions."""
+    """One band's `float16` bytes, and each candidate's code bytes and exceptions. A
+    candidate one of its whole Analyses rules out has that Analysis's share in
+    ``ruled_out`` instead: its exceptions can be every cell, and nothing asks for them."""
 
     float_bytes: int
     first: int
     finite: np.ndarray
     code_bytes: dict[float, int]
     exceptions: dict[float, tuple[np.ndarray, np.ndarray, np.ndarray]]
+    ruled_out: dict[float, float]
 
 
 def _measure_band(
@@ -218,17 +229,24 @@ def _measure_band(
     lo, hi = band
     cells = _decoded(bands, codec, lo, hi)
     first = int(cells.analysis_index[0])
-    code_bytes, exceptions = {}, {}
+    finite = np.bincount(cells.analysis_index[np.isfinite(cells.se)] - first)
+    whole = bands.whole_analyses(lo, hi, first, len(finite)) & (finite > 0)
+    code_bytes, exceptions, ruled_out = {}, {}, {}
     for candidate in SE_RANGE_CANDIDATES:
         codes, exceptional = se_residual_codes(
             cells.se, cells.eaf, cells.analysis_index, coefficients, candidate / 127.0
         )
-        code_bytes[candidate] = _plane_bytes(codes)
         at = np.flatnonzero(exceptional)
+        counts = np.bincount(cells.analysis_index[at] - first, minlength=len(finite))
+        worst = float(np.max(counts[whole] / finite[whole], initial=0.0))
+        if worst > SE_EXCEPTION_BUDGET:
+            ruled_out[candidate] = worst
+            continue
+        code_bytes[candidate] = _plane_bytes(codes)
         exceptions[candidate] = (at + lo, cells.se[at], cells.analysis_index[at])
     return _BandCost(
-        _plane_bytes(StoreCodec(codec.plan).float16_se(cells.se)), first,
-        np.bincount(cells.analysis_index[np.isfinite(cells.se)] - first), code_bytes, exceptions,
+        _plane_bytes(StoreCodec(codec.plan).float16_se(cells.se)), first, finite, code_bytes,
+        exceptions, ruled_out,
     )
 
 
@@ -249,28 +267,33 @@ class _SeCost:
     finite: np.ndarray
     code_bytes: dict[float, int]
     tables: dict[float, SideTableCost]
+    ruled_out: dict[float, float]
 
     @classmethod
     def empty(cls, n_analyses: int) -> _SeCost:
         compressor = store_arrays.compressor()
         return cls(
             0, np.zeros(n_analyses, dtype=np.int64), dict.fromkeys(SE_RANGE_CANDIDATES, 0),
-            {c: SideTableCost(compressor, n_analyses) for c in SE_RANGE_CANDIDATES},
+            {c: SideTableCost(compressor, n_analyses) for c in SE_RANGE_CANDIDATES}, {},
         )
 
     def add(self, band: _BandCost) -> None:
         self.float_bytes += band.float_bytes
         self.finite[band.first : band.first + len(band.finite)] += band.finite
+        for candidate, share in band.ruled_out.items():
+            self.ruled_out[candidate] = max(share, self.ruled_out.get(candidate, 0.0))
+            self.tables.pop(candidate, None)
         for candidate, table in self.tables.items():
             self.code_bytes[candidate] += band.code_bytes[candidate]
             table.add(*band.exceptions[candidate])
 
     def measurements(self, coefficients: np.ndarray) -> SeMeasurements:
         """`fit_se`'s measurements: an Analysis's worst share of exceptions decides, never
-        a pooled one (issue #118)."""
+        a pooled one (issue #118). A candidate ruled out has a share over the budget, and
+        no bytes: it was not measured further."""
         model_bytes = packed_coefficients(store_arrays.compressor(), coefficients)
         carrying = self.finite > 0
-        fractions, sizes = {}, {}
+        fractions, sizes = dict(self.ruled_out), {}
         for candidate, table in self.tables.items():
             counts, table_bytes = table.finish()
             fractions[candidate] = float(

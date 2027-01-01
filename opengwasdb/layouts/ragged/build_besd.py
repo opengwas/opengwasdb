@@ -40,7 +40,11 @@ from opengwasdb.admission import (
 )
 from opengwasdb.admission.declared import declared_rules
 from opengwasdb.build.cpra_build import CpraBuild, CpraDeclarations, named_build
-from opengwasdb.build.eaf_orientation import EafOrientationReport, apply_orientation_evidence
+from opengwasdb.build.eaf_orientation import (
+    EafOrientationReport,
+    EafReference,
+    apply_orientation_evidence,
+)
 from opengwasdb.build.effect_consistency import (
     ConsistencySkip,
     apply_consistency_evidence,
@@ -697,11 +701,14 @@ def _unique_snp_ids(
     return snp_ids
 
 
-def verify_eaf(axis: _EsiAxis, request: BesdBuildRequest) -> EafOrientationReport | None:
+def verify_eaf(
+    axis: _EsiAxis, request: BesdBuildRequest, *, reference: EafReference | None = None
+) -> EafOrientationReport | None:
     """The one orientation check of the `.esi` frequencies, or `None` when not asked.
 
     Asked for and absent is a failure, not an empty plane: a build that requested
     the frequency and quietly stored none would look like a source without one.
+    ``reference`` is ``request.eaf_reference`` where the caller has read it already.
     """
     if not request.store_esi_eaf:
         return None
@@ -714,7 +721,7 @@ def verify_eaf(axis: _EsiAxis, request: BesdBuildRequest) -> EafOrientationRepor
         axis.variants,
         axis.esi_to_variant,
         axis.eaf_by_esi,
-        eaf_reference=request.eaf_reference,
+        eaf_reference=reference or request.eaf_reference,
         eaf_reference_ancestry=request.eaf_reference_ancestry,
         allow_unverified=request.allow_unverified_eaf,
         keys_are_cpras=request.cpra is not None,
