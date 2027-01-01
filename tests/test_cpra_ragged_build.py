@@ -564,7 +564,11 @@ def test_an_indel_spelt_elsewhere_in_its_repeat_shares_its_lift_collision(
         assembly="GRCh38", provenance={"fixture": "run"},
     )
     rows = [(("1", p, "A", "AA", "0.4"), (0.2, 0.1)) for p in (504, 1_004, 506)]
-    prefix = _file_set(tmp_path / "source", [*rows, (("1", 1_501, "G", "T", "0.7"), (0.3, 0.1))])
+    # 1:504 is spelt twice, and only the second spelling has an rsid: the ledger has both.
+    rows += [
+        (("1", 1_501, "G", "T", "0.7"), (0.3, 0.1)), (("1", 504, "AA", "A", "0.6"), (0.2, 0.1)),
+    ]
+    prefix = _file_set(tmp_path / "source", rows, ["local", "rs2", "rs3", "rs4", "rs777"])
     write_epi(prefix.with_suffix(".epi"), [{"chr": "1", "probe_id": "p1", "bp": 501}])
     store = tmp_path / "besd.opengwasdb"
     build_ragged_from_besd(
@@ -578,12 +582,12 @@ def test_an_indel_spelt_elsewhere_in_its_repeat_shares_its_lift_collision(
         ),
     )
     assert lift_collision_ledger(store)[1:] == [
-        "1:5503:CA:C\t1:504:A:AA\trs1", "1:5503:CA:C\t1:1004:A:AA\trs2",
+        "1:5503:CA:C\t1:504:A:AA\trs777", "1:5503:CA:C\t1:1004:A:AA\trs2",
     ]
     assert set(values(store)) == {"1:6001:T:G"}
-    assert dropped(store) == {"p1": {"lift_collision": 2, "off_axis": 1}}
+    assert dropped(store) == {"p1": {"lift_collision": 3, "off_axis": 1}}
     lift = json.loads((store / "manifest.json").read_text())["provenance"]["lift"]
-    assert (lift["n_collisions"], lift["n_collision_groups"]) == (3, 1)
+    assert (lift["n_collisions"], lift["n_collision_groups"]) == (4, 1)
 
 
 @pytest.mark.parametrize(("rows", "said"), [

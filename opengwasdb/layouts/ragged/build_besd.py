@@ -22,7 +22,7 @@ import csv
 import logging
 import math
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Container, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -894,26 +894,38 @@ class _EsiLiftCollisions(NamedTuple):
         targets = collisions
         if genome is not None and collisions:
             targets = _esi_collision_cpras(collisions, primary, genome)
+        dropped = frozenset(row for row, *site in rows if tuple(site) in collided)
+        spelt = _spellings(snps, declared, dropped)
         return cls(
             {key: row for key, row in primary.items() if key in placed},
-            frozenset(row for row, *site in rows if tuple(site) in collided),
-            LiftDrops.of(_as_spelt(targets, snps, declared), _esi_rsids(snps)),
+            dropped,
+            LiftDrops.of(_as_spelt(targets, spelt), _esi_rsids(snps, set(spelt.values()))),
             collisions,
             _indel_cpras(targets, declared),
         )
 
 
-def _as_spelt(
-    targets: LiftCollisions, snps: list[SnpRecord], declared: _Declared
-) -> LiftCollisions:
-    """``targets`` with each ``declared`` indel named as its first ESI row spells it, not
-    reference first (`_lift_key`): the ledger names a source's own spelling."""
-    if not declared:
-        return targets
-    spelt = {
+def _spellings(
+    snps: list[SnpRecord], declared: _Declared, dropped: frozenset[int]
+) -> dict[SourceKey, SourceKey]:
+    """Each ``dropped`` ``declared`` indel's lift key (`_lift_key`), and the same site as
+    its first ESI row spells it. Nothing is read where no such row was dropped."""
+    indels = {row for row in dropped if row in declared}
+    if not indels:
+        return {}
+    return {
         _lift_key(snp, declared): _lift_key(snp, {})
-        for snp in reversed(snps) if snp.row_idx in declared
+        for snp in reversed(snps) if snp.row_idx in indels
     }
+
+
+def _as_spelt(
+    targets: LiftCollisions, spelt: Mapping[SourceKey, SourceKey]
+) -> LiftCollisions:
+    """``targets`` with each site named as `_spellings` has it: the ledger names a
+    source's own spelling."""
+    if not spelt:
+        return targets
     return {to: tuple(spelt.get(key, key) for key in keys) for to, keys in targets.items()}
 
 
@@ -949,14 +961,23 @@ def _esi_collision_cpras(
     return {target: tuple(keys) for target, keys in targets.items()}
 
 
-def _esi_rsids(snps: list[SnpRecord]) -> Callable[[tuple[str, int, str, str]], str]:
+def _esi_rsids(
+    snps: list[SnpRecord], indels: Container[SourceKey] = ()
+) -> Callable[[SourceKey], str]:
     """Each source site's rsid, by its first ESI row's SNP ID; ``""`` where that is no
-    rsid or no row has the site."""
-    by_site: dict[tuple[str, int, str, str], str] = {}
+    rsid or no row has the site. One of ``indels`` is also looked up in the other allele
+    order, which the lift holds as the same site (`_lift_key`)."""
+    by_site: dict[SourceKey, str] = {}
     for snp in snps:
         if snp.a1 is not None and snp.a2 is not None and snp.snp_id.startswith("rs"):
             by_site.setdefault((snp.chromosome, snp.bp, snp.a1, snp.a2), snp.snp_id)
-    return lambda site: by_site.get(site, "")
+
+    def rsid_of(site: SourceKey) -> str:
+        chrom, bp, a1, a2 = site
+        other = by_site.get((chrom, bp, a2, a1), "") if site in indels else ""
+        return by_site.get(site, other)
+
+    return rsid_of
 
 
 def _lift_key(snp: SnpRecord, declared: _Declared) -> SourceKey:
