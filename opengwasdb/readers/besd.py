@@ -235,7 +235,7 @@ class _EsiColumns:
             )
         self.alid.append(alid)
         self.flipped.append(flipped)
-        self.palindromic.append(is_palindromic(*trim_alleles(bp, a1, a2)[1:]))
+        self.palindromic.append(is_palindromic(*_trimmed(bp, a1, a2)[1:]))
         af = parse_af(freq)
         self.af.append(math.nan if af is None else af)
         self.made_absent.append(af is None and freq is not None)
@@ -299,11 +299,16 @@ def _lifted(
     """`_oriented` on the reference build. An SNV spelt in more than one base (``TTT``/``CTT``)
     is lifted as the SNV it is; a substitution of several bases names none, because one
     position's lift does not place it."""
-    bp, a1, a2 = trim_alleles(bp, a1, a2)
-    if len(a1) > 1 or len(a2) > 1:
+    at, a1, a2 = _trimmed(bp, a1, a2)
+    if bp <= 0 or len(a1) > 1 or len(a2) > 1:
         return "", False
-    orientation = oriented_variant(liftover, chrom, str(bp), a1, a2, other_is_reference=False)
+    orientation = oriented_variant(liftover, chrom, str(at), a1, a2, other_is_reference=False)
     return ("", False) if orientation is None else (orientation.variant.alid, orientation.flipped)
+
+
+def _trimmed(bp: int, a1: str, a2: str) -> tuple[int, str, str]:
+    """The pair without the bases its alleles share, in either case, and where it then starts."""
+    return trim_alleles(bp, a1.upper(), a2.upper())
 
 
 def _probe_rows(epi: Path) -> dict[str, int]:

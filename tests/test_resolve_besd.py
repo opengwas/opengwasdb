@@ -31,6 +31,8 @@ from besd_fixtures import (
 import opengwasdb.build.resolve_manifest as resolve_manifest_module
 from opengwasdb.build.resolve_manifest import resolve_analyses_manifest
 from opengwasdb.layouts.ragged.besd_reader import BESDReader, read_besd_probe
+from opengwasdb.readers.besd import load_besd_source
+from opengwasdb.readers.gwas_vcf import load_liftover
 
 N_SITES = 60
 STUDY_N = 20_000
@@ -245,6 +247,23 @@ def test_each_besd_probe_gets_ancestry_orientation_and_phenotype_sd(
         assert estimate["sd"] == pytest.approx(expected_sd, rel=1e-5)
         assert record["phenotype_sd"]["n_estimate_inputs"] == 30
         assert record["diagnostics"]["rows_read"] == 30
+
+
+def test_a_lifted_esi_row_names_the_snv_it_spells_or_nothing(tmp_path: Path) -> None:
+    """Shared bases are trimmed in either case, and a palindrome is judged without them."""
+    prefix = tmp_path / "spelt"
+    write_esi(prefix.with_suffix(".esi"), [
+        {"chr": "2", "snp_id": f"rs{i}", "bp": bp, "a1": a1, "a2": a2, "freq": 0.2}
+        for i, (bp, a1, a2) in enumerate([
+            (100, "tA", "TG"), (100, "TA", "TT"), (100, "AA", "GC"), (0, "TA", "TG"), (101, "A", "G"),
+        ])
+    ])
+    write_epi(prefix.with_suffix(".epi"), [{"chr": "2", "probe_id": _P1, "bp": 100}])
+    source = load_besd_source(
+        prefix, liftover=load_liftover("hg19", "hg38", str(_write_chain(tmp_path / "lift.chain")))
+    )
+    assert source.alid.tolist() == ["2:1101:A:G", "2:1101:A:T", "", "", "2:1101:A:G"]
+    assert source.palindromic.tolist() == [False, True, False, False, False]
 
 
 # ── Seam 2: no frequencies is a controlled failure ───────────────────────────

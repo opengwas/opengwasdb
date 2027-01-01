@@ -120,7 +120,8 @@ def measure_besd_source(
     if source.n_frequencies == 0:
         return BesdMeasurement(measurement_id, error=(
             f"BESD source {prefix}.esi reports no usable allele frequency on any of its "
-            f"{source.n_rows} rows (no frequency column, or NA throughout): ancestry and "
+            f"{source.n_rows} rows (no frequency column, NA throughout, or none at a site the "
+            f"reference build places): ancestry and "
             f"allele orientation cannot be measured, and no frequency is substituted"
         ))
     ancestry = measure_source_ancestry(

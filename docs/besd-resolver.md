@@ -80,7 +80,7 @@ passes or not (stores ADR 0036). When the file set's measurement itself failed,
   `source_provided` or case-control probe needs no N.
 - **A file set that cannot be read or aligned**: a missing member, a malformed
   `.esi`/`.epi` row (`BESDMetadataError`), a repeated probe ID, an unsupported
-  build pair, or an indel under a lift. Every probe in it fails with the reason.
+  build pair, or an ambiguous mapping under a lift. Every probe in it fails with the reason.
 - **A probe the `.epi` does not list**, corrupt column offsets for it (a
   negative start, or an SE block before the beta block), or a `.besd` slice
   past the end of the file or naming a row past the end of the `.esi`. That
