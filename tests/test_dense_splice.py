@@ -325,11 +325,13 @@ def test_a_dense_release_s_tiers_take_their_kept_rows_ses_from_the_source(
     is carried is `test_splice_release`'s to prove, on a fixture that holds hits."""
     from opengwasdb.splice import release
 
-    carried: list[tuple[Path, list[int], Any]] = []
+    carried: list[tuple[Path, Path, list[int], Any]] = []
     monkeypatch.setattr(release, "_carry_tier_se", lambda source, staged, kept, row_map:
-                        carried.append((source.path, kept.tolist(), row_map)))
+                        carried.append((source.path, staged.path, kept.tolist(), row_map)))
     _splice(world, world.root / "spliced", "--drop", SOURCE_IDS[0], *_record(world))
-    assert carried == [(world.source, [1, 2], None)]
+    [(source, staged, kept, row_map)] = carried
+    assert (source, kept, row_map) == (world.source, [1, 2], None)
+    assert staged.name.startswith(".spliced.tmp."), "the release being written"
 
 
 def test_a_drop_removes_columns_and_never_a_row(

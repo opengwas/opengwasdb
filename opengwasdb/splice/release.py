@@ -2884,25 +2884,29 @@ def _carry_tier_se(source: OpenGWASDBStore, staged: OpenGWASDBStore, kept: np.nd
     theirs, mine = index_group(source_root), index_group(root)
     for key in sorted(set(theirs) & set(mine)):
         old, new = theirs[key], mine[key]
-        held = np.asarray(old["analysis_index"][:])
-        after = np.asarray(new["analysis_index"][:])
-        end = int(np.searchsorted(after, len(kept)))  # an add's Analyses come after the kept
-        rows = np.flatnonzero(np.isin(held, kept))
-        variants = np.asarray(old["variant_index"][:])[rows]
-        now = np.asarray(new["se"][:])
-        was = np.asarray(old["se"][:])[rows]
-        if not (
-            np.array_equal(np.searchsorted(kept, held[rows]), after[:end])
-            and np.array_equal(variants if row_map is None else row_map[variants],
-                               np.asarray(new["variant_index"][:end]))
-            and np.array_equal(np.asarray(old["z"][:])[rows], np.asarray(new["z"][:end]))
-            and np.isclose(now[:end], was, rtol=_TIER_SE_RTOL, atol=0.0, equal_nan=True).all()
-        ):
+        end = int(np.searchsorted(new["analysis_index"][:], len(kept)))  # an add's come after
+        rows = np.flatnonzero(np.isin(old["analysis_index"][:], kept))
+        now, was = np.asarray(new["se"][:]), np.asarray(old["se"][:])[rows]
+        if not (_same_hits(old, rows, new, end, kept, row_map) and np.isclose(
+                now[:end], was, rtol=_TIER_SE_RTOL, atol=0.0, equal_nan=True).all()):
             log.warning("%s: Top-Hit tier %s, rebuilt from its planes, does not hold SOURCE's "
                         "hits for the kept Analyses, so its SEs stand as rebuilt", staged.path, key)
         elif was.tobytes() != now[:end].tobytes():
             now[:end] = was
             new["se"][:] = now
+
+
+def _same_hits(old: Any, rows: np.ndarray, new: Any, end: int, kept: np.ndarray,
+               row_map: np.ndarray | None) -> bool:
+    """Whether SOURCE's tier ``rows`` and the rebuilt tier's first ``end`` are one list of
+    hits: each the same kept Analysis, the same variant and the same `z`."""
+    variants = np.asarray(old["variant_index"][:])[rows]
+    if row_map is not None and variants.max(initial=0) >= len(row_map):
+        return False  # a damaged tier, `validate`'s to name
+    wanted = {"analysis_index": np.searchsorted(kept, np.asarray(old["analysis_index"][:])[rows]),
+              "variant_index": variants if row_map is None else row_map[variants],
+              "z": np.asarray(old["z"][:])[rows]}
+    return all(np.array_equal(values, new[name][:end]) for name, values in wanted.items())
 
 
 def _rebuild_subsets(
