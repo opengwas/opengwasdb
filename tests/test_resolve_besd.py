@@ -213,6 +213,9 @@ def test_each_besd_probe_gets_ancestry_orientation_and_phenotype_sd(
 ) -> None:
     lifted = build == "GRCh37"
     prefix = _two_probe_file(tmp_path, offset=LIFT_OFFSET if lifted else 0)
+    # One SNV spelt in three bases, as BrainMeta's .esi has: it refuses no Analysis.
+    with open(f"{prefix}.esi", "a", encoding="utf-8") as esi:
+        esi.write("2\trs_padded\t0\t200000\tTTT\tCTT\t0.03\n")
     manifest = _write_manifest(tmp_path / "analyses.tsv", [
         _besd_row("eqtl_p1", prefix, _P1, build=build),
         _besd_row("eqtl_p2", prefix, _P2, build=build),

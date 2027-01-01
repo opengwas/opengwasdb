@@ -280,8 +280,12 @@ def _oriented(
     is, by `oriented_alid`; lifted, by `oriented_variant` on the reference build.
     An indel whose reference is known (``a1_is_reference``) is spelt reference first,
     so its `a1` is A1 where it is the reference.
+    Lifted, a pair spelt in more than one base (``TTT``/``CTT``) names none: one position's
+    lift does not place it, and the SNV reference sites a lift is for never hold it.
     """
     if liftover is not None:
+        if len(a1) > 1 or len(a2) > 1:
+            return "", False
         orientation = oriented_variant(liftover, chrom, str(bp), a1, a2, other_is_reference=False)
         return ("", False) if orientation is None else (
             orientation.variant.alid, orientation.flipped
