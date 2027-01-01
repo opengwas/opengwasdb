@@ -72,7 +72,8 @@ passes or not (stores ADR 0036). When the file set's measurement itself failed,
 
 - **No frequencies.** A `.esi` with no usable frequency on any row — no seventh
   column, or `NA` throughout — fails every probe in its file set. A file whose
-  frequencies are partly `NA` is measured from the rows that have one.
+  frequencies are partly `NA` is measured from the rows that have one, and under a
+  lift only from those the reference build places: a file with none of those fails too.
 - **No sample size.** A probe whose `original_sd_method` estimates an SD
   (`estimated_from_*`, on a quantitative scale) and whose row has no usable
   `sample_size`. BESD records no per-variant N, so nothing can stand in for it.

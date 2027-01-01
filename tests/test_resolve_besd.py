@@ -255,7 +255,8 @@ def test_a_lifted_esi_row_names_the_snv_it_spells_or_nothing(tmp_path: Path) -> 
     write_esi(prefix.with_suffix(".esi"), [
         {"chr": "2", "snp_id": f"rs{i}", "bp": bp, "a1": a1, "a2": a2, "freq": 0.2}
         for i, (bp, a1, a2) in enumerate([
-            (100, "tA", "TG"), (100, "TA", "TT"), (100, "AA", "GC"), (0, "TA", "TG"), (101, "A", "G"),
+            (100, "tA", "TG"), (100, "TA", "TT"), (100, "AA", "GC"), (0, "TA", "TG"),
+            (101, "A", "G"),
         ])
     ])
     write_epi(prefix.with_suffix(".epi"), [{"chr": "2", "probe_id": _P1, "bp": 100}])
