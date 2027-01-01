@@ -48,12 +48,13 @@ Where each decision comes from:
   (Gibran Hemani, `explodecomputer`, answering "Yes" to the question put with the
   measurements below; opengwas/opengwasdb-stores#647): **the 2% exception budget counts
   observed SEs alone.** The 1% error budget still covers every cell. A release an earlier
-  engine wrote with `--defer-proof` is held to this rule when `--prove-only` runs: one it
-  refuses is spliced again. OGS-00009's first
-  Increment showed why: 129 of its 1,126 Analyses were refused, and 99.9% of their
-  155,966,290 exceptions were imputed cells the panel predicts poorly (99% of the
-  Increment's imputed exceptions have a stored `r2_pred` code of 87 or less, of 255), whose
-  SEs are rightly large. No Analysis had over 0.016% among its observed SEs. A build has no
+  engine wrote with `--defer-proof` is held to this rule when `--prove-only` runs, so one
+  with an added Analysis over it is refused until that Analysis is mended or left out.
+  OGS-00009's first Increment showed why. The splice refused 129 of its 1,126 Analyses, for
+  155,966,290 exceptions. An offline count over the same cells, coded against the
+  Increment's own EAF, put 99.9% of them in imputed cells the panel predicts poorly (99% of
+  the Increment's imputed exceptions have a stored `r2_pred` code of 87 or less, of 255),
+  whose SEs are rightly large, and found no Analysis over 0.016% among its observed SEs. A build has no
   imputed cell and a completion records them and never refuses (#301), so the release
   itself held 456 of its 2,514 Analyses over the same limit, up to 12.1%. An exception is
   held exactly: the budget is about space, here at most 1.9 GB before compression on a

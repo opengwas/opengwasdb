@@ -2042,9 +2042,9 @@ for an Analysis is its share over all of its cells, wherever they live. Hybrid
 components share one decision, and each must save bytes on its own.
 
 A build holds observed cells alone, so its share is of observed cells. An
-Analysis that a splice adds is held to the same share, of its observed cells
-over its observed SEs: its imputed cells count in neither (ADR 0112 §5, ruling
-10 as amended). Their exceptions are recorded, not refused, as below.
+Analysis that a splice adds is held to the same share: the exact exceptions
+among its observed SEs, over its observed SEs. Its imputed cells count in
+neither (ADR 0112 §5, ruling 10 as amended). Their exceptions are recorded, not refused, as below.
 
 **Reference Completion keeps its source's SE model** (ADR 0078, issue #301).
 A completed release declares its source's `kind` and `residual_range` (ADR

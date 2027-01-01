@@ -18,11 +18,13 @@ from __future__ import annotations
 
 import json
 from contextlib import closing
+from functools import cache
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
+import zarr
 from clump_stores import LD_STORE
 from splice_increments import analysis_answer, build_increment, increment_rows
 from splice_releases import (
@@ -238,8 +240,6 @@ def _planted(spliced: Path, tmp_path: Path, component: str, step: int) -> Path:
     moved `step` codes: past the half step whenever `step` is non-zero."""
     import shutil
 
-    import zarr
-
     from opengwasdb.store_reader.encoding.plan import SE_CODE_MAX
 
     copy = Path(shutil.copytree(spliced, tmp_path / spliced.name))
@@ -408,14 +408,20 @@ def test_the_exception_budget_counts_observed_ses_alone(
     assert entry["se_observed_exceptions"] == 30 - imputed_exceptions
 
 
+@cache
+def _block() -> tuple[str, ...]:
+    """The LD panel block's ALIDs, its many-pair LD built once."""
+    from clump_stores import _block_ld
+
+    return tuple(_block_ld()[0])
+
+
 def _raised_in_block(analysis_id: str, eaf: float, row: Any) -> float:
     """An SE that rises with `2f(1 - f)`, 1.55 times over in the LD panel block: within the
     release's range (0.5 in the log) of the Analysis's fit. The block's imputed SEs take its
     scale but fall with `2f(1 - f)`, which puts them just beyond it."""
-    from clump_stores import _block_ld
-
     het = 2.0 * eaf * (1.0 - eaf)
-    return round(0.5 * het**2 * (1.55 if row.alid in _block_ld()[0] else 1.0), 6)
+    return round(0.5 * het**2 * (1.55 if row.alid in _block() else 1.0), 6)
 
 
 def test_an_add_whose_imputed_ses_alone_exceed_the_budget_publishes_them_exactly(
@@ -424,11 +430,9 @@ def test_an_add_whose_imputed_ses_alone_exceed_the_budget_publishes_them_exactly
     """More than the budget of the added Analysis's SEs are exact exceptions, none of them
     observed: the splice publishes and validates, records both counts as the Increment's
     mask gives them, and holds every exception as the Increment's exact SE, bit for bit."""
-    from clump_stores import _block_ld
-
     from opengwasdb.store_reader.encoding import plan
 
-    left_out = set(_block_ld()[0][1::4])
+    left_out = set(_block()[1::4])
     rows = [r for r in increment_rows()["f"] if r.alid not in left_out]
     increment = build_increment(tmp_path / "i", seed, {"f": rows}, se=_raised_in_block)
     # The panel imputes 3 cells beside the 1,063 observed, so the budget is lowered to suit.
@@ -448,14 +452,30 @@ def test_an_add_whose_imputed_ses_alone_exceed_the_budget_publishes_them_exactly
     assert all(stored.tobytes() == exact.tobytes() for stored, exact in pairs["dense"])
 
 
-def test_a_mask_value_that_is_neither_observed_nor_imputed_is_refused() -> None:
-    """It would count as observed, and dilute one exception among 49 to within the budget."""
-    from opengwasdb.splice.add import AddRefused
-    from opengwasdb.splice.se import _refuse_flags
+@pytest.mark.parametrize(("name", "value"), [("imputed", 2), ("imputed", -1), ("r2_pred", 0)])
+def test_a_mask_value_the_format_forbids_is_a_fault(name: str, value: int) -> None:
+    from opengwasdb.splice.add import _mask_fault
 
-    _refuse_flags(np.array([[0, 1]], dtype=np.uint8))
-    with pytest.raises(AddRefused, match="imputed mask holds 2"):
-        _refuse_flags(np.array([[0, 2]], dtype=np.uint8))
+    good = [1, 255] if name == "r2_pred" else [0, 1]
+    assert _mask_fault(name, np.array([good], dtype=np.int16)) is None
+    assert f"{name} holds {value} at 1 cell" in str(
+        _mask_fault(name, np.array([[*good, value]], dtype=np.int16)))
+
+
+def test_a_plan_refuses_an_increment_whose_mask_holds_neither_0_nor_1(
+    seed: Path, imputing: dict[str, Path], tmp_path: Path
+) -> None:
+    """A 2 would count as observed, and dilute one exception among 49 to within the budget."""
+    import shutil
+
+    from opengwasdb.splice.release import plan_splice
+
+    copy = Path(shutil.copytree(imputing["increment"], tmp_path / "i.opengwasdb"))
+    mask = zarr.open_group(str(copy / "dense" / "data.zarr"), mode="r+")["imputed"]
+    assert set(np.unique(mask[:])) == {0, 1}
+    mask[0, 0] = 2
+    with pytest.raises(SpliceError, match="imputed holds 2 at 1 cell"):
+        plan_splice(seed, add=copy, drop=[])
 
 
 def test_a_nan_relative_error_fails_its_gate() -> None:
@@ -693,8 +713,6 @@ def _failed(release: Path) -> frozenset[str]:
 def _with_exact(release: Path, directory: Path, edit: Any) -> Path:
     """A copy of `release` with `edit(dense_group, ragged_group)` applied to its arrays."""
     import shutil
-
-    import zarr
 
     copy = Path(shutil.copytree(release, directory / release.name))
     edit(zarr.open_group(str(copy / "dense" / "data.zarr"), mode="r+"),
