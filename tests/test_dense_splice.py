@@ -230,6 +230,19 @@ def _source_without_quality(world: World, *columns: str) -> None:
         **held, "source_fingerprint": release_fingerprint(world.source)})
 
 
+def _audit_columns_first(store: Path) -> None:
+    """The same table with its columns turned round, so only their names place a value."""
+    with sqlite3.connect(store / "index.sqlite") as db:
+        [(sql,)] = db.execute("SELECT sql FROM sqlite_master WHERE name='completion_quality'")
+        body, key = sql[sql.index("(") + 1:].split("PRIMARY KEY")
+        columns = [part.strip() for part in body.split(",") if part.strip()][::-1]
+        names = ", ".join(column.split()[0] for column in columns)
+        db.execute("ALTER TABLE completion_quality RENAME TO held")
+        db.execute(f"CREATE TABLE completion_quality ({', '.join(columns)}, PRIMARY KEY{key}")
+        db.execute(f"INSERT INTO completion_quality SELECT {names} FROM held")
+        db.execute("DROP TABLE held")
+
+
 def _quality(store: Path) -> list[dict[str, Any]]:
     with sqlite3.connect(store / "index.sqlite") as db:
         db.row_factory = sqlite3.Row
@@ -247,6 +260,7 @@ def test_a_source_completed_before_the_audit_columns_takes_an_increment_that_has
     assert increment and all(row["r2_pred_scoring"] == "exact" for row in increment
                              if row["n_imputed"]), "fixture: scored rows"
     _source_without_quality(world, *audit)
+    _audit_columns_first(world.increment)
     out = world.root / "spliced"
     assert _splice(world, out, "--add", str(world.increment))["validate"]["ok"]
     assert "n_observed and r2_pred_scoring" in caplog.text
@@ -273,8 +287,12 @@ def _rebuilt_quality(store: Path, old: str, new: str) -> None:
     ("increment", lambda s: _rebuilt_quality(s, "REAL,", "REAL NOT NULL,"), "pearson_r"),
     ("increment", lambda s: _rebuilt_quality(
         s, "REAL,", "REAL, doubled INTEGER GENERATED ALWAYS AS (n_imputed * 2),"), "generated"),
-    ("both", lambda s: sqlite3.connect(s / "index.sqlite", isolation_level=None).execute(
-        "DROP TABLE completion_quality"), "holds no completion_quality"),
+    ("increment", lambda s: _rebuilt_quality(s, "REAL,", "REAL, other TEXT,"), "other"),
+    ("source", lambda s: _rebuilt_quality(
+        s, "pearson_r      REAL,", "pearson_r REAL CHECK (analysis_index < 3),"), "CHECK"),
+    *((side, lambda s: sqlite3.connect(s / "index.sqlite", isolation_level=None).execute(
+        "DROP TABLE completion_quality"), "holds no completion_quality")
+      for side in ("source", "increment")),
 ])
 def test_a_quality_table_the_splice_could_not_write_is_refused_before_a_plane_is_read(
     world: World, side: str, break_it: Callable[[Path], object], said: str,

@@ -2404,17 +2404,17 @@ def _splice_quality(plan: SplicePlan, staged: Path) -> None:
 
 def _quality_table(grid: Path) -> dict[str, tuple[Any, ...]]:
     """A grid's `completion_quality` columns and their definitions, in its rows' order;
-    refused where no completion writes such a table: none at all, a hidden or generated
-    column, or one audit column without the other (spec §12.2)."""
+    refused where no completion writes such a table: none at all, a CHECK, a hidden or
+    generated column, or one audit column without the other (spec §12.2)."""
     from opengwasdb.index.release_index import ReleaseIndex
 
     with ReleaseIndex(grid) as index:
-        columns = index.completion_quality_definitions()
+        columns, checked = index.completion_quality_definitions(), index.completion_quality_checks()
     if not columns:
         raise _no_quality_table(grid)
-    if any(definition[-1] for definition in columns.values()):
-        raise SpliceError(f"{grid / INDEX_FILENAME}: completion_quality has a hidden or "
-                          "generated column, which no completion writes")
+    if checked or any(definition[-1] for definition in columns.values()):
+        raise SpliceError(f"{grid / INDEX_FILENAME}: completion_quality has a CHECK, or a "
+                          "hidden or generated column, which no completion writes")
     if len(_AUDIT_COLUMNS & set(columns)) == 1:
         raise SpliceError(f"{grid / INDEX_FILENAME}: completion_quality holds one of "
                           f"{N_OBSERVED} and {R2_PRED_SCORING} without the other (spec §12.2)")

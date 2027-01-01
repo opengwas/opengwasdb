@@ -97,6 +97,13 @@ class ReleaseIndex:
             for row in self._connection.execute("PRAGMA table_xinfo(completion_quality)")
         }
 
+    def completion_quality_checks(self) -> bool:
+        """Whether `completion_quality` carries a CHECK, which no column definition shows."""
+        found = self._connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='completion_quality' "
+            "AND sql LIKE '%CHECK%'").fetchone()
+        return found is not None
+
     def completion_quality_rows_outside(self, n_analyses: int) -> int:
         """How many `completion_quality` rows name an Analysis outside ``[0, n_analyses)``."""
         count: int = self._connection.execute(
