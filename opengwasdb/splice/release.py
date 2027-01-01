@@ -54,6 +54,7 @@ no surgery.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sys
 import time
@@ -92,6 +93,7 @@ from opengwasdb.clumps import (
     open_ld_stores,
 )
 from opengwasdb.completion.ancestry_filter import imputes_every_analysis
+from opengwasdb.completion.schema import N_OBSERVED, R2_PRED_SCORING
 from opengwasdb.encoding.codec import StoreCodec, write_exact_table
 from opengwasdb.layouts.dense.indexed_subsets import (
     VariantList,
@@ -214,6 +216,8 @@ from opengwasdb.store_reader.manifest import StoreManifest, release_spaces
 from opengwasdb.store_reader.release import release_arrays
 from opengwasdb.variants.legacy_table import open_legacy_variant_table
 from opengwasdb.version import __version__
+
+log = logging.getLogger(__name__)
 
 #: The base `format_version` splice supports (ADR 0112 §9, §11).
 SPLICE_FORMAT_VERSION = ALID_SIDECAR_FORMAT_VERSION
@@ -757,7 +761,9 @@ def _finished(
     """The plan with an add's SE fits and its provenance join, once each input still holds
     the manifests the splice first read (`InputManifests.require_unchanged`): one amended
     while the splice planned is refused here, before anything is staged (#597)."""
-    plan = plan if plan.add is None else _with_added_cells(plan, n_workers)
+    if plan.add is not None:
+        _quality_joined(plan, _quality_columns(plan.grid(plan.add.path)))  # before hours of work
+        plan = _with_added_cells(plan, n_workers)
     plan = replace(plan, provenance=_planned_provenance(plan, source_rows))
     _require_inputs_as_read(plan)
     return plan
@@ -2372,13 +2378,15 @@ def _splice_quality(plan: SplicePlan, staged: Path) -> None:
     """Write the staged release's `index.sqlite`: the source's `completion_quality`, read
     through the Store Reader, with the dropped rows removed and the kept renumbered (§4),
     by the rewrite's writer (`write_completion_quality`). The copy left the file out.
-    A row is a block's attempts (#362), so no count is restated from the rows."""
+    A row is a block's attempts (#362), so no count is restated from the rows. The table keeps
+    SOURCE's columns, and an add's rows give theirs (`_quality_joined`)."""
     schema, rows = _quality_rows(plan.grid(plan.source))
     added_rows: list[tuple[Any, ...]] = []
     if plan.add is not None:
-        added_schema, added_rows = _quality_rows(plan.grid(plan.add.path))
-        if added_schema != schema:
-            raise SpliceError(f"{plan.add.path}: its completion_quality schema is not SOURCE's")
+        grid = plan.grid(plan.add.path)
+        held = _quality_columns(grid)
+        at = [held.index(name) for name in _quality_joined(plan, held)]
+        added_rows = [tuple(row[i] for i in at) for row in _quality_rows(grid)[1]]
     mapped = plan.analysis_map.old_to_new
 
     def renumber(columns: list[str], rows: list[tuple[Any, ...]]) -> list[tuple[Any, ...]]:
@@ -2389,6 +2397,32 @@ def _splice_quality(plan: SplicePlan, staged: Path) -> None:
                        for row in added_rows]
 
     write_completion_quality(plan.grid(staged) / INDEX_FILENAME, schema, rows, edit=renumber)
+
+
+def _quality_columns(grid: Path) -> list[str]:
+    """The columns of a grid's `completion_quality`, in its rows' order."""
+    from opengwasdb.index.release_index import ReleaseIndex
+
+    with ReleaseIndex(grid) as index:
+        return index.completion_quality_order()
+
+
+def _quality_joined(plan: SplicePlan, added: Sequence[str]) -> list[str]:
+    """SOURCE's `completion_quality` columns, which the spliced table keeps and the ``added``
+    rows must give. A SOURCE completed before #587 has neither audit column, and the added
+    rows' are left out with a warning: no value would be true of its own rows, and a table
+    holds both for every row or neither (spec §12.2). Any other difference is refused."""
+    held = _quality_columns(plan.grid(plan.source))
+    extra, missing = set(added) - set(held), set(held) - set(added)
+    if missing or extra not in (set(), {N_OBSERVED, R2_PRED_SCORING}):
+        raise SpliceError(
+            f"{plan.grid(plan.source)}: its completion_quality lacks the Increment's "
+            f"{sorted(extra)} and holds {sorted(missing)}, which the Increment's does not: "
+            "the rows of one cannot stand in the other's table (ADR 0112 §4)")
+    if extra:
+        log.warning("SOURCE was completed before completion_quality recorded %s, so the added "
+                    "Analyses' are left out of the spliced table", " and ".join(sorted(extra)))
+    return held
 
 
 def _quality_rows(grid: Path) -> tuple[list[str], list[tuple[Any, ...]]]:

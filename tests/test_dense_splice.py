@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import sqlite3
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -212,6 +213,66 @@ def test_the_completion_record_beside_the_store_is_the_spliced_release_s_no_long
     assert report["validate"]["ok"]
     assert int((_planes(out)["r2_pred"] != R2_NONE).sum()) != held, "fixture: the totals differ"
     assert judged(out, held) == [Severity.SKIP]
+
+
+def _without_quality(store: Path, *columns: str) -> None:
+    """`completion_quality` as a completion before #587 wrote it: without `columns`."""
+    with sqlite3.connect(store / "index.sqlite") as db:
+        for column in columns:
+            db.execute(f"ALTER TABLE completion_quality DROP COLUMN {column}")
+
+
+def _source_without_quality(world: World, *columns: str) -> None:
+    """SOURCE completed before those columns, and the Increment built on it as it then is."""
+    _without_quality(world.source, *columns)
+    held = provenance(world.increment)["increment_source"]
+    set_provenance(world.increment, increment_source={
+        **held, "source_fingerprint": release_fingerprint(world.source)})
+
+
+def _quality(store: Path) -> list[dict[str, Any]]:
+    with sqlite3.connect(store / "index.sqlite") as db:
+        db.row_factory = sqlite3.Row
+        return [dict(row) for row in db.execute(
+            "SELECT * FROM completion_quality ORDER BY analysis_index, block_id")]
+
+
+def test_a_source_completed_before_the_audit_columns_takes_an_increment_that_has_them(
+    world: World, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """OGS-00009's splice (opengwasdb-stores#647): the spliced table keeps SOURCE's columns,
+    each added row is the Increment's less its two audit columns, and the release validates."""
+    audit = ("n_observed", "r2_pred_scoring")
+    increment = _quality(world.increment)
+    assert increment and all(row["r2_pred_scoring"] == "exact" for row in increment
+                             if row["n_imputed"]), "fixture: scored rows"
+    _source_without_quality(world, *audit)
+    out = world.root / "spliced"
+    assert _splice(world, out, "--add", str(world.increment))["validate"]["ok"]
+    assert "n_observed and r2_pred_scoring" in caplog.text
+    n = len(SOURCE_IDS)
+    assert _quality(out) == _quality(world.source) + [
+        {k: v + n if k == "analysis_index" else v for k, v in row.items() if k not in audit}
+        for row in increment]
+
+
+@pytest.mark.parametrize("columns", [("n_observed",), ("n_observed", "r2_pred_scoring")])
+def test_a_quality_table_the_source_s_cannot_hold_is_refused_by_the_plan(
+    world: World, columns: tuple[str, ...], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One audit column without the other, or an Increment that has neither: refused before the
+    plan reads a plane, never after the surgery."""
+    from opengwasdb.splice import release
+
+    if len(columns) == 1:
+        _source_without_quality(world, *columns)
+    else:
+        _without_quality(world.increment, *columns)
+    monkeypatch.setattr(
+        release, "_with_added_cells", lambda *_args: pytest.fail("a plane was read"))
+    out = world.root / "spliced"
+    assert "completion_quality" in refused(*_args(world, out, "--add", str(world.increment)))
+    assert not out.exists()
 
 
 def test_a_drop_removes_columns_and_never_a_row(

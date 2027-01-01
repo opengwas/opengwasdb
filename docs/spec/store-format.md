@@ -3682,7 +3682,8 @@ was (fewer than four tags, a fit that failed its gate, or nothing to fill). A ro
 imputed cells and no method, a method no completion writes, a scored row with no
 observed tag, a negative `n_observed`, or one audit column without the other is refused
 (§20.0 `completion.quality_table`). A table written before #587 has neither column and
-is read as it is: those releases record no audit.
+is read as it is: those releases record no audit, and a splice into one leaves the added
+rows' audit columns out, with a warning.
 
 A Hybrid's
 crossover takes each cell it overwrites off the totals and the manifest's counts once,

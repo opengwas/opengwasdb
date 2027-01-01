@@ -88,6 +88,14 @@ class ReleaseIndex:
             for row in self._connection.execute("PRAGMA table_info(completion_quality)").fetchall()
         }
 
+    def completion_quality_order(self) -> list[str]:
+        """The columns `completion_quality` has, in the order `completion_quality_copy`'s rows
+        hold them; empty when there is no such table."""
+        return [
+            str(row[1])
+            for row in self._connection.execute("PRAGMA table_info(completion_quality)")
+        ]
+
     def completion_quality_rows_outside(self, n_analyses: int) -> int:
         """How many `completion_quality` rows name an Analysis outside ``[0, n_analyses)``."""
         count: int = self._connection.execute(
