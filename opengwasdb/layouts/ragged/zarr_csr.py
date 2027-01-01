@@ -294,10 +294,15 @@ _SPILLED_OUT_OF_RANGE = "se_out_of_range.npy"
 _SPILL_BAND_CELLS = 1 << 24
 
 
+def _spilled_dtype(name: str) -> np.dtype:
+    """What the plane ``name`` is held and spilled as: each plane's cells are 4 bytes."""
+    return np.dtype(np.int32 if name == "variant_index" else np.float32)
+
+
 def mapped_plane(directory: Path, name: str, total: int, *, writable: bool = False) -> np.ndarray:
     """The plane ``name`` `RaggedCSRWriter.spill` wrote to ``directory``, mapped; refused
-    unless it holds ``total`` cells. Each plane's cells are 4 bytes."""
-    dtype = np.dtype(np.int32 if name == "variant_index" else np.float32)
+    unless it holds ``total`` cells."""
+    dtype = _spilled_dtype(name)
     path = directory / f"{name}.bin"
     if path.stat().st_size != total * dtype.itemsize:
         raise ValueError(f"{path}: {path.stat().st_size} bytes, not {total} cells of {dtype}")
@@ -723,6 +728,8 @@ class RaggedCSRWriter:
         a caller reading many ranges asks for once."""
         runs, spans = self._spilled_planes(), list(self._analyses_spanning(offsets, lo, hi))
         cut = [slice(max(lo - int(offsets[a]), 0), hi - int(offsets[a])) for a in spans]
+        if not spans:  # Analyses with no association: nothing to join, each plane still typed
+            return tuple(np.empty(0, _spilled_dtype(name)) for name in planes)
         return tuple(
             np.concatenate([runs[name][a][within] for a, within in zip(spans, cut, strict=True)])
             for name in planes

@@ -15,6 +15,7 @@ chosen plan must all be the ones the per-ask path produces.
 
 from __future__ import annotations
 
+import multiprocessing
 import os
 import tracemalloc
 from dataclasses import replace
@@ -274,29 +275,55 @@ def test_a_plan_decided_in_bands_is_the_whole_component_s(tmp_path, monkeypatch,
     encoding = _residual_se_encoding(whole, len(_SIZES))
     monkeypatch.setattr(own_plan, "BAND_CELLS", 1000)
     log = tmp_path / "read.txt"  # a file, which a forked worker's reads reach too
-    held = RaggedCSRWriter.held
+    log.touch()
+    held, ordered_map = RaggedCSRWriter.held, own_plan.ordered_map
+    # The pass, and where its workers meet: one that takes a band waits until all have, so
+    # that a quick one can't do them all.
+    at: dict = {}
+
+    def reads_of(name):
+        lines = (line.split(maxsplit=4) for line in log.read_text().splitlines())
+        return [line[1:] for line in lines if line[0] == name]
+
+    def named(band, *args, **kwargs):
+        # Before the pass forks its workers.
+        at.update(name=band.__name__, all=multiprocessing.get_context("fork").Barrier(workers))
+        yield from ordered_map(band, *args, **kwargs)
 
     def counted(self, offsets, lo, hi, *planes):
+        first = str(os.getpid()) not in {pid for pid, *_ in reads_of(at["name"])}
         with log.open("a") as handle:
-            handle.write(f"{os.getpid()} {lo} {hi} {' '.join(planes)}\n")
+            handle.write(f"{at['name']} {os.getpid()} {lo} {hi} {' '.join(planes)}\n")
+        if first:
+            at["all"].wait(timeout=30)
         return held(self, offsets, lo, hi, *planes)
 
+    monkeypatch.setattr(own_plan, "ordered_map", named)
     monkeypatch.setattr(RaggedCSRWriter, "held", counted)
     banded = _model_writer(_SIZES)
     plan = own_plan.decide_own_plan(banded, n_plane=False, n_workers=workers)
     assert plan.encoding == encoding
     whole.flush(tmp_path, encoding)
     np.testing.assert_array_equal(plan.se_coefficients, _stored(tmp_path)["se_coefficients"])
-    reads = [line.split(maxsplit=3) for line in log.read_text().splitlines()]
-    frequencies = [r for r in reads if r[3] == "variant_index eaf"]
-    errors = [r for r in reads if r[3] == "variant_index se eaf"]
-    assert len(frequencies) + len(errors) == len(reads) and len(frequencies) > 2
-    covered = {name: sorted((int(lo), int(hi)) for _, lo, hi, _ in found)
-               for name, found in (("frequencies", frequencies), ("errors", errors))}
-    n = banded.n_associations
-    assert sum(hi - lo for lo, hi in covered["frequencies"]) == n
-    assert sum(hi - lo for lo, hi in covered["errors"]) == 2 * n  # the fit, the measurement
-    assert (str(os.getpid()) in {pid for pid, *_ in reads}) == (workers == 1)
+    for name, planes in (("_eaf_band", "variant_index eaf"),
+                         ("_fit_run", "variant_index se eaf"),
+                         ("_measure_band", "variant_index se eaf")):
+        reads = reads_of(name)
+        assert {read[3] for read in reads} == {planes}
+        bands = sorted((int(lo), int(hi)) for _, lo, hi, _ in reads)
+        assert len(bands) > 1 and bands[0][0] == 0 and bands[-1][1] == banded.n_associations
+        assert all(before[1] == after[0] for before, after in pairwise(bands)), name
+        pids = {pid for pid, *_ in reads}
+        assert len(pids) == workers, name
+        assert (str(os.getpid()) in pids) == (workers == 1), name
+
+
+def test_a_plan_of_analyses_with_no_association_is_decided() -> None:
+    """A probe none of whose associations is admitted is kept, and a build may hold no other."""
+    writer = _model_writer([0, 0])
+    assert writer.n_analyses == 2 and writer.n_associations == 0
+    plan = own_plan.decide_own_plan(writer, n_plane=False)
+    assert not plan.encoding.se.is_residual and plan.se_coefficients is None
 
 
 def test_a_plan_rules_out_a_range_as_the_whole_component_does(monkeypatch) -> None:
