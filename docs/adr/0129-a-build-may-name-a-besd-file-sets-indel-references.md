@@ -48,6 +48,8 @@ panel it was imputed to. That is a judgement about one source collection, not a 
 - Two rows that are one indel spelt at two places in a repeat claim one CPRA, and both are
   dropped (spec §4.1, a file set that lists one variant twice), counted as `off_axis`.
   BrainMeta chromosome 10 has none.
+- `--variant-reference` checks a lifted indel as a pair of alleles, before left-alignment, as it does
+  for `build-ragged-ssf`. Its counts for indels are therefore approximate; it cannot fail a build on one.
 - An rsid is not such evidence. On BrainMeta chromosome 10, dbSNP settled 16% of indels by rsid,
   and about a quarter of those disagreed with the frequencies.
 - A Store can now hold indels whose reference its source did not state. Its provenance says so.

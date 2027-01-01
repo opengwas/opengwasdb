@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from ogquery.genome import ByteGenome
+from ogquery.genome import ByteGenome, write_byte_genome
 
 from opengwasdb.admission.record import admission_record_for
 from opengwasdb.layouts.ragged.build_besd import build_ragged_from_besd
@@ -548,6 +548,38 @@ def test_a_lifted_besd_indel_is_placed_by_its_reference_span(tmp_path: Path) -> 
     assert dropped(away) == {"p1": {"lift_off_primary": 1}}
     lift = json.loads((away / "manifest.json").read_text())["provenance"]["lift"]
     assert (lift["n_lifted"], lift["n_off_primary"]) == (2, 1)
+
+
+def test_an_indel_spelt_elsewhere_in_its_repeat_shares_its_lift_collision(
+    tmp_path: Path
+) -> None:
+    """hg19 1:504 and 1:1004 both lift to 5504, a lift collision; 1:506 lifts to 5506, in the
+    same run of A, so its deletion is the collided CPRA and goes too."""
+    bases = contig()
+    bases = bases[:5_500] + "GTCAAAAG" + bases[5_508:]  # A at 5504-5507
+    genome = tmp_path / "run.bytes"
+    write_byte_genome(
+        genome,
+        [("1", [bases]), *((c, ["ACGT"]) for c in [*map(str, range(2, 23)), "X", "Y", "MT"])],
+        assembly="GRCh38", provenance={"fixture": "run"},
+    )
+    rows = [(("1", p, "A", "AA", "0.4"), (0.2, 0.1)) for p in (504, 1_004, 506)]
+    prefix = _file_set(tmp_path / "source", [*rows, (("1", 1_501, "G", "T", "0.7"), (0.3, 0.1))])
+    write_epi(prefix.with_suffix(".epi"), [{"chr": "1", "probe_id": "p1", "bp": 501}])
+    store = tmp_path / "besd.opengwasdb"
+    build_ragged_from_besd(
+        prefix, store, store_id="cpra", release_id="r1", association_coverage="cis",
+        source_build="hg19", chain_file=write_collision_chain(tmp_path / "collision.chain"),
+        byte_genome=genome, dbsnp=dbsnp_writer_table(
+            tmp_path / "dbsnp", genome, include_study_sites=False
+        ),
+        indel_references=_indel_table(
+            tmp_path / "indels.tsv", [("1", p, "AA", "A") for p in (504, 1_004, 506)]
+        ),
+    )
+    assert lift_collision_ledger(store)[1].startswith("1:5503:CA:C\t")
+    assert set(values(store)) == {"1:6001:T:G"}
+    assert dropped(store) == {"p1": {"lift_collision": 2, "off_axis": 1}}
 
 
 @pytest.mark.parametrize(("rows", "said"), [

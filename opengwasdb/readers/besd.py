@@ -321,7 +321,8 @@ class BesdProbeReader:
     ``aligned``, given, is the same file set lifted onto the reference build:
     the metric blocks and sites are read from it, as every reader opened with
     a lift presents its annotation projections. ``indel_references`` is what a build
-    was told of the file set's indels (`load_besd_source`). Each projection's z and
+    was told of the file set's indels (`load_besd_source`): it decides which rows orient,
+    and no projection calls its `ref` the reference for it. Each projection's z and
     frequency are therefore on the A1 of the alleles it reports.
 
     The metrics projection follows the tabular usability rule -- a finite beta;

@@ -745,6 +745,10 @@ class _Lift(NamedTuple):
     collisions: LiftCollisions = {}
 
 
+#: A build that lifts nothing.
+_NO_LIFT = _Lift(None, {}, None)
+
+
 def _lifted_coordinates(
     snps: list[SnpRecord],
     source_build: str,
@@ -780,7 +784,7 @@ def _lifted_coordinates(
     A ``declared`` indel is lifted by its reference's span (`_dropped_indels`).
     """
     if source_build.lower().strip() in _BUILDS_ALREADY_HG38:
-        return _Lift(None, {}, None)
+        return _NO_LIFT
     # Refused before any lift runs: this builder knows one cross-build direction
     # (hg19→hg38), and an unrecognised build must not be silently lifted as hg19.
     normalise_build(source_build)
@@ -890,7 +894,7 @@ class _EsiLiftCollisions(NamedTuple):
             {key: row for key, row in primary.items() if key in placed},
             frozenset(row for row, *site in rows if tuple(site) in collided),
             LiftDrops.of(targets, _esi_rsids(snps, declared)),
-            collisions,
+            targets,
         )
 
 
@@ -1113,20 +1117,24 @@ def _axis_candidates(
 
 
 def _contested_variants(
-    candidate: list[_Candidate], lift: _Lift | None = None
+    candidate: list[_Candidate], lift: _Lift
 ) -> tuple[set[str], _VariantCollisions]:
-    """The ALIDs more than one entry claims, and the collision counts, which also count
+    """The ALIDs more than one entry claims, or one entry claims and a lift collision
+    already did (on a 0.4.0 build, another spelling of the indel whose CPRA its ledger
+    names), and the collision counts, which also count
     the entries a lift collision already dropped (#325): those never reach the
     candidates, being off the lift's placement, but are entries another entry's
     variant claimed all the same."""
     claims = Counter(entry[2].alid for entry in candidate)
-    contested = {alid for alid, n_claims in claims.items() if n_claims > 1}
-    lifted_away = {} if lift is None else lift.collisions
+    lifted_away = lift.collisions
+    contested = {
+        alid for alid, n_claims in claims.items() if n_claims > 1 or alid in lifted_away
+    }
     examples = contested | set(lifted_away)
     return contested, _VariantCollisions(
         n_entries=sum(claims[alid] for alid in contested)
-        + (0 if lift is None else len(lift.collided_rows)),
-        n_groups=len(contested) + len(lifted_away),
+        + len(lift.collided_rows),
+        n_groups=len(examples),
         example=min(examples) if examples else None,
     )
 
@@ -1164,7 +1172,7 @@ def _canonical_variants(
     # its CPRA was settled (`_cpra_candidates`, `_CpraCandidates.far`), contested ones
     # included; a contested entry's verdict is ignored, and only an uncontested entry is
     # dropped as `lift_rsid_disagrees` (`_uncontested_far`).
-    contested, collisions = _contested_variants(candidate, lift)
+    contested, collisions = _contested_variants(candidate, lift or _NO_LIFT)
     far = _uncontested_far(settled, candidate, contested)
     survivors = _survivors(candidate, contested, far)
     return _CanonicalAxis(
