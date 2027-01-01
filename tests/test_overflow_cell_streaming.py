@@ -30,7 +30,7 @@ import zarr
 from reader_constants import set_reader_constant
 
 import opengwasdb.store.arrays as store_arrays
-from opengwasdb.encoding import codec
+from opengwasdb.encoding import codec, memory
 from opengwasdb.encoding.sd_units import PhenotypeSd
 from opengwasdb.layouts.ragged import own_plan, zarr_csr
 from opengwasdb.layouts.ragged.zarr_csr import RaggedCSRWriter
@@ -298,6 +298,8 @@ def test_a_plan_decided_in_bands_is_the_whole_component_s(tmp_path, monkeypatch,
             at["all"].wait(timeout=30)
         return held(self, offsets, lo, hi, *planes)
 
+    # Memory for every worker asked for, whatever this machine has free: the barrier waits for all.
+    monkeypatch.setattr(memory, "available_memory_bytes", lambda *_: 1 << 40)
     monkeypatch.setattr(own_plan, "ordered_map", named)
     monkeypatch.setattr(RaggedCSRWriter, "held", counted)
     banded = _model_writer(_SIZES)
