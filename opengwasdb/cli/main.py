@@ -330,6 +330,21 @@ _SAMPLE_SIZE_TABLE_OPTION = Annotated[
         ),
     ),
 ]
+_INDEL_REFERENCES_OPTION = Annotated[
+    Path | None,
+    typer.Option(
+        "--indel-references",
+        exists=True,
+        dir_okay=False,
+        readable=True,
+        help=(
+            "Which allele of each .esi indel is the reference: a TSV(.gz) with chromosome, "
+            "position, ref and alt columns, in --source-build's coordinates. Each is checked "
+            "against --byte-genome; an indel it omits is dropped, as every indel is without "
+            "it (ADR 0129)."
+        ),
+    ),
+]
 _BESD_EAF_REFERENCE_OPTION = Annotated[
     Path | None, typer.Option("--eaf-reference", help=_EAF_REFERENCE_HELP)
 ]
@@ -2392,18 +2407,17 @@ def build_ragged_besd_command(
     admission_record: Path = _ADMISSION_RECORD_OPTION,
     byte_genome: Path | None = _BYTE_GENOME_OPTION,
     dbsnp: _BUILD_DBSNP_OPTION = None,
+    indel_references: _INDEL_REFERENCES_OPTION = None,
 ) -> None:
     """Build a Ragged Observed-Only store from BESD files.
 
-    BESD_PREFIX is the path without extension (.esi, .epi, .besd are appended).
-    Use --source-build hg19 to liftover coordinates to hg38 inline.
-    Optionally, --analyses overlays Analytical and Attribution Metadata from a manifest.
-    --association-coverage is required: the file set says nothing about which of
-    its associations were retained (issue #298).
-    --store-esi-eaf stores the .esi frequency per association, checked once
-    against --eaf-reference (ADR 0067). --admission-record names where
-    Association Admission's record goes (#357).
-    For format 0.4.0, supply --byte-genome and its derived --dbsnp table together.
+    BESD_PREFIX is the path without extension. --source-build hg19 lifts its coordinates
+    to hg38. --analyses overlays Analytical and Attribution Metadata from a manifest.
+    --association-coverage is required: the file set does not say what it retained
+    (issue #298). --store-esi-eaf stores the .esi frequency per association, checked
+    once against --eaf-reference (ADR 0067).
+    Format 0.4.0 needs --byte-genome and its derived --dbsnp table, and drops an indel
+    --indel-references does not name (ADR 0129).
     """
     from opengwasdb.layouts.ragged.build_besd import build_ragged_from_besd
 
@@ -2428,6 +2442,7 @@ def build_ragged_besd_command(
             admission_record=admission_record,
             byte_genome=byte_genome,
             dbsnp=dbsnp,
+            indel_references=indel_references,
         )
     _echo_ragged_summary(result)
 
