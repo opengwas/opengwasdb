@@ -535,7 +535,7 @@ def test_the_overflow_surgery_carries_the_kept_segments_across_workers(
     assert given == {"by_variant": [2], "rho": [2], "subsets": []}
     inputs = splice.PostInputs(
         None, {SUBSET: splice.SubsetInput(subset_list(tmp_path), "skip")})
-    splice._post_steps(staged, inputs, 2, phases, dense)
+    splice._post_steps(plan, staged, inputs, 2, phases, dense)
     assert given["subsets"] == [2]
     assert not list(splice_proof._prove_rho(plan, staged, 2))
     assert given["rho"] == [2, 2], "the proof re-estimates the added pairs on the workers"

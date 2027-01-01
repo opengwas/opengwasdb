@@ -214,6 +214,7 @@ from opengwasdb.store_reader.hybrid import dense_to_shared_path
 from opengwasdb.store_reader.layout import ArrayRole
 from opengwasdb.store_reader.manifest import StoreManifest, release_spaces
 from opengwasdb.store_reader.release import release_arrays
+from opengwasdb.store_reader.top_hits import has_index, index_group
 from opengwasdb.variants.legacy_table import open_legacy_variant_table
 from opengwasdb.version import __version__
 
@@ -2847,7 +2848,12 @@ def _less_failed(total: Any, dropped: int | None) -> int:
 # ── the post steps, each by its owner (§4) ────────────────────────────────────
 
 
-def _rebuild_tiers(staged: Path, n_workers: int) -> None:
+#: How far a tier's `float32` SE may be from its plane's, relative (`top_hits.se`'s bound).
+_TIER_SE_RTOL = 1e-6
+
+
+def _rebuild_tiers(plan: SplicePlan, staged: Path, n_workers: int) -> None:
+    """Both components' Top-Hit tiers, each kept Analysis's SEs then SOURCE's (§4)."""
     from opengwasdb.layouts.dense.top_hits import build_top_hit_indexes
     from opengwasdb.layouts.ragged.top_hits import build_ragged_top_hit_indexes
 
@@ -2855,6 +2861,52 @@ def _rebuild_tiers(staged: Path, n_workers: int) -> None:
     build_top_hit_indexes(dense.path, n_workers=n_workers)
     if overflow is not dense:
         build_ragged_top_hit_indexes(staged, n_workers=n_workers)
+    sources = _components(open_store(plan.source))
+    _carry_tier_se(sources[0], dense, plan.analysis_map.kept, None)
+    if overflow is not dense:
+        _carry_tier_se(sources[1], overflow, plan.analysis_map.kept, plan.shared_map.old_to_new)
+
+
+def _carry_tier_se(source: OpenGWASDBStore, staged: OpenGWASDBStore, kept: np.ndarray,
+                   row_map: np.ndarray | None) -> None:
+    """Give the ``kept`` Analyses' rows of a component's rebuilt tiers SOURCE's own `se`.
+
+    A tier copies its plane, so a rebuilt one is SOURCE's bit for bit, except where
+    `rescale-effects` wrote SOURCE: it scaled each copy in place, and a tier's `float32` SE is
+    then rounded apart from the plane's, by up to 4e-7 on OGS-00009. A kept Analysis answers as
+    it did, so its copy is carried, a whole tier at a time and only where every kept row is
+    SOURCE's own hit: the same Analysis and variant (``row_map`` takes an Overflow's onto the
+    new axis), `z` the same and `se` within `top_hits.se`'s bound. Any other tier is left as
+    rebuilt, with a warning, for the proof to judge."""
+    source_root, root = source.arrays(mode="r"), staged.arrays(mode="r+")
+    if not len(kept) or not has_index(source_root):
+        return
+    theirs, mine = index_group(source_root), index_group(root)
+    for key in sorted(set(theirs) & set(mine)):
+        old, new = theirs[key], mine[key]
+        end = int(np.searchsorted(new["analysis_index"][:], len(kept)))  # an add's come after
+        rows = np.flatnonzero(np.isin(old["analysis_index"][:], kept))
+        now, was = np.asarray(new["se"][:]), np.asarray(old["se"][:])[rows]
+        if not (_same_hits(old, rows, new, end, kept, row_map) and np.isclose(
+                now[:end], was, rtol=_TIER_SE_RTOL, atol=0.0, equal_nan=True).all()):
+            log.warning("%s: Top-Hit tier %s, rebuilt from its planes, does not hold SOURCE's "
+                        "hits for the kept Analyses, so its SEs stand as rebuilt", staged.path, key)
+        elif was.tobytes() != now[:end].tobytes():
+            now[:end] = was
+            new["se"][:] = now
+
+
+def _same_hits(old: Any, rows: np.ndarray, new: Any, end: int, kept: np.ndarray,
+               row_map: np.ndarray | None) -> bool:
+    """Whether SOURCE's tier ``rows`` and the rebuilt tier's first ``end`` are one list of
+    hits: each the same kept Analysis, the same variant and the same `z`."""
+    variants = np.asarray(old["variant_index"][:])[rows]
+    if row_map is not None and variants.max(initial=0) >= len(row_map):
+        return False  # a damaged tier, `validate`'s to name
+    wanted = {"analysis_index": np.searchsorted(kept, np.asarray(old["analysis_index"][:])[rows]),
+              "variant_index": variants if row_map is None else row_map[variants],
+              "z": np.asarray(old["z"][:])[rows]}
+    return all(np.array_equal(values, new[name][:end]) for name, values in wanted.items())
 
 
 def _rebuild_subsets(
@@ -2999,7 +3051,7 @@ def splice_release(
             entry["proof"] = DEFERRED
         added, dense = _surgery(plan, staged.path, release_id, entry, phases, inputs.cpra,
                                 n_workers)
-        post = _post_steps(staged.path, inputs, n_workers, phases, dense)
+        post = _post_steps(plan, staged.path, inputs, n_workers, phases, dense)
         _last_lineage(staged.path)
         _require_destination_post_steps(staged.path, inputs)
         proof, verdict = (DEFERRED, DEFERRED) if defer_proof else _proved(
@@ -3257,7 +3309,8 @@ def axis_file(entry: Path) -> bool:
 
 
 def _post_steps(
-    staged: Path, inputs: PostInputs, n_workers: int, phases: _Phases, dense: DenseSurgery
+    plan: SplicePlan, staged: Path, inputs: PostInputs, n_workers: int, phases: _Phases,
+    dense: DenseSurgery,
 ) -> dict[str, Any]:
     """Every derived structure rebuilt by its owner, and the post-step counts (§12): the
     stored associations are the Overflow's and the Dense cells the surgery's pass counted
@@ -3267,7 +3320,7 @@ def _post_steps(
     from opengwasdb.store.top_hit_counts import recount_top_hits
 
     with phases.phase("tiers"):
-        _rebuild_tiers(staged, n_workers)
+        _rebuild_tiers(plan, staged, n_workers)
     with phases.phase("recount"):
         recount_top_hits(staged)
     clumped = None

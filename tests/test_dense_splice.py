@@ -318,6 +318,22 @@ def test_a_drop_refuses_a_quality_table_it_could_not_write(world: World) -> None
     assert not out.exists()
 
 
+def test_a_dense_release_s_tiers_take_their_kept_rows_ses_from_the_source(
+    world: World, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OGS-00009's third stop (opengwasdb-stores#647): a Dense release has one component. What
+    is carried is `test_splice_release`'s to prove, on a fixture that holds hits."""
+    from opengwasdb.splice import release
+
+    carried: list[tuple[Path, Path, list[int], Any]] = []
+    monkeypatch.setattr(release, "_carry_tier_se", lambda source, staged, kept, row_map:
+                        carried.append((source.path, staged.path, kept.tolist(), row_map)))
+    _splice(world, world.root / "spliced", "--drop", SOURCE_IDS[0], *_record(world))
+    [(source, staged, kept, row_map)] = carried
+    assert (source, kept, row_map) == (world.source, [1, 2], None)
+    assert staged.name.startswith(".spliced.tmp."), "the release being written"
+
+
 def test_a_drop_removes_columns_and_never_a_row(
     built: World, dropped: tuple[Path, dict[str, Any]],
 ) -> None:
