@@ -424,7 +424,7 @@ release that was never spliced has no `lineage` key.
 | `added`, `dropped` | `analysis_id` lists; an id in both was replaced |
 | `n_analyses_before`, `n_analyses_after` | Analysis counts of the source and of this release |
 | `source_record` | `null`, or an object of key → value pairs: the facts the source did not record that the splice used, attested by the registry and accepted by the owner (ADR 0112 §3); `null` for a drop, which uses none (ADR 0112 §12). Keys: `rsid_conflict_policy`, `source_assembly`, `variant_reference_sha256`, `reference_panel_sha256` (`null` when the build took none), `ld_panel_digest`, `indexed_subsets` (name → `variant_list_path`, `overflow_only`), `attested_by`, `evidence` (the records each value was read from) |
-| `se_fit` | *(optional: an entry written before ADR 0112's ruling 10 has none, and `manifest.lineage` does not require it)* `null`, or, for an add into a release whose `se` is `int8_residual` (ADR 0112 §5, ruling 10): `residual_range` (the release's, frozen), `exception_budget` and `relative_error_budget` (the gates it was held to), and `analyses`, one record per added Analysis: `analysis_id`, its `se_coefficients` row as fitted, `se_cells` (its SEs), `se_exceptions`, `se_exception_fraction` and `se_worst_relative_error` (each decoded SE against the Increment's exact one) |
+| `se_fit` | *(optional: an entry written before ADR 0112's ruling 10 has none, and `manifest.lineage` does not require it)* `null`, or, for an add into a release whose `se` is `int8_residual` (ADR 0112 §5, ruling 10): `residual_range` (the release's, frozen), `exception_budget` and `relative_error_budget` (the gates it was held to), and `analyses`, one record per added Analysis: `analysis_id`, its `se_coefficients` row as fitted, `se_cells` (its SEs), `se_exceptions`, `se_exception_fraction`, the same three over its observed cells alone (`se_observed_cells`, `se_observed_exceptions`, `se_observed_exception_fraction`, which `exception_budget` holds; absent from an entry written before ruling 10's amendment of 31 December 2026) and `se_worst_relative_error` (each decoded SE against the Increment's exact one) |
 | `completion_reference_n` | *(optional, #579)* present only where an add filled `completion_reference_n` (§7a) for a SOURCE completed before #587's ruling, which records none: `filled_from` (`sample_size`), `analyses` (the kept `analysis_id`s given a value) and `why` |
 | `proof` | *(optional, #579)* `deferred` where the splice was written with `--defer-proof`, without its proof and `validate`; `splice-release --prove-only` runs both later |
 | `increment_rows` | *(a Dense add's alone, ADR 0125 §2)* one record per added Analysis, in order: `analysis_id`, `rows_read` (the rows its source gave) and `off_axis` (how many of those had no row on the release's fixed Variant Axis, so were dropped) |
@@ -2040,6 +2040,11 @@ an exact exception stores the source value exactly, so a high exception rate
 costs side-table bytes and no accuracy. The quantity that bounds those bytes
 for an Analysis is its share over all of its cells, wherever they live. Hybrid
 components share one decision, and each must save bytes on its own.
+
+A build holds observed cells alone, so its share is of observed cells. An
+Analysis that a splice adds is held to the same share: the exact exceptions
+among its observed SEs, over its observed SEs. Its imputed cells count in
+neither (ADR 0112 §5, ruling 10 as amended). Their exceptions are recorded, not refused, as below.
 
 **Reference Completion keeps its source's SE model** (ADR 0078, issue #301).
 A completed release declares its source's `kind` and `residual_range` (ADR

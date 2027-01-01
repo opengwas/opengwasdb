@@ -18,11 +18,13 @@ from __future__ import annotations
 
 import json
 from contextlib import closing
+from functools import cache
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
+import zarr
 from clump_stores import LD_STORE
 from splice_increments import analysis_answer, build_increment, increment_rows
 from splice_releases import (
@@ -138,6 +140,7 @@ def test_an_added_analysis_is_fitted_on_its_own_cells(
     assert {r["analysis_id"]: r for r in entry["analyses"]}[analysis_id] == {
         "analysis_id": analysis_id, **{k: recorded[k] for k in (
             "se_coefficients", "se_cells", "se_exceptions", "se_exception_fraction",
+            "se_observed_cells", "se_observed_exceptions", "se_observed_exception_fraction",
             "se_worst_relative_error")}}
 
 
@@ -236,8 +239,6 @@ def _planted(spliced: Path, tmp_path: Path, component: str, step: int) -> Path:
     """A copy of the spliced release with one added Analysis's (`f`'s) first coded SE
     moved `step` codes: past the half step whenever `step` is non-zero."""
     import shutil
-
-    import zarr
 
     from opengwasdb.store_reader.encoding.plan import SE_CODE_MAX
 
@@ -383,6 +384,98 @@ def test_an_added_analysis_is_fitted_on_its_observed_cells_only(
     assert np.abs(observed - everything).max() > 1e-4
     row = release_arrays(imputing["path"] / "dense")["se_coefficients"][-1]
     np.testing.assert_allclose(row, observed, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize(("imputed_exceptions", "refused"), [(30, False), (27, True)])
+def test_the_exception_budget_counts_observed_ses_alone(
+    imputed_exceptions: int, refused: bool
+) -> None:
+    """30 of 200 SEs are exceptions, 15% in all. With every one imputed the add passes, as a
+    completion records and never refuses them; with 3 of the 100 observed it is refused."""
+    from opengwasdb.encoding.se_counts import SeExceptionCounts
+    from opengwasdb.splice.add import AddRefused
+    from opengwasdb.splice.se import _Measured, _refuse_gates
+
+    counts = SeExceptionCounts(*(np.array([n]) for n in (200, 30, 100, imputed_exceptions)))
+    measured = _Measured(np.array([200]), np.array([30]), np.array([0.0]), counts)
+    if refused:
+        with pytest.raises(AddRefused, match="x: 3 of its 100 observed SEs are exact exceptions"):
+            _refuse_gates(["x"], measured, 0.5)
+    else:
+        _refuse_gates(["x"], measured, 0.5)
+    (entry,) = measured.entries(["x"], np.zeros((1, 2)))
+    assert entry["se_exception_fraction"] == 0.15
+    assert entry["se_observed_exceptions"] == 30 - imputed_exceptions
+
+
+@cache
+def _block() -> tuple[str, ...]:
+    """The LD panel block's ALIDs, its many-pair LD built once."""
+    from clump_stores import _block_ld
+
+    return tuple(_block_ld()[0])
+
+
+def _raised_in_block(analysis_id: str, eaf: float, row: Any) -> float:
+    """An SE that rises with `2f(1 - f)`, 1.55 times over in the LD panel block: within the
+    release's range (0.5 in the log) of the Analysis's fit. The block's imputed SEs take its
+    scale but fall with `2f(1 - f)`, which puts them just beyond it."""
+    het = 2.0 * eaf * (1.0 - eaf)
+    return round(0.5 * het**2 * (1.55 if row.alid in _block() else 1.0), 6)
+
+
+def test_an_add_whose_imputed_ses_alone_exceed_the_budget_publishes_them_exactly(
+    seed: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """More than the budget of the added Analysis's SEs are exact exceptions, none of them
+    observed: the splice publishes and validates, records both counts as the Increment's
+    mask gives them, and holds every exception as the Increment's exact SE, bit for bit."""
+    from opengwasdb.store_reader.encoding import plan
+
+    left_out = set(_block()[1::4])
+    rows = [r for r in increment_rows()["f"] if r.alid not in left_out]
+    increment = build_increment(tmp_path / "i", seed, {"f": rows}, se=_raised_in_block)
+    # The panel imputes 3 cells beside the 1,063 observed, so the budget is lowered to suit.
+    budget = 0.002
+    monkeypatch.setattr(plan, "SE_EXCEPTION_BUDGET", budget)
+    run = _splice(seed, increment, tmp_path / "out.opengwasdb", [])
+    assert run.report["validate"]["ok"] is True
+
+    (entry,) = _manifest(run.destination)["provenance"]["lineage"][-1]["se_fit"]["analyses"]
+    assert entry["se_exception_fraction"] > budget
+    assert entry["se_observed_exceptions"] == 0
+    observed = tmp_path / "i" / "observed" / "observed.opengwasdb"
+    assert entry["se_observed_cells"] == len(_exact_se(observed, "f"))
+    assert entry["se_cells"] == len(_exact_se(increment, "f"))
+    pairs = _added_exceptions(run.destination, increment, n_kept=len(_ids(seed)))
+    assert len(pairs["dense"]) == entry["se_exceptions"] and not pairs["ragged"]
+    assert all(stored.tobytes() == exact.tobytes() for stored, exact in pairs["dense"])
+
+
+@pytest.mark.parametrize(("name", "value"), [("imputed", 2), ("imputed", -1), ("r2_pred", 0)])
+def test_a_mask_value_the_format_forbids_is_a_fault(name: str, value: int) -> None:
+    from opengwasdb.splice.add import _mask_fault
+
+    good = [1, 255] if name == "r2_pred" else [0, 1]
+    assert _mask_fault(name, np.array([good], dtype=np.int16)) is None
+    assert f"{name} holds {value} at 1 cell" in str(
+        _mask_fault(name, np.array([[*good, value]], dtype=np.int16)))
+
+
+def test_a_plan_refuses_an_increment_whose_mask_holds_neither_0_nor_1(
+    seed: Path, imputing: dict[str, Path], tmp_path: Path
+) -> None:
+    """A 2 would count as observed, and dilute one exception among 49 to within the budget."""
+    import shutil
+
+    from opengwasdb.splice.release import plan_splice
+
+    copy = Path(shutil.copytree(imputing["increment"], tmp_path / "i.opengwasdb"))
+    mask = zarr.open_group(str(copy / "dense" / "data.zarr"), mode="r+")["imputed"]
+    assert set(np.unique(mask[:])) == {0, 1}
+    mask[0, 0] = 2
+    with pytest.raises(SpliceError, match="imputed holds 2 at 1 cell"):
+        plan_splice(seed, add=copy, drop=[])
 
 
 def test_a_nan_relative_error_fails_its_gate() -> None:
@@ -538,12 +631,11 @@ def _outlying_se(analysis_id: str, eaf: float, row: Any) -> float:
 JUDGED = 5
 
 
-def _added_exceptions(spliced: Path, increment: Path
+def _added_exceptions(spliced: Path, increment: Path, n_kept: int = len(KEPT)
                       ) -> dict[str, list[tuple[np.float32, np.float32]]]:
     """Per component, every SE exception the splice stored for an added cell, never a
     kept one's, beside the Increment's exact SE there (`se_exact`): Dense by grid key,
     Overflow by ordinal."""
-    n_kept: int = len(KEPT)
     out: dict[str, list[tuple[np.float32, np.float32]]] = {"dense": [], "ragged": []}
     dense = release_arrays(spliced / "dense")
     n = int(dense["z"].shape[1])
@@ -621,8 +713,6 @@ def _failed(release: Path) -> frozenset[str]:
 def _with_exact(release: Path, directory: Path, edit: Any) -> Path:
     """A copy of `release` with `edit(dense_group, ragged_group)` applied to its arrays."""
     import shutil
-
-    import zarr
 
     copy = Path(shutil.copytree(release, directory / release.name))
     edit(zarr.open_group(str(copy / "dense" / "data.zarr"), mode="r+"),

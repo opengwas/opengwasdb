@@ -1585,6 +1585,15 @@ _CONTENTS_HELD = (frozenset(_KNOWN) | frozenset(INDEXED_RECORDS) | frozenset(ID_
 # ── the new cells, coded under SOURCE's plan (§4, §5) ────────────────────────
 
 
+def _mask_fault(name: str, values: np.ndarray) -> str | None:
+    """What is wrong with a stored mask plane's `values`: an `imputed` other than 0 and 1, or
+    an `r2_pred` code of 0, which no cell may hold (§15.1)."""
+    bad = values == 0 if name == R2_PRED else (values != 0) & (values != 1)
+    if not bad.any():
+        return None
+    return f"{name} holds {values[bad][0]} at {int(bad.sum())} cell(s), which is not a value of it"
+
+
 @dataclass
 class ExceptionShare:
     """Each added Analysis's `eaf` cells and the exceptions among them (§5): reported
@@ -1772,6 +1781,14 @@ class AddedDense:
         its fills, the cells whose `r2_pred` code is not 255 (§15.1). The plane itself is
         carried code for code (`_band`)."""
         return imputed_flags(self.mask_name, self._rows(self.mask_name, r0, r1))
+
+    def require_valid_mask(self, r0: int, r1: int) -> None:
+        """Refuse a mask value the format forbids in rows `[r0, r1)`: `validate` refuses it
+        too, but a plan runs without `validate`, and it would be counted as observed or
+        imputed when it is neither."""
+        if fault := _mask_fault(self.mask_name, self._rows(self.mask_name, r0, r1)):
+            raise AddRefused(f"the Increment's Dense {fault}, so its observed SEs cannot be "
+                             "told from its imputed ones (ADR 0112 §5)")
 
     def se_values(self, r0: int, r1: int) -> np.ndarray:
         """Rows `[r0, r1)`'s SEs as the Increment carries them exactly: its `se_exact`,
