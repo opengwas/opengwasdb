@@ -6,7 +6,7 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from itertools import pairwise
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any
 
 import numpy as np
 
@@ -285,16 +285,6 @@ def _sorted_variant_indices(variant_index: np.ndarray) -> np.ndarray:
             "each Analysis's CSR segment and cannot be correct on unsorted rows (#252)"
         )
     return vi
-
-
-class HeldCells(NamedTuple):
-    """A flat range of a writer's cells, parallel arrays (`RaggedCSRWriter.cells`)."""
-
-    variant_index: np.ndarray
-    z: np.ndarray
-    se: np.ndarray
-    eaf: np.ndarray
-    analysis_index: np.ndarray
 
 
 _SPILLED_OFFSETS = "offsets.npy"
@@ -725,13 +715,22 @@ class RaggedCSRWriter:
         """The sequence's CSR offsets so far."""
         return np.asarray(self._offsets, dtype=np.int64)
 
-    def cells(self, offsets: np.ndarray, lo: int, hi: int) -> HeldCells:
-        """Flat cells ``[lo, hi)`` as held, before any is coded; ``offsets`` is `offsets`,
-        which a caller reading many ranges asks for once."""
-        indices, scores, errors, frequencies = self._gather_region(offsets, lo, hi)
-        return HeldCells(
-            indices, scores, errors, frequencies, self._region_analysis_indices(offsets, lo, hi)
+    def held(
+        self, offsets: np.ndarray, lo: int, hi: int, *planes: str
+    ) -> tuple[np.ndarray, ...]:
+        """Flat cells ``[lo, hi)`` of each of ``planes`` (`variant_index`, `z`, `se`, `eaf`) as
+        held, before any is coded, and no other plane read; ``offsets`` is `offsets`, which
+        a caller reading many ranges asks for once."""
+        runs, spans = self._spilled_planes(), list(self._analyses_spanning(offsets, lo, hi))
+        cut = [slice(max(lo - int(offsets[a]), 0), hi - int(offsets[a])) for a in spans]
+        return tuple(
+            np.concatenate([runs[name][a][within] for a, within in zip(spans, cut, strict=True)])
+            for name in planes
         )
+
+    def analyses_of(self, offsets: np.ndarray, lo: int, hi: int) -> np.ndarray:
+        """The Analysis each of flat cells ``[lo, hi)`` belongs to."""
+        return self._region_analysis_indices(offsets, lo, hi)
 
     def spill(self, directory: Path) -> None:
         """Write every Analysis held to ``directory``, a plane a file, for `adopt_spill` to read in

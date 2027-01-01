@@ -21,6 +21,7 @@ from __future__ import annotations
 import csv
 import logging
 import math
+import re
 from collections import Counter
 from collections.abc import Callable, Container, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -178,6 +179,7 @@ def build_ragged_from_besd(
     dbsnp: str | Path | None = None,
     indel_references: str | Path | None = None,
     n_workers: int = 1,
+    id_separator: str = "::",
 ) -> RaggedBuildResult:
     """Build a Ragged Observed-Only Store from BESD files.
 
@@ -203,6 +205,7 @@ def build_ragged_from_besd(
     indel_references: the `.esi`'s indels' references, for a 0.4.0 build (ADR 0129).
     n_workers: the forked workers the axis, the associations' planes, their indexes and the
         floors are written across; the Store is the same whatever the count.
+    id_separator: joins a probe and ``tissue`` in an Analysis id, ``<probe>::<tissue>``.
     """
     with named_build(byte_genome, dbsnp, variant_reference) as (cpra, dbsnp_input):
         request = BesdBuildRequest(
@@ -214,7 +217,7 @@ def build_ragged_from_besd(
             eaf_reference=eaf_reference, eaf_reference_ancestry=eaf_reference_ancestry,
             allow_unverified_eaf=allow_unverified_eaf,
             admission_record=admission_record_for(output_path, admission_record),
-            indel_references=indel_references, n_workers=n_workers)
+            indel_references=indel_references, n_workers=n_workers, id_separator=id_separator)
         with OpenGWASDBStore.staging(Path(output_path), overwrite=overwrite) as staged:
             axis, csr = _build_besd_release(staged, Path(besd_prefix), request)
             return summarise(Path(output_path), csr, request.coverage)
@@ -244,6 +247,8 @@ class BesdBuildRequest:
     indel_references: str | Path | None = None
     #: The workers each parallel phase asks for, capped by memory (`pool_workers`).
     n_workers: int = 1
+    #: What joins a probe and its tissue in an Analysis id.
+    id_separator: str = "::"
 
     def __post_init__(self) -> None:
         """An orientation option without the frequency it orients is refused, and an indel
@@ -252,6 +257,11 @@ class BesdBuildRequest:
         Ignoring it would let a build that named a reference look checked while
         storing no frequency at all (ADR 0067).
         """
+        if re.fullmatch(r"[A-Za-z0-9._:-]+", self.id_separator) is None:
+            raise ValueError(
+                f"id_separator {self.id_separator!r}: an Analysis id is joined by letters, "
+                "digits, '.', '_', ':' or '-'"
+            )
         named = [
             name
             for name, value in (
@@ -301,7 +311,8 @@ def _build_besd_release(
     # Phase 3 — Analysis metadata from the EPI records (optional manifest overlay).
     positions, trait_lift = _trait_positions(axis, request)
     analyses, se_divisors = analysis_records(
-        [(probe, request.tissue) for probe in axis.probes], request.analyses_path, positions
+        named_probes(axis.probes, request.tissue, request.id_separator),
+        request.analyses_path, positions,
     )
     # Phase 4 — CSR ingestion and the encoding plan it decides.
     sample_sizes = None if request.sample_size_table is None else SampleSizeTable(
@@ -1587,8 +1598,7 @@ def _overlay_sd(
 
 
 def _overlay_probe_analysis(
-    probe: ProbeRecord,
-    tissue: str | None,
+    named: NamedProbe,
     position: _TraitPosition,
     manifest_row: dict[str, str],
     analyses_path: str | Path | None = None,
@@ -1597,7 +1607,7 @@ def _overlay_probe_analysis(
 
     Returns the Analysis and the phenotype-SD divisor its SEs standardise by.
     """
-    analysis_id = f"{probe.probe_id}::{tissue}" if tissue else probe.probe_id
+    probe, tissue, analysis_id = named
     is_ensembl = probe.probe_id.startswith("ENSG")
     def_id = f"ENSEMBL:{probe.probe_id}" if is_ensembl else None
     def_label = "Ensembl" if is_ensembl else None
@@ -1645,8 +1655,7 @@ def _overlay_metadata(
 
 
 def _analysis_record_for_probe(
-    probe: ProbeRecord,
-    tissue: str | None,
+    named: NamedProbe,
     manifest_row: dict[str, str] | None,
     analyses_path: str | Path | None = None,
     trait_position: _TraitPosition | None = None,
@@ -1656,11 +1665,11 @@ def _analysis_record_for_probe(
     ``trait_position`` is the Trait position in the Store's assembly; ``None``
     takes the probe's own, which is right only when the source is that assembly.
     """
-    position = _source_trait_position(probe) if trait_position is None else trait_position
+    position = _source_trait_position(named.probe) if trait_position is None else trait_position
     if manifest_row is not None:
-        return _overlay_probe_analysis(probe, tissue, position, manifest_row, analyses_path)
+        return _overlay_probe_analysis(named, position, manifest_row, analyses_path)
 
-    analysis_id = f"{probe.probe_id}::{tissue}" if tissue else probe.probe_id
+    probe, tissue, analysis_id = named
     is_ensembl = probe.probe_id.startswith("ENSG")
     analysis = molecular_analysis(
         analysis_id,
@@ -1702,11 +1711,11 @@ def _trait_positions(
     """
     if axis.lift is None:
         return None, None
-    ids = [analysis_id(probe, request.tissue) for probe in axis.probes]
+    probes = named_probes(axis.probes, request.tissue, request.id_separator)
     declared = [
-        (analysis_id, chromosome, bp)
-        for analysis_id, probe in zip(ids, axis.probes, strict=True)
-        for chromosome, bp in [_source_trait_position(probe)]
+        (named.analysis_id, chromosome, bp)
+        for named in probes
+        for chromosome, bp in [_source_trait_position(named.probe)]
         if chromosome is not None and bp is not None
     ]
     lifted = lift_trait_positions(
@@ -1714,21 +1723,34 @@ def _trait_positions(
     )
     lifted.report()
     return {
-        analysis_id: lifted.positions.get(analysis_id, (None, None)) for analysis_id in ids
+        named.analysis_id: lifted.positions.get(named.analysis_id, (None, None))
+        for named in probes
     }, lifted
 
 
-def analysis_id(probe: ProbeRecord, tissue: str | None) -> str:
-    return f"{probe.probe_id}::{tissue}" if tissue else probe.probe_id
+class NamedProbe(NamedTuple):
+    """A probe, its file set's tissue, and the Analysis the two make."""
+
+    probe: ProbeRecord
+    tissue: str | None
+    analysis_id: str
+
+
+def named_probes(
+    probes: Sequence[ProbeRecord], tissue: str | None, separator: str
+) -> list[NamedProbe]:
+    """Each probe as its Analysis: ``<probe><separator><tissue>``, or the probe's own id
+    where the build names no tissue."""
+    suffix = f"{separator}{tissue}" if tissue else ""
+    return [NamedProbe(probe, tissue, f"{probe.probe_id}{suffix}") for probe in probes]
 
 
 def analysis_records(
-    probes: Sequence[tuple[ProbeRecord, str | None]],
+    probes: Sequence[NamedProbe],
     analyses_path: str | Path | None = None,
     trait_positions: dict[str, _TraitPosition] | None = None,
 ) -> tuple[list[Analysis], dict[str, float]]:
-    """One Analysis per EPI probe, each given with its file set's tissue, and each
-    one's SE divisor (issue #173, #366).
+    """One Analysis per EPI probe, and each one's SE divisor (issue #173, #366).
 
     ``trait_positions`` maps each Analysis id to its Trait position in the
     Store's assembly; ``None`` takes the EPI's own. The divisors are 1.0 for a
@@ -1736,30 +1758,15 @@ def analysis_records(
     standardised (and nothing is claimed in analyses.tsv either).
     """
     positions = trait_positions or {}
-
-    def position_of(probe: ProbeRecord, tissue: str | None) -> _TraitPosition | None:
-        return positions.get(analysis_id(probe, tissue))
-
-    if analyses_path is None:
-        built = [
-            _analysis_record_for_probe(
-                probe, tissue, None, trait_position=position_of(probe, tissue)
-            )
-            for probe, tissue in probes
-        ]
-    else:
-        expected_ids = [analysis_id(probe, tissue) for probe, tissue in probes]
-        overlay_by_id = _load_analyses_overlay(analyses_path, expected_ids)
-        built = [
-            _analysis_record_for_probe(
-                probe,
-                tissue,
-                overlay_by_id[analysis_id(probe, tissue)],
-                analyses_path,
-                position_of(probe, tissue),
-            )
-            for probe, tissue in probes
-        ]
+    overlay: Mapping[str, dict[str, str]] = {} if analyses_path is None else (
+        _load_analyses_overlay(analyses_path, [named.analysis_id for named in probes])
+    )
+    built = [
+        _analysis_record_for_probe(
+            named, overlay.get(named.analysis_id), analyses_path, positions.get(named.analysis_id)
+        )
+        for named in probes
+    ]
     return [analysis for analysis, _ in built], {
         analysis.analysis_id: divisor for analysis, divisor in built
     }

@@ -23,6 +23,7 @@ import shutil
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from itertools import groupby
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -47,11 +48,11 @@ from opengwasdb.layouts.ragged.besd_reader import read_epi
 from opengwasdb.layouts.ragged.build_besd import (
     BesdBuildRequest,
     ProbeScopes,
-    analysis_id,
     analysis_records,
     annotation_provenance,
     axis_and_sources,
     ingest_besd,
+    named_probes,
     probe_orientation,
     sequence_rules,
     stamp_probe_scopes,
@@ -74,9 +75,12 @@ from opengwasdb.variants.axis import CPRA_AXIS, AxisRows, sorted_alids, write_va
 #: associations are held at 16 bytes each, as the `.besd` holds them, and copied once.
 _BYTES_PER_ESI_BYTE = 48
 _BYTES_PER_BESD_BYTE = 2
-#: What a worker holds a variant of the joined axis, to rewrite one set's indexes onto it.
-_BYTES_PER_JOINED_VARIANT = 400
-_KEYS = "variants.txt"
+#: What a worker holds to join one chromosome of every set, a byte of the largest `.esi`: a
+#: twelfth of fifty sets' keys at most, each a string. And to rewrite one set's indexes.
+_BYTES_PER_JOINED_ESI_BYTE = 10
+_BYTES_PER_REMAPPED_ESI_BYTE = 1
+#: A chromosome's variants in one set's axis, and their rows on the joined axis's.
+_KEYS, _ROWS = ".keys.txt", ".rows.npy"
 
 #: A file set's three files, each one's inode, size and time of change.
 _Stamps = list[tuple[int, int, int]]
@@ -99,6 +103,7 @@ def build_ragged_from_besd_sets(
     allow_unverified_eaf: bool = False,
     admission_record: str | Path | None = None,
     n_workers: int = 1,
+    id_separator: str = "::",
 ) -> RaggedBuildResult:
     """Build one Ragged Observed-Only Store from the file sets ``file_sets`` names.
 
@@ -121,7 +126,7 @@ def build_ragged_from_besd_sets(
             eaf_reference_ancestry=eaf_reference_ancestry,
             allow_unverified_eaf=allow_unverified_eaf,
             admission_record=admission_record_for(output_path, admission_record),
-            n_workers=n_workers,
+            n_workers=n_workers, id_separator=id_separator,
         )
         with OpenGWASDBStore.staging(out, overwrite=overwrite) as staged:
             with _spill_beside(staged.path) as spill, owned_pools():
@@ -167,6 +172,8 @@ class _ReadSet(NamedTuple):
     scopes: list[ProbeScopes]
     orientation: EafOrientationReport | None
     provenance: dict[str, Any]
+    #: The chromosomes of its axis, in order.
+    chromosomes: list[str]
 
 
 def _build_release(
@@ -174,15 +181,14 @@ def _build_release(
 ) -> RaggedCSRWriter:
     stamps = [_stamps(file_set.prefix) for file_set in sets]
     probes = [read_epi(besd_member_files(file_set.prefix)[1]) for file_set in sets]
-    ids = [
-        [analysis_id(probe, file_set.tissue) for probe in found]
+    named = [
+        named_probes(found, file_set.tissue, request.id_separator)
         for file_set, found in zip(sets, probes, strict=True)
     ]
+    ids = [[probe.analysis_id for probe in found] for found in named]
     _refuse_shared_ids(sets, ids)
     analyses, se_divisors = analysis_records(
-        [(probe, file_set.tissue) for file_set, found in zip(sets, probes, strict=True)
-         for probe in found],
-        request.analyses_path,
+        [probe for found in named for probe in found], request.analyses_path
     )
     _require_own_tissues(analyses, sets, ids, request.analyses_path)
     record = AdmissionRecord.open(
@@ -195,7 +201,7 @@ def _build_release(
     )
     read = list(ordered_map(_read_set, range(len(sets)), _set_workers(plan), shared=plan))
     counts = record.finish().counts
-    joined = _join_axes(plan)
+    joined = _join_axes(plan, [found.chromosomes for found in read])
     dbsnp = write_variant_axis(
         staged.path, AxisRows(joined), {}, joined, series=CPRA_AXIS, dbsnp=request.dbsnp,
         n_workers=request.n_workers,
@@ -302,9 +308,7 @@ def _read(plan: _SetsPlan, i: int) -> _ReadSet:
     directory = plan.directory(i)
     directory.mkdir()
     csr.spill(directory)
-    (directory / _KEYS).write_text(
-        "".join(f"{variant.alid}\n" for variant in axis.variants), encoding="utf-8"
-    )
+    chromosomes = _write_keys(directory, [variant.alid for variant in axis.variants])
     members.require_unchanged()
     provenance: dict[str, Any] = {
         "prefix": str(file_set.prefix),
@@ -324,7 +328,7 @@ def _read(plan: _SetsPlan, i: int) -> _ReadSet:
             "n_sites": orientation.n_sites,
             **{name: evidence[name] for name in ("outcome", "n_overlap", "r")},
         }
-    return _ReadSet(scopes, orientation, provenance)
+    return _ReadSet(scopes, orientation, provenance, chromosomes)
 
 
 class _Members(NamedTuple):
@@ -355,36 +359,76 @@ def _stamps(prefix: Path) -> _Stamps:
     return [(stat.st_ino, stat.st_size, stat.st_mtime_ns) for stat in found]
 
 
-def _keys(directory: Path) -> list[str]:
-    return (directory / _KEYS).read_text(encoding="utf-8").splitlines()
+def _write_keys(directory: Path, keys: Sequence[str]) -> list[str]:
+    """One set's axis, a file a chromosome, each numbered by its place on it; the
+    chromosomes, in that order. An axis holds each chromosome's variants together."""
+    chromosomes = []
+    for chromosome, run in groupby(keys, key=lambda key: key.partition(":")[0]):
+        path = directory / f"{chromosome}{_KEYS}"
+        if path.exists():
+            raise BesdFileSetError(f"its axis holds chromosome {chromosome} in two places")
+        path.write_text("".join(f"{key}\n" for key in run), encoding="utf-8")
+        chromosomes.append(chromosome)
+    return chromosomes
 
 
-def _join_axes(plan: _SetsPlan) -> list[str]:
+def _join_axes(plan: _SetsPlan, chromosomes: Sequence[Sequence[str]]) -> list[str]:
     """The union of the sets' axes, in spec §4.0's order, and each set's spilled Variant
-    Indexes rewritten as its rows."""
-    keys: set[str] = set()
-    for i in range(len(plan.sets)):
-        keys.update(_keys(plan.directory(i)))
-    joined = sorted_alids(keys)
-    row_of = {key: row for row, key in enumerate(joined)}
-    print(f"Joined axis: {len(joined):,} variants of {len(plan.sets)} file sets")
+    Indexes rewritten as its rows. ``chromosomes`` is each set's (`_write_keys`).
+
+    A worker joins one chromosome of every set, since no key is on two; another then
+    rewrites one set from where each of its chromosomes' variants went."""
+    found = sorted({name for named in chromosomes for name in named})
+    esi_bytes = max(besd_member_files(s.prefix)[0].stat().st_size for s in plan.sets)
     workers = pool_workers(
-        plan.request.n_workers, _BYTES_PER_JOINED_VARIANT * len(joined), what="joining axes",
-        unit="file set", units=len(plan.sets), result_bytes=64,
+        plan.request.n_workers, _BYTES_PER_JOINED_ESI_BYTE * esi_bytes, what="joining axes",
+        unit="chromosome", units=len(found), result_bytes=esi_bytes // 4,
     )
-    for _done in ordered_map(
-        _rewrite_indexes, range(len(plan.sets)), workers, shared=(plan, row_of)
-    ):
+    runs = dict(zip(
+        found, ordered_map(_join_chromosome, found, workers, shared=plan), strict=True
+    ))
+    # Each chromosome's keys are in order, and its first places it among the others.
+    joined: list[str] = []
+    starts: dict[str, int] = {}
+    place = {run[0]: name for name, run in runs.items()}
+    for key in sorted_alids(place):
+        starts[place[key]] = len(joined)
+        joined.extend(runs.pop(place[key]))
+    print(f"Joined axis: {len(joined):,} variants of {len(plan.sets)} file sets")
+    rewriters = pool_workers(
+        plan.request.n_workers, _BYTES_PER_REMAPPED_ESI_BYTE * esi_bytes,
+        what="rewriting Variant Indexes", unit="file set", units=len(plan.sets), result_bytes=64,
+    )
+    shared = (plan, chromosomes, starts, len(joined))
+    for _done in ordered_map(_rewrite_indexes, range(len(plan.sets)), rewriters, shared=shared):
         pass
     return joined
 
 
-def _rewrite_indexes(shared: tuple[_SetsPlan, Mapping[str, int]], i: int) -> None:
-    plan, row_of = shared
+def _join_chromosome(plan: _SetsPlan, chromosome: str) -> list[str]:
+    """One chromosome's variants in every set, in order; where each set's went is left
+    beside its keys."""
+    held: dict[int, list[str]] = {}
+    for i in range(len(plan.sets)):
+        path = plan.directory(i) / f"{chromosome}{_KEYS}"
+        if path.exists():
+            held[i] = path.read_text(encoding="utf-8").splitlines()
+    joined = sorted_alids(key for keys in held.values() for key in keys)
+    row_of = {key: row for row, key in enumerate(joined)}
+    for i, keys in held.items():
+        rows = np.fromiter(map(row_of.__getitem__, keys), dtype=np.int32, count=len(keys))
+        np.save(plan.directory(i) / f"{chromosome}{_ROWS}", rows)
+    return joined
+
+
+def _rewrite_indexes(
+    shared: tuple[_SetsPlan, Sequence[Sequence[str]], Mapping[str, int], int], i: int
+) -> None:
+    plan, chromosomes, starts, n_variants = shared
     directory = plan.directory(i)
-    keys = _keys(directory)
-    rows = np.fromiter(map(row_of.__getitem__, keys), dtype=np.int32, count=len(keys))
-    remap_spilled_variants(directory, rows, len(row_of))
+    rows = [starts[c] + np.load(directory / f"{c}{_ROWS}") for c in chromosomes[i]]
+    variant_of = np.concatenate([np.empty(0, dtype=np.int32), *rows]).astype(np.int32)
+    remap_spilled_variants(directory, variant_of, n_variants)
 
 
 def _joined_orientation(

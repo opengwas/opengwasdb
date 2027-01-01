@@ -15,6 +15,7 @@ import gzip
 import hashlib
 import json
 import re
+import tempfile
 from collections.abc import Sequence
 from functools import partial
 from pathlib import Path
@@ -754,10 +755,11 @@ def test_a_store_of_several_file_sets_answers_as_each_set_s_own_store(
 def _refused(table: Path, genome: Path, **options: Any) -> str:
     """What a build of ``table`` refuses with, having left nothing behind."""
     store = table.parent / "refused.opengwasdb"
+    names = Path(tempfile.mkdtemp(dir=table.parent))
     with pytest.raises(BesdFileSetError) as refusal:
         build_ragged_from_besd_sets(
             table, store, store_id="cpra", release_id="r1", association_coverage="cis",
-            byte_genome=genome, dbsnp=dbsnp_writer_table(table.parent / "dbsnp", genome),
+            byte_genome=genome, dbsnp=dbsnp_writer_table(names / "dbsnp", genome),
             overwrite=True, n_workers=2, **options,
         )
     assert not store.exists() and not list(table.parent.glob(".refused*"))
@@ -830,15 +832,22 @@ def test_an_analyses_table_covers_every_file_set_in_its_own_tissue(
     analyses.write_text(rows.format("blood"), encoding="utf-8")
     said = _refused(table, genome, analyses_path=analyses)
     assert "'p1::liver' has tissue 'blood'" in said and "is 'liver'" in said
-    analyses.write_text(rows.format("liver"), encoding="utf-8")
+    analyses.write_text(rows.format("liver").replace("::", "__"), encoding="utf-8")
+    with pytest.raises(ValueError, match="manifest has IDs not in BESD .*p1__blood"):
+        _refused(table, genome, analyses_path=analyses)
     store = tmp_path / "out.opengwasdb"
     build_ragged_from_besd_sets(
         table, store, store_id="cpra", release_id="r1", association_coverage="cis",
         byte_genome=genome, dbsnp=dbsnp_writer_table(tmp_path / "names", genome),
-        analyses_path=analyses,
+        analyses_path=analyses, id_separator="__",
     )
-    assert analyses_column(store, "sample_size") == {"p1::liver": "200", "p1::blood": "800"}
-    assert analyses_column(store, "tissue") == {"p1::liver": "liver", "p1::blood": "blood"}
+    assert analyses_column(store, "sample_size") == {"p1__liver": "200", "p1__blood": "800"}
+    assert analyses_column(store, "tissue") == {"p1__liver": "liver", "p1__blood": "blood"}
+    with pytest.raises(ValueError, match="id_separator ' '"):
+        build_ragged_from_besd(
+            tmp_path / "liver" / "test", store, store_id="cpra", release_id="r1",
+            association_coverage="cis", tissue="liver", id_separator=" ",
+        )
 
 
 @pytest.mark.parametrize(("phase", "suffix"), [

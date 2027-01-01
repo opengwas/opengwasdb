@@ -21,7 +21,7 @@ from typing import NamedTuple
 import numpy as np
 
 from opengwasdb.build.ordered_pool import ordered_map
-from opengwasdb.encoding.association_codec import AssociationCodec, CellValues, Placement
+from opengwasdb.encoding.association_codec import AssociationCodec, Placement
 from opengwasdb.encoding.codec import StoreCodec, se_residual_codes
 from opengwasdb.encoding.measure import (
     eaf_exception_counts,
@@ -48,9 +48,8 @@ from opengwasdb.store_reader.layout import ASSOCIATION_SEQUENCE_CHUNK
 #: frequency's round trip, and the candidates' codes and masks.
 BAND_CELLS = 1 << 24
 _BYTES_PER_CELL = 160
-#: The exceptions a band returns, in cells per byte: a candidate no whole Analysis of the band
-#: rules out has the exceptions budget's share, each a position, a value and an Analysis.
-_CELLS_PER_RESULT_BYTE = 4
+#: An exception a band returns: a position, a value and an Analysis.
+_BYTES_PER_EXCEPTION = 20
 
 
 @dataclass(frozen=True)
@@ -100,6 +99,13 @@ class _Bands:
         step = max(BAND_CELLS // ASSOCIATION_SEQUENCE_CHUNK, 1) * ASSOCIATION_SEQUENCE_CHUNK
         total = self.csr.n_associations
         return [(lo, min(lo + step, total)) for lo in range(0, total, step)]
+
+    def exception_bytes(self) -> int:
+        """The most a band's exceptions hold: the budget's share of it for each candidate, and
+        every cell of the two Analyses its ends may cut, which rule nothing out."""
+        cut = min(2 * int(np.diff(self.offsets).max(initial=0)), BAND_CELLS)
+        share = int(SE_EXCEPTION_BUDGET * BAND_CELLS)
+        return _BYTES_PER_EXCEPTION * len(SE_RANGE_CANDIDATES) * (share + cut)
 
     def whole_analyses(self, lo: int, hi: int, first: int, n: int) -> np.ndarray:
         """Which of Analyses ``[first, first + n)`` have every cell in ``[lo, hi)``."""
@@ -152,7 +158,7 @@ class _Bands:
         bands = self.flat()
         cost = _SeCost.empty(self.csr.n_analyses)
         workers = self.workers(
-            len(bands), "SE measurement", 20 * BAND_CELLS // _CELLS_PER_RESULT_BYTE
+            len(bands), "SE measurement", self.exception_bytes()
         )
         measured = ordered_map(_measure_band, bands, workers, shared=(self, codec, coefficients))
         for band in measured:
@@ -169,8 +175,8 @@ def _round_trip_codec(encoding: StoreEncoding, baseline: np.ndarray) -> Associat
 
 
 def _eaf_band(bands: _Bands, band: tuple[int, int]) -> tuple[int, dict[float, int]]:
-    cells = bands.csr.cells(bands.offsets, *band)
-    return eaf_exception_counts(cells.variant_index, cells.eaf, bands.baseline)
+    variants, eaf = bands.csr.held(bands.offsets, *band, "variant_index", "eaf")
+    return eaf_exception_counts(variants, eaf, bands.baseline)
 
 
 class _Decoded(NamedTuple):
@@ -182,13 +188,11 @@ class _Decoded(NamedTuple):
 
 
 def _decoded(bands: _Bands, codec: AssociationCodec, lo: int, hi: int) -> _Decoded:
-    cells = bands.csr.cells(bands.offsets, lo, hi)
-    back = codec.round_trip(
-        CellValues(cells.z, cells.se, cells.eaf),
-        Placement.sequence(lo, cells.variant_index, cells.analysis_index, bands.csr.n_analyses),
-        where="the Ragged build's SE fit",
-    )
-    return _Decoded(cells.se, back.eaf, cells.analysis_index)
+    variants, se, eaf = bands.csr.held(bands.offsets, lo, hi, "variant_index", "se", "eaf")
+    analyses = bands.csr.analyses_of(bands.offsets, lo, hi)
+    at = Placement.sequence(lo, variants, analyses, bands.csr.n_analyses)
+    back = codec.round_trip_eaf(eaf, at, where="the Ragged build's SE fit")
+    return _Decoded(se, back, analyses)
 
 
 class _RunSums(NamedTuple):

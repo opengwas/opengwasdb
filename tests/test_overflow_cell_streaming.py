@@ -15,6 +15,8 @@ chosen plan must all be the ones the per-ask path produces.
 
 from __future__ import annotations
 
+import os
+import tracemalloc
 from dataclasses import replace
 from functools import partial
 from itertools import pairwise
@@ -27,6 +29,7 @@ import zarr
 from reader_constants import set_reader_constant
 
 import opengwasdb.store.arrays as store_arrays
+from opengwasdb.encoding import codec
 from opengwasdb.encoding.sd_units import PhenotypeSd
 from opengwasdb.layouts.ragged import own_plan, zarr_csr
 from opengwasdb.layouts.ragged.zarr_csr import RaggedCSRWriter
@@ -263,28 +266,37 @@ def test_an_analysis_added_after_a_derivation_drops_the_baseline() -> None:
 @pytest.mark.parametrize("workers", [1, 3])
 def test_a_plan_decided_in_bands_is_the_whole_component_s(tmp_path, monkeypatch, workers) -> None:
     """`decide_own_plan` is the plan and the SE model of the writer's own whole-component
-    measurements, whatever the bands and workers, and each pass reads a cell once."""
+    measurements, whatever the bands and workers; each pass reads the planes it needs, each
+    cell once, and given workers, in them."""
     monkeypatch.setattr(own_plan, "ASSOCIATION_SEQUENCE_CHUNK", 500)
     set_reader_constant(monkeypatch, store_layout, "ASSOCIATION_SEQUENCE_CHUNK", 500)
     whole = _model_writer(_SIZES)
     encoding = _residual_se_encoding(whole, len(_SIZES))
     monkeypatch.setattr(own_plan, "BAND_CELLS", 1000)
-    read: list[int] = []
-    cells = RaggedCSRWriter.cells
+    log = tmp_path / "read.txt"  # a file, which a forked worker's reads reach too
+    held = RaggedCSRWriter.held
 
-    def counted(self, offsets, lo, hi):
-        read.append(hi - lo)
-        return cells(self, offsets, lo, hi)
+    def counted(self, offsets, lo, hi, *planes):
+        with log.open("a") as handle:
+            handle.write(f"{os.getpid()} {lo} {hi} {' '.join(planes)}\n")
+        return held(self, offsets, lo, hi, *planes)
 
-    monkeypatch.setattr(RaggedCSRWriter, "cells", counted)
+    monkeypatch.setattr(RaggedCSRWriter, "held", counted)
     banded = _model_writer(_SIZES)
     plan = own_plan.decide_own_plan(banded, n_plane=False, n_workers=workers)
     assert plan.encoding == encoding
     whole.flush(tmp_path, encoding)
     np.testing.assert_array_equal(plan.se_coefficients, _stored(tmp_path)["se_coefficients"])
-    if workers == 1:  # a forked worker counts in its own memory
-        assert len(read) > 3 * 2, "the fixture is more than one band a pass"
-        assert sum(read) == 3 * banded.n_associations  # frequencies, the fit, the measurement
+    reads = [line.split(maxsplit=3) for line in log.read_text().splitlines()]
+    frequencies = [r for r in reads if r[3] == "variant_index eaf"]
+    errors = [r for r in reads if r[3] == "variant_index se eaf"]
+    assert len(frequencies) + len(errors) == len(reads) and len(frequencies) > 2
+    covered = {name: sorted((int(lo), int(hi)) for _, lo, hi, _ in found)
+               for name, found in (("frequencies", frequencies), ("errors", errors))}
+    n = banded.n_associations
+    assert sum(hi - lo for lo, hi in covered["frequencies"]) == n
+    assert sum(hi - lo for lo, hi in covered["errors"]) == 2 * n  # the fit, the measurement
+    assert (str(os.getpid()) in {pid for pid, *_ in reads}) == (workers == 1)
 
 
 def test_a_plan_rules_out_a_range_as_the_whole_component_does(monkeypatch) -> None:
@@ -331,9 +343,9 @@ def test_spilled_cells_flush_as_held_ones_do(tmp_path) -> None:
         zarr_csr.remap_spilled_variants(directory, rows.astype(np.int32), n_joined)
         adopted.adopt_spill(directory)
         for a, b in pairwise(part.offsets.tolist()):
-            held = part.cells(part.offsets, a, b)
+            at, *values = part.held(part.offsets, a, b, "variant_index", "z", "se", "eaf")
             together.add_analysis(
-                rows[held.variant_index].astype(np.int32), held.z, held.se, held.eaf,
+                rows[at].astype(np.int32), *values,
                 phenotype_sd=PhenotypeSd.APPLIED,
             )
     assert adopted.offsets.tolist() == together.offsets.tolist() and adopted.n_analyses == 4
@@ -354,3 +366,16 @@ def test_spilled_cells_flush_as_held_ones_do(tmp_path) -> None:
         remap(np.arange(n_joined), n_joined - 1)
     with pytest.raises(ValueError, match="on another axis"):
         remap(np.arange(_N_VARIANTS), n_joined)
+
+
+def test_a_baseline_block_reads_its_slice_of_a_run_and_not_the_run() -> None:
+    """A genome-wide Analysis reaches every block: each looks its bounds up in the run as it
+    is held, where a bound of another dtype has numpy convert all of it, a block at a time."""
+    run = np.arange(1_000_000, dtype=np.int32)
+    tracemalloc.start()
+    try:
+        found = codec._first_at(run, np.array([10, 20]))
+        _size, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert found.tolist() == [10, 20] and peak < run.nbytes // 10

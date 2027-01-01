@@ -551,10 +551,17 @@ def _check_group(
         ends[:, position - lo] = run[0], run[-1]
         # Nothing of the run is below a grid point at or before its first variant, and all
         # of it below one past its last: only those between are looked up.
-        inner = slice(*np.searchsorted(grid, (run[0], run[-1]), side="right"))
-        before[inner] += np.searchsorted(run, grid[inner], side="left")
+        inner = slice(*np.searchsorted(grid, ends[:, position - lo], side="right"))
+        before[inner] += _first_at(run, grid[inner])
         before[inner.stop :] += run.size
     return ends[0], ends[1], before
+
+
+def _first_at(run: np.ndarray, variants: np.ndarray) -> np.ndarray:
+    """Where each of ``variants`` would go in the sorted ``run``. Asked in the run's dtype:
+    for any other, numpy converts the whole run first, which reads it all for each block."""
+    found: np.ndarray = np.searchsorted(run, variants.astype(run.dtype), side="left")
+    return found
 
 
 def _block_medians(runs: _CheckedRuns, block: tuple[int, int]) -> np.ndarray:
@@ -595,7 +602,7 @@ def _gather_block(runs: _CheckedRuns, first: int, last: int) -> tuple[np.ndarray
     value_parts: list[np.ndarray] = []
     for position in np.flatnonzero((runs.first < last) & (runs.last >= first)).tolist():
         run = np.asarray(runs.indices[position])
-        start, stop = np.searchsorted(run, (first, last), side="left")
+        start, stop = _first_at(run, np.array([first, last]))
         index_parts.append(run[start:stop])
         value_parts.append(np.asarray(runs.values[position])[start:stop])
     if not index_parts:

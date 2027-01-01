@@ -2420,6 +2420,9 @@ def build_ragged_besd_command(
         "those the Store is written across; each pool is capped by a quarter of available "
         "memory",
     ),
+    id_separator: str = typer.Option(
+        "::", help="What joins a probe and its tissue in an Analysis id, <probe>::<tissue>"
+    ),
 ) -> None:
     """Build a Ragged Observed-Only store from BESD files.
 
@@ -2443,6 +2446,7 @@ def build_ragged_besd_command(
         "eaf_reference_ancestry": eaf_reference_ancestry,
         "allow_unverified_eaf": allow_unverified_eaf, "admission_record": admission_record,
         "byte_genome": byte_genome, "dbsnp": dbsnp, "n_workers": _default_workers(n_workers),
+        "id_separator": id_separator,
     }
     one_set: dict[str, Any] = {
         "tissue": tissue or None, "chain_file": chain_file, "indel_references": indel_references,

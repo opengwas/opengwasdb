@@ -28,7 +28,8 @@ frequency a variant, and each tissue's is its own.
    over that set's frequencies, against a reference read once for all of them, and a set that
    fails it stops the build, by name. Each Analysis's
    evidence is its own set's.
-4. **An Analysis is `<probe>::<tissue>`.** An id two sets hold is refused, naming both: they are
+4. **An Analysis is `<probe>::<tissue>`**, or joined by `--id-separator`: a Store registry may
+   refuse a colon in an id. An id two sets hold is refused, naming both: they are
    never merged. One `--analyses` table covers every set, and a row whose `tissue` is not its
    set's is refused.
 5. **It is for 0.4.0 builds on GRCh38.** `--tissue`, `--indel-references`, `--sample-size-table`,
