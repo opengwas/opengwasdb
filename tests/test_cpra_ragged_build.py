@@ -12,8 +12,10 @@ builder <-> reader round trip of each Ragged builder at 0.4.0.
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import re
+import tempfile
 from collections.abc import Sequence
 from functools import partial
 from pathlib import Path
@@ -21,17 +23,26 @@ from typing import Any
 
 import pytest
 from ogquery.genome import ByteGenome, write_byte_genome
+from ogquery.release import open_release
 
 from opengwasdb.admission.record import admission_record_for
+from opengwasdb.build import eaf_orientation
+from opengwasdb.build.eaf_orientation import DEFAULT_MIN_OVERLAP
+from opengwasdb.layouts.ragged import build_besd_sets
+from opengwasdb.layouts.ragged.besd_file_sets import BesdFileSetError, read_file_sets
 from opengwasdb.layouts.ragged.build_besd import build_ragged_from_besd
+from opengwasdb.layouts.ragged.build_besd_sets import build_ragged_from_besd_sets
 from opengwasdb.readers.indel_references import IndelReferences
+from opengwasdb.validation import validate_store
 from opengwasdb.variants.routing.lift_rsid import LiftRsidCheck
 from tests.admission_helpers import lift_collision_ledger
 from tests.besd_fixtures import write_besd_sparse_3f, write_epi, write_esi
 from tests.cpra_genome import contig
 from tests.cpra_stores import (
+    analyses_column,
     assert_records_its_observed_floors,
     assert_values,
+    axis_cpras,
     dropped,
     manifest_drops,
     source_cpras,
@@ -615,3 +626,287 @@ def test_an_indel_reference_table_that_cannot_be_trusted_is_refused(
     with pytest.raises(ValueError, match="lacks or repeats"):
         IndelReferences(table)
     assert not (tmp_path / "out").exists()
+
+
+# ── Ragged BESD, several file sets in one Store (ADR 0130) ───────────────────
+
+#: Each tissue's own frequencies and its own variants, with each indel's reference named.
+_TISSUES = {
+    "liver": ([
+        *_GRCH38,
+        # Named a deletion in this set: 1:100004:CA:C, a1 A the ALT.
+        (("1", 100_007, "A", "AA", "0.3"), (0.1, 0.05)),
+        # Strong enough for a Top-Hit tier: z = 7.
+        (("1", 100_015, "T", "C", "0.25"), (0.7, 0.1)),
+    ], [("1", 100_007, "AA", "A")]),
+    "blood": ([
+        # Before every variant of liver's on the axis: liver's Variant Indexes all move.
+        (("1", 20_045, "C", "T", "0.15"), (0.6, 0.1)),
+        # Liver's 1:100011:C:T, at blood's own frequency, and its effect the other way.
+        (("1", 100_011, "T", "C", "0.02"), (-0.9, 0.1)),
+        # Liver's 1:100009:G:A twice over, so blood keeps neither; liver keeps its own.
+        (("1", 100_009, "G", "A", "0.5"), (0.3, 0.1)),
+        (("1", 100_009, "A", "G", "0.5"), (0.3, 0.1)),
+        # The same indel row as liver's, which blood's own table names an insertion.
+        (("1", 100_007, "A", "AA", "0.35"), (0.1, 0.05)),
+        (("3", 20_005, "C", "T", "0.45"), (0.2, 0.1)),
+    ], [("1", 100_007, "A", "AA")]),
+}
+
+
+def _file_sets(tmp: Path, tissues: dict[str, tuple[list, list]] = _TISSUES) -> Path:
+    """A table of a file set a tissue, its paths relative to it; every set's probe is p1."""
+    tmp.mkdir(exist_ok=True)
+    lines = ["besd_prefix\ttissue\tindel_references"]
+    for tissue, (rows, indels) in tissues.items():
+        _file_set(tmp / tissue, rows)
+        named = _indel_table(tmp / f"{tissue}.indels.tsv", indels).name if indels else ""
+        lines.append(f"{tissue}/test\t{tissue}\t{named}")
+    table = tmp / "sets.tsv"
+    table.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return table
+
+
+def _sets_args(source: Path, store: Path, workers: int) -> list[str]:
+    return [
+        "build-ragged-besd", str(source), str(store), "--n-workers", str(workers),
+        "--admission-record", str(admission_record_for(store)), "--store-id", "cpra",
+        "--release-id", "r1", "--association-coverage", "cis", "--store-esi-eaf",
+    ]
+
+
+def _answers(found: Any, cpras: Sequence[str], ids: Sequence[str]) -> dict[Any, list[float]]:
+    return {
+        (ids[int(a)], cpras[int(v)]): [float(z), float(se), float(eaf)]
+        for a, v, z, se, eaf in zip(
+            *(found[name] for name in ("analysis_index", "variant_index", "z", "se", "eaf")),
+            strict=True,
+        )
+    }
+
+
+def _queried(store: Path) -> tuple[dict, dict, dict]:
+    """What the release answers of each Analysis, of each variant, and of its top hits, each
+    ``{(analysis, cpra): [z, se, eaf]}``."""
+    cpras = axis_cpras(store)
+    with open_release(store).query() as q:
+        ids = [row["analysis_id"] for row in q.analyses_table().values()]
+        read = partial(_answers, cpras=cpras, ids=ids)
+        by_variant: dict[Any, list[float]] = {}
+        for cpra in cpras:
+            by_variant |= read(q.phewas(cpra))
+        return read(q.analysis(ids)), by_variant, read(q.top_hits(threshold=5e-8))
+
+
+@pytest.mark.parametrize("workers", [1, 3])
+def test_a_store_of_several_file_sets_answers_as_each_set_s_own_store(
+    genome: Path, tmp_path: Path, workers: int
+) -> None:
+    """Every Analysis answers what the Store of its own set does, by Analysis, by variant
+    and as top hits, and a variant both tissues measured has each one's own frequency."""
+    table = _file_sets(tmp_path / "sets")
+    joined = tmp_path / "joined.opengwasdb"
+    run_ragged_writer(
+        [*_sets_args(table, joined, workers), "--file-sets"], genome, tmp_path / "dbsnp"
+    )
+    alone: list[dict] = [{}, {}, {}]
+    drops: dict[str, dict[str, int]] = {}
+    axes = {}
+    for tissue in _TISSUES:
+        store = tmp_path / f"{tissue}.opengwasdb"
+        run_ragged_writer([
+            *_sets_args(table.parent / tissue / "test", store, 1), "--tissue", tissue,
+            "--indel-references", str(table.parent / f"{tissue}.indels.tsv"),
+        ], genome, tmp_path / f"dbsnp-{tissue}")
+        for held, found in zip(alone, _queried(store), strict=True):
+            held |= found
+        drops |= dropped(store)
+        axes[tissue] = axis_cpras(store)
+    # The fixture holds what it names: neither axis holds the other, they share a variant,
+    # a set drops what the other keeps, and each has a top hit.
+    liver, blood = (set(axes[tissue]) for tissue in _TISSUES)
+    assert liver - blood and blood - liver and liver & blood == {"1:100011:C:T"}
+    assert "1:100009:G:A" in liver and drops["p1::blood"] == {"off_axis": 2}
+    assert {analysis for analysis, _ in alone[2]} == {"p1::liver", "p1::blood"}
+
+    for got, want in zip(_queried(joined), alone, strict=True):
+        assert sorted(got) == sorted(want)
+        for cell, values_ in want.items():
+            assert got[cell][0] == values_[0], cell
+            # SE and frequency are coded against the whole Store's model (spec §6a).
+            assert got[cell] == pytest.approx(values_, rel=5e-3), cell
+    shared = _queried(joined)[1]
+    assert shared["p1::liver", "1:100011:C:T"][2] == pytest.approx(0.7, rel=5e-3)
+    assert shared["p1::blood", "1:100011:C:T"][2] == pytest.approx(0.02, rel=5e-3)
+    assert dropped(joined) == drops
+    assert set(axis_cpras(joined)) == liver | blood
+    assert validate_store(joined).errors == []
+    # Provenance names each set, in the table's order, and the files it was read from.
+    manifest = json.loads((joined / "manifest.json").read_text())
+    named = manifest["provenance"]["source_besd_file_sets"]
+    assert [(s["tissue"], s["n_associations"]) for s in named] == [("liver", 5), ("blood", 4)]
+    for found in named:
+        for suffix, digest in found["sha256"].items():
+            member = Path(found["prefix"]).with_suffix(f".{suffix}")
+            assert hashlib.sha256(member.read_bytes()).hexdigest() == digest
+    assert not list(tmp_path.glob(".joined*"))  # neither a spill nor a stage is left
+
+
+def _refused(table: Path, genome: Path, **options: Any) -> str:
+    """What a build of ``table`` refuses with, having left nothing behind."""
+    store = table.parent / "refused.opengwasdb"
+    names = Path(tempfile.mkdtemp(dir=table.parent))
+    with pytest.raises(BesdFileSetError) as refusal:
+        build_ragged_from_besd_sets(
+            table, store, store_id="cpra", release_id="r1", association_coverage="cis",
+            byte_genome=genome, dbsnp=dbsnp_writer_table(names / "dbsnp", genome),
+            overwrite=True, n_workers=2, **options,
+        )
+    assert not store.exists() and not list(table.parent.glob(".refused*"))
+    return str(refusal.value)
+
+
+def test_a_set_whose_frequencies_run_against_the_reference_is_refused_by_name(
+    genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each set's frequencies are checked on their own: one that reports the other allele's
+    stops the build naming that set, however many agree. The reference is read once."""
+    # 600 T>C sites on the genome's background, whose reference frequencies vary.
+    freqs = {30_001 + 4 * i: 0.05 + 0.9 * ((i * 37) % 600) / 600 for i in range(600)}
+    assert len(freqs) >= DEFAULT_MIN_OVERLAP
+    assert ByteGenome.open(genome).fetch("1", 30_000, 30_001) == "T"
+    reference = tmp_path / "reference.tsv"
+    # By ALID, each the frequency of its A1, C: the ALT here.
+    reference.write_text(
+        "alid\teaf\n" + "".join(f"1:{p}:C:T\t{f:.6f}\n" for p, f in freqs.items())
+    )
+    agreeing = [(("1", p, "C", "T", f"{f:.6f}"), (0.2, 0.1)) for p, f in freqs.items()]
+    flipped = [(("1", p, "C", "T", f"{1 - f:.6f}"), (0.2, 0.1)) for p, f in freqs.items()]
+    table = _file_sets(tmp_path / "sets", {"liver": (agreeing, []), "blood": (flipped, [])})
+    said = _refused(table, genome, store_esi_eaf=True, eaf_reference=reference)
+    assert "tissue 'blood'" in said and "anti-correlated with the reference" in said
+    assert "liver" not in said
+    # With the frequencies as the reference has them, the same two sets build.
+    write_esi(table.parent / "blood" / "test.esi", [
+        {"chr": c, "snp_id": f"rs{i}", "bp": bp, "a1": a1, "a2": a2, "freq": f}
+        for i, ((c, bp, a1, a2, f), _) in enumerate(agreeing)
+    ])
+    reads: list[str] = []
+    rows = eaf_orientation.iter_eaf_reference
+
+    def counted(path: Path, **options: Any) -> Any:
+        reads.append(str(path))
+        return rows(path, **options)
+
+    monkeypatch.setattr(eaf_orientation, "iter_eaf_reference", counted)
+    built = build_ragged_from_besd_sets(
+        table, tmp_path / "built.opengwasdb", store_id="cpra", release_id="r1",
+        association_coverage="cis", byte_genome=genome, store_esi_eaf=True,
+        dbsnp=dbsnp_writer_table(tmp_path / "dbsnp", genome), eaf_reference=reference,
+    )
+    assert (built.n_analyses, built.n_associations) == (2, 1_200)
+    assert reads == [str(reference)]
+    assert set(analyses_column(tmp_path / "built.opengwasdb", "eaf_orientation").values()) == {
+        "passed"
+    }
+
+
+def test_an_analysis_two_file_sets_hold_is_refused_naming_both(
+    genome: Path, tmp_path: Path
+) -> None:
+    table = _file_sets(tmp_path)
+    text = table.read_text(encoding="utf-8")
+    table.write_text(text.replace("\tblood\t", "\tliver\t"), encoding="utf-8")
+    said = _refused(table, genome)
+    assert "'p1::liver'" in said
+    assert str(tmp_path / "liver" / "test") in said and str(tmp_path / "blood" / "test") in said
+
+
+def test_an_analyses_table_covers_every_file_set_in_its_own_tissue(
+    genome: Path, tmp_path: Path
+) -> None:
+    """One `--analyses` table names every set's Analyses, in any order, each with its own
+    sample size; a row that gives another set's tissue is refused."""
+    table, analyses = _file_sets(tmp_path), tmp_path / "analyses.tsv"
+    rows = "analysis_id\ttissue\tsample_size\np1::blood\tblood\t800\np1::liver\t{}\t200\n"
+    analyses.write_text(rows.format("blood"), encoding="utf-8")
+    said = _refused(table, genome, analyses_path=analyses)
+    assert "'p1::liver' has tissue 'blood'" in said and "is 'liver'" in said
+    analyses.write_text(rows.format("liver").replace("::", "__"), encoding="utf-8")
+    with pytest.raises(ValueError, match="manifest has IDs not in BESD .*p1__blood"):
+        _refused(table, genome, analyses_path=analyses)
+    store = tmp_path / "out.opengwasdb"
+    build_ragged_from_besd_sets(
+        table, store, store_id="cpra", release_id="r1", association_coverage="cis",
+        byte_genome=genome, dbsnp=dbsnp_writer_table(tmp_path / "names", genome),
+        analyses_path=analyses, id_separator="__",
+    )
+    assert analyses_column(store, "sample_size") == {"p1__liver": "200", "p1__blood": "800"}
+    assert analyses_column(store, "tissue") == {"p1__liver": "liver", "p1__blood": "blood"}
+    with pytest.raises(ValueError, match="id_separator ' '"):
+        build_ragged_from_besd(
+            tmp_path / "liver" / "test", store, store_id="cpra", release_id="r1",
+            association_coverage="cis", tissue="liver", id_separator=" ",
+        )
+
+
+@pytest.mark.parametrize(("phase", "suffix"), [
+    ("ingest_besd", "esi"),
+    # After the parent took each probe's gene and position from it, and before a worker
+    # reads it: the same probes, so only the file itself says it is another.
+    ("analysis_records", "epi"),
+])
+def test_a_file_set_that_changes_while_it_is_read_is_refused(
+    genome: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str, suffix: str
+) -> None:
+    table = _file_sets(tmp_path)
+    real = getattr(build_besd_sets, phase)
+
+    def rewritten(*args: Any) -> Any:
+        found = real(*args)
+        with (tmp_path / "blood" / f"test.{suffix}").open("a") as handle:
+            handle.write("\n")
+        return found
+
+    monkeypatch.setattr(build_besd_sets, phase, rewritten)
+    assert "its files changed while the build read them" in _refused(table, genome)
+
+
+@pytest.mark.parametrize(("old", "new", "said"), [
+    ("indel_references", "indel_reference", "its header is"),
+    ("besd_prefix\ttissue", "tissue\ttissue", "its header is"),
+    ("\tblood\t", "\t \t", ":3: tissue is blank"),
+    ("blood/test", "liver/test", "liver/test"),
+    ("blood/test", "absent/test", "absent/test.esi"),
+    ("blood.indels.tsv", "absent.tsv", "absent.tsv"),
+    ("\tblood\tblood.indels.tsv", "\tblood", "cells"),
+])
+def test_a_table_of_file_sets_that_cannot_be_trusted_is_refused(
+    tmp_path: Path, old: str, new: str, said: str
+) -> None:
+    table = _file_sets(tmp_path)
+    assert [s.tissue for s in read_file_sets(table)] == list(_TISSUES)
+    text = table.read_text(encoding="utf-8")
+    assert old in text
+    table.write_text(text.replace(old, new, 1), encoding="utf-8")
+    with pytest.raises(BesdFileSetError, match=re.escape(said)):
+        read_file_sets(table)
+
+
+@pytest.mark.parametrize("given", [
+    ["--tissue", "liver"], ["--indel-references", "indels.tsv"], ["--source-build", "hg19"],
+    ["--sample-size-table", "n.tsv"], [],
+])
+def test_an_option_several_file_sets_have_no_one_meaning_for_is_refused(
+    genome: Path, tmp_path: Path, given: list[str]
+) -> None:
+    from typer.testing import CliRunner
+
+    from opengwasdb.cli.main import app
+
+    store = tmp_path / "out.opengwasdb"
+    args = [*_sets_args(tmp_path / "sets.tsv", store, 1), "--file-sets", *given]
+    if given:
+        args += ["--byte-genome", str(genome), "--dbsnp", str(genome)]
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 2 and not store.exists(), result.output

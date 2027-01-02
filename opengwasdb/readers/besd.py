@@ -51,6 +51,7 @@ __all__ = [
     "BesdProbeReader",
     "BesdSource",
     "besd_member_files",
+    "forget_besd_sources",
     "load_besd_source",
 ]
 
@@ -111,6 +112,12 @@ class BesdSource:
         probe cost OGS-00027's build longer than reading every probe."""
         present: np.ndarray = self.alid != ""
         return present
+
+    @cached_property
+    def rsid(self) -> np.ndarray:
+        """Each row's SNP ID where it is an rsid, else blank; worked out once per file set,
+        as `has_canonical_variant` is, where a probe's read did it for each association."""
+        return np.array([s if s.startswith("rs") else "" for s in self.snp_id], dtype=object)
 
     def a1_frequencies(self) -> np.ndarray:
         """Each row's frequency of its canonical A1, the orientation ancestry reads."""
@@ -176,6 +183,12 @@ def load_besd_source(
     esi, epi, _besd = besd_member_files(prefix)
     stamps = tuple((member.stat().st_size, member.stat().st_mtime_ns) for member in (esi, epi))
     return _load(Path(prefix).resolve(), liftover, indel_references, stamps)
+
+
+def forget_besd_sources() -> None:
+    """Let go of every file set `load_besd_source` holds, each several GB for a tissue: for
+    a process that reads one after another."""
+    _load.cache_clear()
 
 
 @lru_cache(maxsize=4)
@@ -403,7 +416,6 @@ class BesdProbeReader:
             z = np.where((se > 0) & np.isfinite(se), beta / se, np.nan)
         flipped = source.flipped[rows]
         z, eaf = swap(flipped, z, source.af[rows])
-        snp_ids = source.snp_id[rows].tolist()
         yield ReaderBatch(
             alid=source.alid[rows],
             source_row=rows,
@@ -413,7 +425,7 @@ class BesdProbeReader:
             eaf=eaf,
             imputation_score=np.full(len(rows), np.nan),
             imputation_status=np.full(len(rows), _UNDECLARED_SCORE, dtype=object),
-            rsid=np.array([s if s.startswith("rs") else "" for s in snp_ids], dtype=object),
+            rsid=source.rsid[rows],
             ref=source.a2[rows],
             alt=source.a1[rows],
             key_prefix="esi:",

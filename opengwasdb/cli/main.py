@@ -2384,6 +2384,22 @@ def ld_panel_digest_command(
     typer.echo(digest)
 
 
+_FILE_SETS_OPTION = Annotated[bool, typer.Option(
+    "--file-sets",
+    help="BESD_PREFIX is a table of file sets to build one Store from (ADR 0130): a TSV "
+    "with besd_prefix and tissue columns and, where its indels' references are known, "
+    "indel_references",
+)]
+_BESD_WORKERS_OPTION = Annotated[int | None, typer.Option(
+    help="Forked workers (default: every usable CPU): the file sets read at once, and "
+    "those the Store is written across; each pool is capped by a quarter of available "
+    "memory",
+)]
+_ID_SEPARATOR_OPTION = Annotated[str, typer.Option(
+    help="What joins a probe and its tissue in an Analysis id, <probe>::<tissue>",
+)]
+
+
 @app.command("build-ragged-besd")
 def build_ragged_besd_command(
     besd_prefix: Path,
@@ -2408,43 +2424,68 @@ def build_ragged_besd_command(
     byte_genome: Path | None = _BYTE_GENOME_OPTION,
     dbsnp: _BUILD_DBSNP_OPTION = None,
     indel_references: _INDEL_REFERENCES_OPTION = None,
+    file_sets: _FILE_SETS_OPTION = False,
+    n_workers: _BESD_WORKERS_OPTION = None,
+    id_separator: _ID_SEPARATOR_OPTION = "::",
 ) -> None:
     """Build a Ragged Observed-Only store from BESD files.
 
-    BESD_PREFIX is the path without extension. --source-build hg19 lifts its coordinates
-    to hg38. --analyses overlays Analytical and Attribution Metadata from a manifest.
+    BESD_PREFIX is the path without extension, or with --file-sets a table of several
+    file sets, each with its own tissue, frequencies and indel references.
+    --source-build hg19 lifts its coordinates to hg38. --analyses overlays Analytical
+    and Attribution Metadata from a manifest.
     --association-coverage is required: the file set does not say what it retained
     (issue #298). --store-esi-eaf stores the .esi frequency per association, checked
     once against --eaf-reference (ADR 0067).
     Format 0.4.0 needs --byte-genome and its derived --dbsnp table, and drops an indel
     --indel-references does not name (ADR 0129).
     """
+    shared: dict[str, Any] = {
+        "store_id": store_id, "release_id": release_id,
+        "association_coverage": association_coverage, "analyses_path": analyses,
+        "overwrite": overwrite, "store_esi_eaf": store_esi_eaf, "eaf_reference": eaf_reference,
+        "eaf_reference_ancestry": eaf_reference_ancestry,
+        "allow_unverified_eaf": allow_unverified_eaf, "admission_record": admission_record,
+        "byte_genome": byte_genome, "dbsnp": dbsnp, "n_workers": _default_workers(n_workers),
+        "id_separator": id_separator,
+    }
+    one_set: dict[str, Any] = {
+        "tissue": tissue or None, "chain_file": chain_file, "indel_references": indel_references,
+        "variant_reference": variant_reference, "sample_size_table": sample_size_table,
+    }
+    if file_sets:
+        _refuse_one_set_options(one_set, source_build, byte_genome, dbsnp)
+    else:
+        shared |= {"source_build": source_build, **one_set}
+    _echo_ragged_summary(_build_besd(besd_prefix, output_path, shared, file_sets=file_sets))
+
+
+def _build_besd(
+    source: Path, output_path: Path, options: dict[str, Any], *, file_sets: bool
+) -> RaggedBuildResult:
     from opengwasdb.layouts.ragged.build_besd import build_ragged_from_besd
+    from opengwasdb.layouts.ragged.build_besd_sets import build_ragged_from_besd_sets
 
     with _ragged_dbsnp_errors():
-        result = build_ragged_from_besd(
-            besd_prefix,
-            output_path,
-            store_id=store_id,
-            release_id=release_id,
-            association_coverage=association_coverage,
-            analyses_path=analyses,
-            tissue=tissue or None,
-            source_build=source_build,
-            overwrite=overwrite,
-            chain_file=chain_file,
-            variant_reference=variant_reference,
-            sample_size_table=sample_size_table,
-            store_esi_eaf=store_esi_eaf,
-            eaf_reference=eaf_reference,
-            eaf_reference_ancestry=eaf_reference_ancestry,
-            allow_unverified_eaf=allow_unverified_eaf,
-            admission_record=admission_record,
-            byte_genome=byte_genome,
-            dbsnp=dbsnp,
-            indel_references=indel_references,
-        )
-    _echo_ragged_summary(result)
+        if file_sets:
+            return build_ragged_from_besd_sets(source, output_path, **options)
+        return build_ragged_from_besd(source, output_path, **options)
+
+
+def _refuse_one_set_options(
+    one_set: dict[str, Any], source_build: str, byte_genome: Path | None, dbsnp: Path | None
+) -> None:
+    """Refuse the options a build of several file sets has no one meaning for: each set's
+    tissue and indel references are its table's, and the sets are on GRCh38, built at 0.4.0."""
+    from opengwasdb.store_reader.assembly import normalise_build
+
+    given = [f"--{name.replace('_', '-')}" for name, value in one_set.items() if value]
+    if given:
+        raise typer.BadParameter(f"{', '.join(given)} cannot be given with --file-sets (ADR 0130)")
+    if normalise_build(source_build) != "hg38":
+        raise typer.BadParameter("--file-sets are read on GRCh38, never lifted (ADR 0130)")
+    if byte_genome is None or dbsnp is None:
+        raise typer.BadParameter("--file-sets needs --byte-genome and --dbsnp (ADR 0130)")
 
 
 @app.command("build-ragged-ssf")

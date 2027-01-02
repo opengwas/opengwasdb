@@ -446,7 +446,7 @@ def test_side_tables_charge_a_table_that_outgrows_one_chunk_at_padded_size() -> 
         index = rng.integers(0, 10**9, size=count) * 2
         index.sort()
         value = (rng.standard_normal(count) * 0.1).astype(np.float32)
-        cost = se_module._SideTableCost(_COMPRESSOR, 1)
+        cost = se_module.SideTableCost(_COMPRESSOR, 1)
         cost.add(index, value, np.zeros(count, dtype=np.int64))
         _, charged = cost.finish()
         chunk = min(count, 200_000)

@@ -403,7 +403,7 @@ class AssociationCodec:
         z_overflow = ZOverflowBuilder()
         z = self._codec.encode_z(values.z, positions=at.positions, overflow=z_overflow)
         eaf_exceptions = EafExceptionBuilder()
-        eaf = self._encode_eaf(values, at, eaf_exceptions, where, carried)
+        eaf = self._encode_eaf(values.eaf, at, eaf_exceptions, where, carried)
         se_exceptions = SeExceptionBuilder()
         se = self._encode_se(values, at, eaf, eaf_exceptions, se_exceptions, carried)
         imputed = None if values.imputed is None else np.asarray(values.imputed, dtype=np.uint8)
@@ -433,20 +433,31 @@ class AssociationCodec:
             )
         return Decoded(decoder.decode_z(encoded.z, positions=at.positions), se, eaf)
 
+    def round_trip_eaf(self, eaf: np.ndarray, at: Placement, *, where: str) -> np.ndarray:
+        """`round_trip`'s frequencies alone, for a caller whose cells were judged already
+        (`storable`) and that asks nothing of their `z`."""
+        require_parallel((("eaf", eaf), *at.per_cell), where=where)
+        exceptions = EafExceptionBuilder()
+        codes = self._encode_eaf(eaf, at, exceptions, where)
+        decoder = SideTables(
+            ZOverflowBuilder().table(), exceptions.table(), SeExceptionBuilder().table()
+        ).decoder(self.plan)
+        return self._decoded_eaf(decoder, codes, None, at, np.shape(eaf))
+
     # ── the planes, in order ────────────────────────────────────────────────
 
     def _encode_eaf(
         self,
-        values: CellValues,
+        eaf: np.ndarray | None,
         at: Placement,
         exceptions: EafExceptionBuilder,
         where: str,
         carried: np.ndarray | None = None,
     ) -> np.ndarray | None:
-        if values.eaf is None:
+        if eaf is None:
             return None
         if self.plan.eaf.is_absent:
-            held = int(np.count_nonzero(~np.isnan(np.asarray(values.eaf))))
+            held = int(np.count_nonzero(~np.isnan(np.asarray(eaf))))
             if held:
                 raise ValueError(
                     f"{where}: {held:,} cell(s) carry a frequency, but the plan declares "
@@ -454,8 +465,8 @@ class AssociationCodec:
                 )
             return None
         return self._codec.encode_eaf(
-            values.eaf,
-            baseline=self._per_cell(self._baseline, at, np.shape(values.eaf)),
+            eaf,
+            baseline=self._per_cell(self._baseline, at, np.shape(eaf)),
             positions=at.positions,
             exceptions=exceptions,
             exact=carried,

@@ -21,9 +21,11 @@ from __future__ import annotations
 import csv
 import logging
 import math
+import re
 from collections import Counter
-from collections.abc import Callable, Container, Iterable, Mapping
+from collections.abc import Callable, Container, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, NamedTuple
@@ -31,7 +33,6 @@ from typing import Any, NamedTuple
 import numpy as np
 
 from opengwasdb.admission import (
-    AdmissionCounts,
     AdmissionRecord,
     AnalysisRules,
     Gate,
@@ -40,7 +41,11 @@ from opengwasdb.admission import (
 )
 from opengwasdb.admission.declared import declared_rules
 from opengwasdb.build.cpra_build import CpraBuild, CpraDeclarations, named_build
-from opengwasdb.build.eaf_orientation import EafOrientationReport, apply_orientation_evidence
+from opengwasdb.build.eaf_orientation import (
+    EafOrientationReport,
+    EafReference,
+    apply_orientation_evidence,
+)
 from opengwasdb.build.effect_consistency import (
     ConsistencySkip,
     apply_consistency_evidence,
@@ -64,6 +69,7 @@ from opengwasdb.layouts.ragged.besd_reader import (
     read_esi,
 )
 from opengwasdb.layouts.ragged.by_variant import build_variant_index
+from opengwasdb.layouts.ragged.own_plan import decide_own_plan
 from opengwasdb.layouts.ragged.provenance import ragged_provenance
 from opengwasdb.layouts.ragged.sample_size_table import SampleSizeTable, SampleSizeTableError
 from opengwasdb.layouts.ragged.top_hits import build_ragged_top_hit_indexes
@@ -96,7 +102,7 @@ from opengwasdb.readers.rows import ReaderBatch
 from opengwasdb.store.observed_maf_floor import with_sequence_floors
 from opengwasdb.store.open import OpenGWASDBStore, StagedRelease
 from opengwasdb.store_reader.assembly import normalise_build
-from opengwasdb.store_reader.encoding.plan import EncodingMeasurements, StoreEncoding
+from opengwasdb.store_reader.encoding.plan import StoreEncoding
 from opengwasdb.store_reader.enums import AssociationCoverage, PrimaryStorageLayout
 from opengwasdb.store_reader.guard import ReleaseIdentity
 from opengwasdb.store_reader.identity import (
@@ -120,6 +126,7 @@ from opengwasdb.variants.normalise import (
     UndeclaredReference,
     allele_fault,
     chromosome_fault,
+    key_columns,
     undeclared_reference,
 )
 from opengwasdb.variants.routing import collapse_duplicates
@@ -171,32 +178,32 @@ def build_ragged_from_besd(
     byte_genome: str | Path | None = None,
     dbsnp: str | Path | None = None,
     indel_references: str | Path | None = None,
+    n_workers: int = 1,
+    id_separator: str = "::",
 ) -> RaggedBuildResult:
     """Build a Ragged Observed-Only Store from BESD files.
 
     besd_prefix: path without extension (.esi, .epi, .besd are appended).
     source_build: input assembly, "hg38" or "hg19" (hg19 is lifted inline).
-    chain_file: the hg19→hg38 chain to lift by; the downloaded UCSC chain for
-        the build pair when omitted. The resolver requires one explicitly, so a
-        pilot can name the same chain its Resolution Records were made with.
-    variant_reference: a Variant Reference on the target assembly -- a plain
-        ALID list, a ``*.variant-ref.tsv.gz`` artifact, or a Store Variant
-        Table -- that every lifted variant's alleles are checked against. A
-        disagreement fails the build naming the variant (issue #284); with none
-        supplied the lift is recorded as unchecked, and the build warns.
-    When analyses_path is supplied, Analytical and Attribution Metadata are overlaid
-    onto the EPI-derived analyses while keeping BESD coordinates authoritative (issue #173).
-    BESD files do not record ``association_coverage`` (#298, ADR 0064).
-    sample_size_table: per-pair N (`probe_id`, `snp_id`, `n`, in `.epi` probe order).
-        Omitted pairs are missing. None omits the `n` plane (ADR 0067).
-    store_esi_eaf: store the `.esi` frequency per association (ADR 0067). The
-        EAF reference and verification options require this flag.
-    admission_record: Association Admission's record (#357). For a 0.4.0 build,
-    supply byte_genome and the dbSNP table derived against it together (ADR 0110).
-    indel_references: the `.esi`'s indels' references, for a 0.4.0 build (ADR 0129).
+    chain_file: the hg19→hg38 chain to lift by; the downloaded UCSC chain when omitted.
+        The resolver requires one, so a pilot can name its Resolution Records' chain.
+    variant_reference: a Variant Reference on the target assembly -- a plain ALID list, a
+        ``*.variant-ref.tsv.gz`` artifact, or a Store Variant Table -- that every lifted
+        variant's alleles are checked against (issue #284). None is recorded, and warned of.
+    analyses_path: Analytical and Attribution Metadata, overlaid onto the EPI-derived
+        analyses; the BESD's coordinates stay authoritative (issue #173).
+    association_coverage: BESD files do not record it (#298, ADR 0064).
+    sample_size_table: per-pair N (`probe_id`, `snp_id`, `n`, in `.epi` probe order). An
+        omitted pair is missing; None omits the `n` plane (ADR 0067).
+    store_esi_eaf: store the `.esi` frequency per association, which the EAF reference and
+        verification options require (ADR 0067).
+    admission_record: Association Admission's record (#357).
+    byte_genome, dbsnp: given together, for a 0.4.0 build (ADR 0110), which may also take
+        indel_references, its `.esi`'s indels' (ADR 0129).
+    n_workers: how many write it; id_separator: what joins a probe and ``tissue`` in an id.
     """
     with named_build(byte_genome, dbsnp, variant_reference) as (cpra, dbsnp_input):
-        request = _BesdBuildRequest(
+        request = BesdBuildRequest(
             cpra=cpra, dbsnp=dbsnp_input, store_id=store_id, release_id=release_id,
             coverage=coverage_for_layout(association_coverage, PrimaryStorageLayout.RAGGED),
             analyses_path=analyses_path, tissue=tissue, source_build=source_build,
@@ -205,14 +212,14 @@ def build_ragged_from_besd(
             eaf_reference=eaf_reference, eaf_reference_ancestry=eaf_reference_ancestry,
             allow_unverified_eaf=allow_unverified_eaf,
             admission_record=admission_record_for(output_path, admission_record),
-            indel_references=indel_references)
+            indel_references=indel_references, n_workers=n_workers, id_separator=id_separator)
         with OpenGWASDBStore.staging(Path(output_path), overwrite=overwrite) as staged:
             axis, csr = _build_besd_release(staged, Path(besd_prefix), request)
-            return _summarise(Path(output_path), axis, csr.n_associations, request.coverage)
+            return summarise(Path(output_path), csr, request.coverage)
 
 
 @dataclass(frozen=True)
-class _BesdBuildRequest:
+class BesdBuildRequest:
     """The scalar configuration one BESD build's phases run under."""
 
     store_id: str
@@ -233,6 +240,10 @@ class _BesdBuildRequest:
     cpra: CpraBuild | None = None
     dbsnp: BuildDbsnp | None = None
     indel_references: str | Path | None = None
+    #: The workers each parallel phase asks for, capped by memory (`pool_workers`).
+    n_workers: int = 1
+    #: What joins a probe and its tissue in an Analysis id.
+    id_separator: str = "::"
 
     def __post_init__(self) -> None:
         """An orientation option without the frequency it orients is refused, and an indel
@@ -241,6 +252,11 @@ class _BesdBuildRequest:
         Ignoring it would let a build that named a reference look checked while
         storing no frequency at all (ADR 0067).
         """
+        if re.fullmatch(r"[A-Za-z0-9._:-]+", self.id_separator) is None:
+            raise ValueError(
+                f"id_separator {self.id_separator!r}: an Analysis id is joined by letters, "
+                "digits, '.', '_', ':' or '-'"
+            )
         named = [
             name
             for name, value in (
@@ -263,7 +279,7 @@ class _BesdBuildRequest:
 
 
 def _write_axis(
-    store_path: Path, axis: _EsiAxis, dbsnp: BuildDbsnp | None,
+    store_path: Path, axis: _EsiAxis, dbsnp: BuildDbsnp | None, n_workers: int,
 ) -> dict[str, Any] | None:
     """Keep the source placements and return the naming provenance of a CPRA axis."""
     return write_variant_axis(
@@ -273,23 +289,25 @@ def _write_axis(
         [axis.source_alid_by_alid.get(v.alid) for v in axis.variants],
         series=CPRA_AXIS if dbsnp is not None else ALID_AXIS,
         dbsnp=dbsnp,
+        n_workers=n_workers,
     )
 
 
 def _build_besd_release(
-    staged: StagedRelease, prefix: Path, request: _BesdBuildRequest
+    staged: StagedRelease, prefix: Path, request: BesdBuildRequest
 ) -> tuple[_EsiAxis, RaggedCSRWriter]:
     """Phases 1-5 of a BESD build, inside one Staged Release's lifetime."""
     # Phases 1-2 — source reading and the canonical variant axis.
-    axis, sources = _axis_and_sources(prefix, request)
+    axis, sources = axis_and_sources(prefix, request)
     # Checked before anything is written: a build that is going to fail on a
     # flipped `.esi` fails before it spends the ingest (issue #115).
-    eaf_report = _verify_eaf(axis, request)
-    dbsnp_provenance = _write_axis(staged.path, axis, request.dbsnp)
+    eaf_report = verify_eaf(axis, request)
+    dbsnp_provenance = _write_axis(staged.path, axis, request.dbsnp, request.n_workers)
     # Phase 3 — Analysis metadata from the EPI records (optional manifest overlay).
     positions, trait_lift = _trait_positions(axis, request)
-    analyses, se_divisors = _analysis_records(
-        axis.probes, request.tissue, request.analyses_path, positions
+    analyses, se_divisors = analysis_records(
+        named_probes(axis.probes, request.tissue, request.id_separator),
+        request.analyses_path, positions,
     )
     # Phase 4 — CSR ingestion and the encoding plan it decides.
     sample_sizes = None if request.sample_size_table is None else SampleSizeTable(
@@ -302,33 +320,42 @@ def _build_besd_release(
     )
     write_unlifted(trait_lift, record.directory)
     record.write_lift_collisions(axis.lift_drops.sources, cpra_keys=request.cpra is not None)
-    rules = _sequence_rules(request, analyses, axis)
-    csr, encoding, scopes, counts = _ingest_besd(
-        sources, axis, staged.path, sample_sizes,
-        record, rules, se_divisors,
+    stores_frequencies = axis.eaf_by_esi is not None
+    rules = sequence_rules(request, analyses, stores_frequencies=stores_frequencies)
+    csr, scopes = ingest_besd(
+        sources, axis, record.analyses, sample_sizes, record, rules, se_divisors
     )
-    analyses, eaf_report = _stamp_probe_scopes(analyses, scopes, axis, eaf_report)
+    counts = record.finish().counts
+    encoding = write_associations(
+        csr, staged.path, n_plane=sample_sizes is not None, n_workers=request.n_workers
+    )
+    orientation = probe_orientation(eaf_report, record.analyses, scopes)
+    analyses = stamp_probe_scopes(
+        analyses, scopes, stores_frequencies=stores_frequencies, orientation=orientation
+    )
     # Phase 5 — indexes and manifest output.
-    _write_besd_outputs(staged, csr.counted(analyses), encoding, request)
-    _write_manifest(
+    write_besd_outputs(staged, csr.counted(analyses), encoding, request)
+    write_manifest(
         staged, request.store_id, request.release_id,
         n_variants=len(axis.variants), n_analyses=len(axis.probes),
         n_associations=csr.n_associations,
-        besd_prefix=str(prefix),
+        source={"source_besd_prefix": str(prefix)},
         source_build=request.source_build,
         association_coverage=request.coverage,
         encoding=encoding,
         lift=axis.lift,
         collisions=axis.collisions,
-        annotations=_annotation_provenance(eaf_report, request, sample_sizes, axis),
+        annotations=annotation_provenance(
+            orientation, request, sample_sizes, axis.indel_references
+        ),
         cpra=None if request.cpra is None else request.cpra.declared(counts),
         dbsnp=dbsnp_provenance,
     )
     return axis, csr
 
 
-def _axis_and_sources(
-    prefix: Path, request: _BesdBuildRequest
+def axis_and_sources(
+    prefix: Path, request: BesdBuildRequest
 ) -> tuple[_EsiAxis, _ProbeSources]:
     """The axis, and how each probe is read onto it. Every probe's reader shares the one
     `BesdSource`, and so does the axis's frequency check."""
@@ -349,7 +376,7 @@ def _axis_and_sources(
     return axis, _ProbeSources(prefix, request.source_build, indels)
 
 
-def _settlement(request: _BesdBuildRequest) -> HeldSettlement | None:
+def _settlement(request: BesdBuildRequest) -> HeldSettlement | None:
     """A 0.4.0 build's settlement, with its dbSNP table's check of lifted rows' rsids
     (#543); a 0.3.0 build has none."""
     if request.cpra is None:
@@ -357,15 +384,14 @@ def _settlement(request: _BesdBuildRequest) -> HeldSettlement | None:
     return HeldSettlement(request.cpra.genome, lift_rsid_check(request.dbsnp))
 
 
-def _summarise(
+def summarise(
     out: Path,
-    axis: _EsiAxis,
-    n_associations: int,
+    csr: RaggedCSRWriter,
     association_coverage: AssociationCoverage,
 ) -> RaggedBuildResult:
     """The build's totals, printed once and returned to the caller."""
     result = RaggedBuildResult(
-        out, len(axis.variants), len(axis.probes), n_associations, association_coverage
+        out, csr.n_variants, csr.n_analyses, csr.n_associations, association_coverage
     )
     print(
         f"Build complete: {result.n_variants:,} variants, "
@@ -411,7 +437,7 @@ class _VariantCollisions:
 
         Beside `n_lifted`, because on a cross-assembly build the collision *is*
         a lift outcome. A same-assembly build has no lift block to describe, and
-        inventing one would say a lift happened; `_write_manifest` records the
+        inventing one would say a lift happened; `write_manifest` records the
         same two fields at the top level there instead.
         """
         if lift is None or not self:
@@ -681,11 +707,14 @@ def _unique_snp_ids(
     return snp_ids
 
 
-def _verify_eaf(axis: _EsiAxis, request: _BesdBuildRequest) -> EafOrientationReport | None:
+def verify_eaf(
+    axis: _EsiAxis, request: BesdBuildRequest, *, reference: EafReference | None = None
+) -> EafOrientationReport | None:
     """The one orientation check of the `.esi` frequencies, or `None` when not asked.
 
     Asked for and absent is a failure, not an empty plane: a build that requested
     the frequency and quietly stored none would look like a source without one.
+    ``reference`` is ``request.eaf_reference`` where the caller has read it already.
     """
     if not request.store_esi_eaf:
         return None
@@ -698,24 +727,28 @@ def _verify_eaf(axis: _EsiAxis, request: _BesdBuildRequest) -> EafOrientationRep
         axis.variants,
         axis.esi_to_variant,
         axis.eaf_by_esi,
-        eaf_reference=request.eaf_reference,
+        eaf_reference=reference or request.eaf_reference,
         eaf_reference_ancestry=request.eaf_reference_ancestry,
         allow_unverified=request.allow_unverified_eaf,
         keys_are_cpras=request.cpra is not None,
     )
 
 
-def _write_besd_outputs(
+def write_besd_outputs(
     staged: StagedRelease, analyses: list[Analysis], encoding: StoreEncoding,
-    request: _BesdBuildRequest,
+    request: BesdBuildRequest,
 ) -> None:
     """The top-hit indexes and `analyses.tsv` a BESD build finishes with: the release
     `request` names, before its manifest is written (ogquery#13)."""
     print("Building top-hit indexes ...")
     identity = ReleaseIdentity(request.store_id, request.release_id)
-    build_ragged_top_hit_indexes(staged.path, encoding=encoding, identity=identity)
+    build_ragged_top_hit_indexes(
+        staged.path, encoding=encoding, identity=identity, n_workers=request.n_workers
+    )
     if request.cpra is not None:  # a 0.4.0 build records each Observed MAF Floor (#568)
-        analyses = with_sequence_floors(staged.path, analyses, encoding, identity)
+        analyses = with_sequence_floors(
+            staged.path, analyses, encoding, identity, request.n_workers
+        )
     print("Writing analyses.tsv ...")
     write_analysis_records(staged.path / "analyses.tsv", add_hit_counts(staged.path, analyses))
 
@@ -1560,8 +1593,7 @@ def _overlay_sd(
 
 
 def _overlay_probe_analysis(
-    probe: ProbeRecord,
-    tissue: str | None,
+    named: NamedProbe,
     position: _TraitPosition,
     manifest_row: dict[str, str],
     analyses_path: str | Path | None = None,
@@ -1570,7 +1602,7 @@ def _overlay_probe_analysis(
 
     Returns the Analysis and the phenotype-SD divisor its SEs standardise by.
     """
-    analysis_id = f"{probe.probe_id}::{tissue}" if tissue else probe.probe_id
+    probe, tissue, analysis_id = named
     is_ensembl = probe.probe_id.startswith("ENSG")
     def_id = f"ENSEMBL:{probe.probe_id}" if is_ensembl else None
     def_label = "Ensembl" if is_ensembl else None
@@ -1618,8 +1650,7 @@ def _overlay_metadata(
 
 
 def _analysis_record_for_probe(
-    probe: ProbeRecord,
-    tissue: str | None,
+    named: NamedProbe,
     manifest_row: dict[str, str] | None,
     analyses_path: str | Path | None = None,
     trait_position: _TraitPosition | None = None,
@@ -1629,11 +1660,11 @@ def _analysis_record_for_probe(
     ``trait_position`` is the Trait position in the Store's assembly; ``None``
     takes the probe's own, which is right only when the source is that assembly.
     """
-    position = _source_trait_position(probe) if trait_position is None else trait_position
+    position = _source_trait_position(named.probe) if trait_position is None else trait_position
     if manifest_row is not None:
-        return _overlay_probe_analysis(probe, tissue, position, manifest_row, analyses_path)
+        return _overlay_probe_analysis(named, position, manifest_row, analyses_path)
 
-    analysis_id = f"{probe.probe_id}::{tissue}" if tissue else probe.probe_id
+    probe, tissue, analysis_id = named
     is_ensembl = probe.probe_id.startswith("ENSG")
     analysis = molecular_analysis(
         analysis_id,
@@ -1663,7 +1694,7 @@ def _source_trait_position(probe: ProbeRecord) -> _TraitPosition:
 
 
 def _trait_positions(
-    axis: _EsiAxis, request: _BesdBuildRequest
+    axis: _EsiAxis, request: BesdBuildRequest
 ) -> tuple[dict[str, _TraitPosition] | None, LiftedTraitPositions | None]:
     """Each probe's Trait position in the Store's assembly (issue #433).
 
@@ -1675,11 +1706,11 @@ def _trait_positions(
     """
     if axis.lift is None:
         return None, None
-    ids = [_analysis_id(probe, request.tissue) for probe in axis.probes]
+    probes = named_probes(axis.probes, request.tissue, request.id_separator)
     declared = [
-        (analysis_id, chromosome, bp)
-        for analysis_id, probe in zip(ids, axis.probes, strict=True)
-        for chromosome, bp in [_source_trait_position(probe)]
+        (named.analysis_id, chromosome, bp)
+        for named in probes
+        for chromosome, bp in [_source_trait_position(named.probe)]
         if chromosome is not None and bp is not None
     ]
     lifted = lift_trait_positions(
@@ -1687,17 +1718,30 @@ def _trait_positions(
     )
     lifted.report()
     return {
-        analysis_id: lifted.positions.get(analysis_id, (None, None)) for analysis_id in ids
+        named.analysis_id: lifted.positions.get(named.analysis_id, (None, None))
+        for named in probes
     }, lifted
 
 
-def _analysis_id(probe: ProbeRecord, tissue: str | None) -> str:
-    return f"{probe.probe_id}::{tissue}" if tissue else probe.probe_id
+class NamedProbe(NamedTuple):
+    """A probe, its file set's tissue, and the Analysis the two make."""
+
+    probe: ProbeRecord
+    tissue: str | None
+    analysis_id: str
 
 
-def _analysis_records(
-    probes: list[ProbeRecord],
-    tissue: str | None,
+def named_probes(
+    probes: Sequence[ProbeRecord], tissue: str | None, separator: str
+) -> list[NamedProbe]:
+    """Each probe as its Analysis: ``<probe><separator><tissue>``, or the probe's own id
+    where the build names no tissue."""
+    suffix = f"{separator}{tissue}" if tissue else ""
+    return [NamedProbe(probe, tissue, f"{probe.probe_id}{suffix}") for probe in probes]
+
+
+def analysis_records(
+    probes: Sequence[NamedProbe],
     analyses_path: str | Path | None = None,
     trait_positions: dict[str, _TraitPosition] | None = None,
 ) -> tuple[list[Analysis], dict[str, float]]:
@@ -1709,28 +1753,15 @@ def _analysis_records(
     standardised (and nothing is claimed in analyses.tsv either).
     """
     positions = trait_positions or {}
-
-    def position_of(probe: ProbeRecord) -> _TraitPosition | None:
-        return positions.get(_analysis_id(probe, tissue))
-
-    if analyses_path is None:
-        built = [
-            _analysis_record_for_probe(probe, tissue, None, trait_position=position_of(probe))
-            for probe in probes
-        ]
-    else:
-        expected_ids = [_analysis_id(probe, tissue) for probe in probes]
-        overlay_by_id = _load_analyses_overlay(analyses_path, expected_ids)
-        built = [
-            _analysis_record_for_probe(
-                probe,
-                tissue,
-                overlay_by_id[_analysis_id(probe, tissue)],
-                analyses_path,
-                position_of(probe),
-            )
-            for probe in probes
-        ]
+    overlay: Mapping[str, dict[str, str]] = {} if analyses_path is None else (
+        _load_analyses_overlay(analyses_path, [named.analysis_id for named in probes])
+    )
+    built = [
+        _analysis_record_for_probe(
+            named, overlay.get(named.analysis_id), analyses_path, positions.get(named.analysis_id)
+        )
+        for named in probes
+    ]
     return [analysis for analysis, _ in built], {
         analysis.analysis_id: divisor for analysis, divisor in built
     }
@@ -1785,9 +1816,28 @@ class _ProbeSources:
             return reader
         return replace(reader, indel_references=self.indel_references)
 
+    @cached_property
+    def sequence_codes(self) -> np.ndarray | None:
+        """Per ESI row naming a variant, why GRCh38 has no sequence at it, else 0
+        (`AssemblySequence.reason_codes`); None for a lifted file set, whose rows are at
+        their source coordinates. Every probe's association takes its ESI row's: judged
+        once an association, 167 million positions were parsed for GTEx liver's 9.9
+        million rows, most of its ingest (#644)."""
+        sequence = assembly_gaps.sequence_of(self.source_build)
+        if sequence is None:
+            return None
+        source = load_besd_source(self.prefix, indel_references=self.indel_references)
+        named = np.flatnonzero(source.has_canonical_variant)
+        chromosomes, positions, _a1, _a2 = key_columns(source.alid[named].tolist())
+        codes = np.zeros(source.n_rows, dtype=np.uint8)
+        codes[named] = sequence.reason_codes(
+            *assembly_gaps.site_arrays(chromosomes, map(int, positions))
+        )
+        return codes
+
 
 def _besd_rules(
-    analyses_path: str | Path | None, analyses: list[Analysis], axis: _EsiAxis
+    analyses_path: str | Path | None, analyses: list[Analysis], *, stores_frequencies: bool
 ) -> dict[str, AnalysisRules]:
     """Each probe's declared filters (D2), from the analyses overlay if one is given.
 
@@ -1800,7 +1850,7 @@ def _besd_rules(
         return {a.analysis_id: AnalysisRules(a.analysis_id) for a in analyses}
     rules = declared_rules(analyses_path, {a.analysis_id: None for a in analyses})
     filtering = [i for i, r in rules.items() if r.maf.state is MafState.FILTERED]
-    if filtering and axis.eaf_by_esi is None:
+    if filtering and not stores_frequencies:
         raise ValueError(
             f"{len(filtering)} Analysis/Analyses declare a MAF threshold (first: "
             f"{filtering[0]!r}), which a BESD build judges on the .esi frequency; "
@@ -1809,20 +1859,22 @@ def _besd_rules(
     return rules
 
 
-def _sequence_rules(
-    request: _BesdBuildRequest, analyses: list[Analysis], axis: _EsiAxis
+def sequence_rules(
+    request: BesdBuildRequest, analyses: list[Analysis], *, stores_frequencies: bool
 ) -> dict[str, AnalysisRules]:
     """`_besd_rules`, judging each row's position where the file set is on GRCh38
     (#410); a lifted file set's rows are at their source coordinates, which only the
     axis's lift places."""
     return {
         analysis_id: declared.judging_positions_on(request.source_build)
-        for analysis_id, declared in _besd_rules(request.analyses_path, analyses, axis).items()
+        for analysis_id, declared in _besd_rules(
+            request.analyses_path, analyses, stores_frequencies=stores_frequencies
+        ).items()
     }
 
 
 def _placed_rows(
-    batch: ReaderBatch, axis: _EsiAxis, gate: Gate, *, stores_frequencies: bool
+    batch: ReaderBatch, axis: _EsiAxis, gate: Gate, sequence_codes: np.ndarray | None
 ) -> _ProbeRows:
     """One batch's rows that Association Admission keeps and the axis holds.
 
@@ -1834,7 +1886,10 @@ def _placed_rows(
     SE or a non-finite z is dropped and logged by its ESI row whether or not
     its variant made the axis. One whose variant never made the axis is then
     dropped for that Analysis, and counted and logged (`off_axis`).
+
+    ``sequence_codes`` is what GRCh38 has at each ESI row (`_ProbeSources.sequence_codes`).
     """
+    stores_frequencies = axis.eaf_by_esi is not None
     variant_index, axis_flipped = axis.place(batch.source_row)
     on_axis = variant_index >= 0
     z, eaf = swap(on_axis & (axis_flipped != batch.flipped), batch.z, batch.eaf)
@@ -1843,11 +1898,10 @@ def _placed_rows(
         if stores_frequencies
         else np.full(len(batch), np.nan, dtype=np.float32)
     )
-    chromosome, position = batch.sites() if gate.rules.sequence is not None else (None, None)
     keep = gate.source_rows(
         SourceRows(
             eaf=stored_eaf.astype(np.float64), se=batch.se, z=z, keys_at=batch.keys_at,
-            chromosome=chromosome, position=position,
+            sequence_codes=None if sequence_codes is None else sequence_codes[batch.source_row],
         )
     )
     _count_off_axis(batch, axis, gate, np.flatnonzero(keep & ~on_axis))
@@ -1894,46 +1948,15 @@ def _resolved_duplicates(rows: _ProbeRows, gate: Gate) -> _ProbeRows:
     return _ProbeRows(*(column[found.keep] for column in rows))
 
 
-def _decide_encoding(csr: RaggedCSRWriter, n_analyses: int, *, n_plane: bool) -> StoreEncoding:
-    """One encoding plan per build, decided from what the build holds
-    (ADR 0037, issue #119).
-
-    `eaf` is measured from the `.esi` frequencies the CSR carries when the
-    build stores them, and is `absent` -- stated by the plan rather than left to
-    be inferred from a missing array -- otherwise. Every probe at a variant
-    holds the same frequency, so the residual coding's baseline is that
-    frequency and its residuals are zero. Where every association has one, `se`
-    may take the EAF-complete residual coding (ADR 0037 §3) -- but not beside
-    an `n` plane, so the SE fit and its byte measurement, a pass over every
-    cell, are not run for one. That is this builder's choice for eQTLGen's
-    per-pair N (ADR 0067 §4); the format no longer asks it (ADR 0117, #586).
-    """
-    eaf_measurements = csr.eaf_measurements()
-    se_measurements = None
-    if not n_plane:
-        preliminary = StoreEncoding.decide(
-            EncodingMeasurements(n_analyses=n_analyses, eaf=eaf_measurements)
-        )
-        se_measurements = csr.se_measurements(preliminary)
-    return StoreEncoding.decide(
-        EncodingMeasurements(
-            n_analyses=n_analyses,
-            eaf=eaf_measurements,
-            se=se_measurements,
-            n_plane=n_plane,
-        )
-    )
-
-
 @dataclass(frozen=True)
-class _ProbeScopes:
+class ProbeScopes:
     """What one probe's stored associations carry, for its `analyses.tsv` row."""
 
     has_eaf: bool
     has_n: bool
 
     @classmethod
-    def of(cls, eaf: np.ndarray | None, n: np.ndarray | None) -> _ProbeScopes:
+    def of(cls, eaf: np.ndarray | None, n: np.ndarray | None) -> ProbeScopes:
         """Whether any stored association carries a frequency, and an N."""
 
         def carries(values: np.ndarray | None) -> bool:
@@ -1950,7 +1973,8 @@ def _ingest_probe(
     sample_sizes: SampleSizeTable | None,
     gate: Gate,
     se_divisor: float,
-) -> tuple[_ProbeScopes, bool]:
+    sequence_codes: np.ndarray | None,
+) -> tuple[ProbeScopes, bool]:
     """Add one probe's associations, with their frequency and sample size.
 
     ``se_divisor`` is the Analysis's phenotype SD. The writer's `storable`
@@ -1969,14 +1993,11 @@ def _ingest_probe(
     gate.streamed(tally if stores_frequencies else StreamTally(faults=tally.faults))
     n_raw = len(tally.faults.rows) + sum(len(batch) for batch in batches)
     sizes = None if sample_sizes is None else sample_sizes.sizes_for(probe.probe_id)
-    placed = [
-        _placed_rows(batch, axis, gate, stores_frequencies=stores_frequencies)
-        for batch in batches
-    ]
+    placed = [_placed_rows(batch, axis, gate, sequence_codes) for batch in batches]
     rows = _resolved_duplicates(_concatenated(placed), gate)
     if not len(rows.variant_index):
         _add_empty_analysis(csr, se_divisor)
-        return _ProbeScopes(has_eaf=False, has_n=False), n_raw > 0
+        return ProbeScopes(has_eaf=False, has_n=False), n_raw > 0
     # Sort by variant_index for consistent ordering within each analysis.
     order = np.argsort(rows.variant_index)
     esi = rows.esi_row[order]
@@ -1991,7 +2012,7 @@ def _ingest_probe(
         where=f"build-ragged-besd, probe {probe.probe_id}",
         phenotype_sd=PhenotypeSd.dividing_by(se_divisor),
     )
-    return _ProbeScopes.of(eaf, n), False
+    return ProbeScopes.of(eaf, n), False
 
 
 def _concatenated(parts: list[_ProbeRows]) -> _ProbeRows:
@@ -2028,49 +2049,60 @@ def _pair_sample_sizes(
     return n
 
 
-def _ingest_besd(
+def ingest_besd(
     sources: _ProbeSources,
     axis: _EsiAxis,
-    staged_path: Path,
+    analysis_ids: Sequence[str],
     sample_sizes: SampleSizeTable | None,
     record: AdmissionRecord,
     rules: Mapping[str, AnalysisRules],
     se_divisors: Mapping[str, float],
-) -> tuple[RaggedCSRWriter, StoreEncoding, list[_ProbeScopes], Mapping[str, AdmissionCounts]]:
-    """Stream the BESD file into a CSR store under ``staged_path``.
+) -> tuple[RaggedCSRWriter, list[ProbeScopes]]:
+    """Read one file set's associations onto its axis, an Analysis a probe, named by
+    ``analysis_ids`` in `.epi` order.
 
-    Returns the writer (for association counts), the encoding plan the flush
-    was performed under, and what each probe's associations carry. Associations
+    Returns the writer holding them and what each probe's associations carry. Associations
     are sorted by variant_index per Analysis (every builder sorts before
     writing), so readers can resolve ``(variant, analysis)`` pairs with one
-    ``searchsorted`` per Analysis. ``se_divisors`` is `_analysis_records`'s
+    ``searchsorted`` per Analysis. ``se_divisors`` is `analysis_records`'s
     phenotype-SD divisor per Analysis (issue #366).
     """
     print(f"Reading BESD: {sources.prefix}.besd")
     csr = RaggedCSRWriter(len(axis.variants))
-    scopes: list[_ProbeScopes] = []
+    scopes: list[ProbeScopes] = []
     skipped_probes = 0
-    for probe, analysis_id in zip(axis.probes, record.analyses, strict=True):
+    for probe, analysis_id in zip(axis.probes, analysis_ids, strict=True):
         with record.gate(rules[analysis_id]) as gate:
             scope, skipped = _ingest_probe(
                 csr, sources.reader(probe), probe, axis, sample_sizes, gate,
-                se_divisors[analysis_id],
+                se_divisors[analysis_id], sources.sequence_codes,
             )
         scopes.append(scope)
         skipped_probes += skipped
         if (probe.row_idx + 1) % 1000 == 0:
             print(f"  Processed {probe.row_idx + 1} / {len(axis.probes)} probes")
     _require_a_matching_table(sample_sizes)
-    counts = record.finish().counts
-
-    encoding = _decide_encoding(csr, len(axis.probes), n_plane=sample_sizes is not None)
-    print(f"Flushing zarr CSR ({csr.n_associations:,} associations) ...")
-    csr.flush(staged_path, encoding)
-    build_variant_index(staged_path, n_axis=len(axis.variants))
-
     if skipped_probes:
         print(f"  {skipped_probes} probes had no valid associations after filtering")
-    return csr, encoding, scopes, counts
+    return csr, scopes
+
+
+def write_associations(
+    csr: RaggedCSRWriter, staged_path: Path, *, n_plane: bool, n_workers: int
+) -> StoreEncoding:
+    """Write every association ``csr`` holds, under the one plan decided from them, and the
+    by-variant index of them (ADR 0060).
+
+    Every probe of a file set holds the same frequency at a variant, so a one-set build's
+    residual frequencies are all zero; probes of several sets differ at it, and the plan is
+    measured from what they hold, never assumed from where they came."""
+    plan = decide_own_plan(csr, n_plane=n_plane, n_workers=n_workers)
+    print(f"Flushing zarr CSR ({csr.n_associations:,} associations) ...")
+    csr.flush_regions(
+        staged_path, plan.encoding, se_coefficients=plan.se_coefficients, n_workers=n_workers
+    )
+    build_variant_index(staged_path, n_axis=csr.n_variants, n_workers=n_workers)
+    return plan.encoding
 
 
 def _require_a_matching_table(sample_sizes: SampleSizeTable | None) -> None:
@@ -2095,41 +2127,48 @@ def _require_a_matching_table(sample_sizes: SampleSizeTable | None) -> None:
         )
 
 
-def _stamp_probe_scopes(
+def stamp_probe_scopes(
     analyses: list[Analysis],
-    scopes: list[_ProbeScopes],
-    axis: _EsiAxis,
-    eaf_report: EafOrientationReport | None,
-) -> tuple[list[Analysis], EafOrientationReport | None]:
+    scopes: list[ProbeScopes],
+    *,
+    stores_frequencies: bool,
+    orientation: EafOrientationReport | None,
+) -> list[Analysis]:
     """Each probe's `eaf_scope`, `sample_size_scope` and orientation evidence.
 
     Derived from what the build stored, never copied from the manifest (ADR
     0036 §4): `eaf_scope` is `association` for a probe holding a `.esi`
     frequency and `absent` otherwise, and stays blank, as it always was, for a
-    `.esi` with none. The one `.esi` orientation outcome is recorded against
-    every probe (`per_probe_report`). A BESD file carries no p-value to check
+    `.esi` with none. ``orientation`` is each probe's `.esi` orientation outcome
+    (`probe_orientation`). A BESD file carries no p-value to check
     a stored z against, so every probe records the effect-consistency check as
     `skipped: no_source_p_value` (#510, ADR 0069), never a blank.
     """
     stamped = apply_consistency_evidence(
         [
-            _stamped_analysis(analysis, scope, stores_frequencies=axis.eaf_by_esi is not None)
+            _stamped_analysis(analysis, scope, stores_frequencies=stores_frequencies)
             for analysis, scope in zip(analyses, scopes, strict=True)
         ],
         skipped_effect_consistency(
             (a.analysis_id for a in analyses), ConsistencySkip.NO_SOURCE_P_VALUE
         ),
     )
-    if eaf_report is None:
-        return stamped, None
-    report = per_probe_report(
-        eaf_report, [a.analysis_id for a in stamped], [scope.has_eaf for scope in scopes]
-    )
-    return apply_orientation_evidence(stamped, report), report
+    return stamped if orientation is None else apply_orientation_evidence(stamped, orientation)
+
+
+def probe_orientation(
+    esi_report: EafOrientationReport | None,
+    analysis_ids: Sequence[str],
+    scopes: Sequence[ProbeScopes],
+) -> EafOrientationReport | None:
+    """One file set's `.esi` orientation outcome, recorded against each of its probes."""
+    if esi_report is None:
+        return None
+    return per_probe_report(esi_report, analysis_ids, [scope.has_eaf for scope in scopes])
 
 
 def _stamped_analysis(
-    analysis: Analysis, scope: _ProbeScopes, *, stores_frequencies: bool
+    analysis: Analysis, scope: ProbeScopes, *, stores_frequencies: bool
 ) -> Analysis:
     """One probe's derived scopes, refusing a manifest that contradicts its N.
 
@@ -2155,11 +2194,11 @@ def _stamped_analysis(
     return analysis
 
 
-def _annotation_provenance(
+def annotation_provenance(
     eaf_report: EafOrientationReport | None,
-    request: _BesdBuildRequest,
+    request: BesdBuildRequest,
     sample_sizes: SampleSizeTable | None,
-    axis: _EsiAxis,
+    indel_references: dict[str, Any] | None,
 ) -> dict[str, object]:
     """The provenance blocks the two per-association annotations and an indel reference
     table (ADR 0129) add, if any.
@@ -2178,12 +2217,12 @@ def _annotation_provenance(
         blocks["eaf_orientation"] = record
     if sample_sizes is not None:
         blocks["sample_size_table"] = sample_sizes.provenance()
-    if axis.indel_references is not None:
-        blocks["indel_references"] = axis.indel_references
+    if indel_references is not None:
+        blocks["indel_references"] = indel_references
     return blocks
 
 
-def _write_manifest(
+def write_manifest(
     staged: StagedRelease,
     store_id: str,
     release_id: str,
@@ -2191,7 +2230,7 @@ def _write_manifest(
     n_variants: int,
     n_analyses: int,
     n_associations: int,
-    besd_prefix: str,
+    source: Mapping[str, object],
     encoding: StoreEncoding,
     association_coverage: AssociationCoverage,
     source_build: str = "hg38",
@@ -2203,7 +2242,7 @@ def _write_manifest(
 ) -> None:
     provenance: dict[str, object] = {
         "builder": "opengwasdb.v0.1_ragged_observed_besd",
-        "source_besd_prefix": besd_prefix,
+        **source,
         "source_build": source_build,
         "n_variants": n_variants,
         "n_analyses": n_analyses,

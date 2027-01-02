@@ -140,6 +140,8 @@ class AdmissionRecord:
         self.directory = directory
         self.analyses = tuple(analyses)
         self.command = command
+        #: Each Analysis's place: looked up once an Analysis, so never searched for.
+        self._index = {analysis_id: i for i, analysis_id in enumerate(self.analyses)}
 
     @classmethod
     def open(
@@ -162,7 +164,7 @@ class AdmissionRecord:
     def gate(self, rules: AnalysisRules) -> Iterator[Gate]:
         """One Analysis's gate; its log and part are written when the block exits
         cleanly, the part last, so a part's presence means its log is whole."""
-        index = self.analyses.index(rules.analysis_id)
+        index = self._index[rules.analysis_id]
         gate = Gate(rules)
         yield gate
         self._write_log(index, gate.dropped)
@@ -180,7 +182,7 @@ class AdmissionRecord:
         """
         if not name or not name.isidentifier():
             raise ValueError(f"an Admission stage is named by an identifier, not {name!r}")
-        index = self.analyses.index(analysis_id)
+        index = self._index[analysis_id]
         gate = Gate(AnalysisRules(analysis_id))
         yield gate
         self._write_log(index, gate.dropped, name)
@@ -241,8 +243,9 @@ class AdmissionRecord:
                 f"{len(missing)} Analysis/Analyses (first: {missing[:5]}); the build "
                 "that should have written them did not finish them"
             )
+        stages = self._stages()
         counts = {
-            self.analyses[i]: sum(self._stages(i), part)
+            self.analyses[i]: sum(stages.get(i, ()), part)
             for i, part in parts.items()
             if part is not None
         }
@@ -272,10 +275,18 @@ class AdmissionRecord:
         name = f"{index}.json" if stage is None else f"{index}.{stage}.json"
         return self.directory / _PARTS / name
 
-    def _stages(self, index: int) -> list[AdmissionCounts]:
-        """The parts later stages wrote for one Analysis, in name order."""
-        paths = sorted((self.directory / _PARTS).glob(f"{index}.*.json"))
-        return [self._read_counts(index, path) for path in paths]
+    def _stages(self) -> dict[int, list[AdmissionCounts]]:
+        """The parts later stages wrote, by Analysis, each Analysis's in name order. The
+        directory is listed once: listed an Analysis at a time, a record of 1.2 million
+        Analyses would read 1.2 million listings of as many names (#644)."""
+        found: dict[int, list[AdmissionCounts]] = {}
+        for name in sorted(os.listdir(self.directory / _PARTS)):
+            index, stage, suffix = (*name.split("."), "", "")[:3]
+            if index.isdigit() and stage and suffix == "json":
+                found.setdefault(int(index), []).append(
+                    self._read_counts(int(index), self.directory / _PARTS / name)
+                )
+        return found
 
     def _write_log(
         self, index: int, dropped: list[tuple[str, Reason]], stage: str | None = None

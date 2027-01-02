@@ -14,6 +14,7 @@ the exception fraction the build will actually produce.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import Any
 
 import numpy as np
@@ -321,15 +322,53 @@ def _exception_fractions(residual: np.ndarray, n_eaf_cells: int) -> dict[float, 
     """
     if n_eaf_cells == 0:
         return dict.fromkeys(EAF_RANGE_CANDIDATES, 0.0)
+    return {
+        candidate: float(n / n_eaf_cells) for candidate, n in _exception_counts(residual).items()
+    }
+
+
+def _exception_counts(residual: np.ndarray) -> dict[float, int]:
+    """How many of ``residual``'s cells each candidate range cannot code."""
     unusable = ~np.isfinite(residual)
-    fractions: dict[float, float] = {}
+    counts: dict[float, int] = {}
     for candidate in EAF_RANGE_CANDIDATES:
         step = candidate / EAF_CODE_HALF
         with np.errstate(invalid="ignore"):
             codes = np.rint(residual / step)
             codable = ~unusable & (codes >= EAF_CODE_MIN) & (codes <= EAF_CODE_MAX)
-        fractions[candidate] = float(np.count_nonzero(~codable) / n_eaf_cells)
-    return fractions
+        counts[candidate] = int(np.count_nonzero(~codable))
+    return counts
+
+
+def eaf_exception_counts(
+    variant_index: np.ndarray, values: np.ndarray, baseline: np.ndarray
+) -> tuple[int, dict[float, int]]:
+    """A band of a CSR component's cells against the component's whole ``baseline``: how
+    many carry a frequency, and how many of those each candidate range cannot code. Summed
+    over the bands (`eaf_measurements_of`), they are `measure_eaf`'s answer for the
+    component, without its cells ever being held at once (#644)."""
+    values = np.asarray(values, dtype=np.float64)
+    finite = np.isfinite(values)
+    residual = _residual(values[finite], baseline[np.asarray(variant_index)[finite]])
+    return int(np.count_nonzero(finite)), _exception_counts(residual)
+
+
+def eaf_measurements_of(
+    bands: Iterable[tuple[int, dict[float, int]]], *, n_cells: int, n_variants: int
+) -> EafMeasurements:
+    """`measure_eaf`'s answer from every band's `eaf_exception_counts`."""
+    n_eaf_cells = 0
+    exceptions = dict.fromkeys(EAF_RANGE_CANDIDATES, 0)
+    for carrying, counts in bands:
+        n_eaf_cells += carrying
+        for candidate, n in counts.items():
+            exceptions[candidate] += n
+    if n_eaf_cells == 0:
+        return EafMeasurements(n_cells=n_cells, n_eaf_cells=0, n_variants=n_variants)
+    return EafMeasurements(
+        n_cells=n_cells, n_eaf_cells=n_eaf_cells, n_variants=n_variants,
+        exception_fraction={c: float(n / n_eaf_cells) for c, n in exceptions.items()},
+    )
 
 
 def measure_eaf(
